@@ -1,119 +1,37 @@
-# Frontend
+# Class Dent Frontend
 
-Frontend application for the Class Dent Clinic Management System.
+Arabic-first, RTL receptionist interface for the Class Dent Clinic Management System.
 
-The application will be used by clinic employees from desktop and mobile devices.
+## Run locally
 
-The Reception and Call Center workflows must be especially easy to use on mobile.
-
-## Planned Stack
-
-- React
-- TypeScript
-- Vite
-
-Planned supporting tools:
-
-- React Router
-- TanStack Query
-- React Hook Form
-- Zod
-- Tailwind CSS
-- Reusable accessible UI components
-
-The final selection may change if project requirements justify a different decision.
-
-## Frontend Goals
-
-The application should be:
-
-- Responsive
-- Mobile-friendly
-- Arabic RTL compatible
-- Fast during daily clinic operations
-- Easy to navigate
-- Permission-aware
-- Consistent across all modules
-
-## Main Application Areas
-
-```text
-Finance
-Patients
-Doctors
-Appointments
-Reception
-Clinical
-Inventory
-Call Center
-Reports
-Settings
+```bash
+npm install
+npm run dev
 ```
 
-## UX Principle
+The development server starts on `http://localhost:5173`.
 
-This application is an operational tool, not only a dashboard.
+## Available scripts
 
-Common tasks should require as few steps as reasonably possible.
+- `npm run dev` — start the Vite development server.
+- `npm run build` — type-check and create a production build.
+- `npm run preview` — preview the production build locally.
+- `npm run lint` — run ESLint.
+- `npm test -- --run` — run frontend unit tests once.
+- `npm run test:e2e` — run the authentication browser tests.
 
-Example Reception flow:
+## Current scope
 
-```text
-Find Patient
-→ Receive Payment
-→ Save Transaction
-```
+The frontend currently contains:
 
-Example Call Center flow:
+- FOUND-01: real login/session state, password lifecycle, protected routes, permission-aware navigation, user administration, and 403 handling.
+- FE-002: the receptionist daily-accounting dashboard using realistic mock data.
+- REC-001/002/003: operational Reception workspaces with appointment tracking, patient search, status actions, payments, daily closing, and realistic mock business data.
 
-```text
-Find Customer
-→ Check Doctor Availability
-→ Book Appointment
-```
+Authentication, roles, branches, and permissions come from the backend session. Reception business records remain mocked until their backend slices are implemented.
 
-Example Doctor flow:
+See [`../docs/frontend/fe-001-app-shell.md`](../docs/frontend/fe-001-app-shell.md) for the feature brief, data contract, business rules, and acceptance criteria.
 
-```text
-Open Patient
-→ Start Visit
-→ Add Diagnosis / Treatment
-→ Finish Visit
-```
+See [`../docs/frontend/fe-002-reception-dashboard.md`](../docs/frontend/fe-002-reception-dashboard.md) for the dashboard feature brief and data contract.
 
-## Design Process
-
-Design will stay approximately one phase ahead of development.
-
-The design process will be:
-
-```text
-User Flow
-→ Wireframe
-→ Final UI
-→ Development
-→ Testing
-```
-
-A small design system will be created before implementing the main product screens.
-
-It will define:
-
-- Colors
-- Typography
-- Spacing
-- Buttons
-- Inputs
-- Tables
-- Cards
-- Dialogs
-- Status badges
-- Navigation
-- Responsive behavior
-- RTL behavior
-
-## Current Status
-
-Frontend implementation has not started yet.
-
-The current phase is architecture, requirements, and UX planning.
+See [`../docs/frontend/rec-001-reception-today-workspace.md`](../docs/frontend/rec-001-reception-today-workspace.md) for the daily reception workspace feature brief and data contract.
