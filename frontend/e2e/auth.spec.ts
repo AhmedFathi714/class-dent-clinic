@@ -1,0 +1,103 @@
+import { expect, test, type Page } from '@playwright/test'
+
+const ownerSession = {
+  user: { id: 'owner-1', username: 'owner', email: 'owner@classdent.local', name: 'مدير Class Dent', initials: 'م', status: 'ACTIVE' },
+  clinic: { id: 'clinic-1', name: 'Class Dent' },
+  branches: [{ id: 'branch-1', name: 'الشيخ زايد' }],
+  roles: ['OWNER'],
+  permissions: ['users.manage', 'appointments.view', 'reports.view', 'settings.manage'],
+  accessToken: 'access-owner',
+}
+
+async function json(page: Page, pattern: string, body: unknown, status = 200) {
+  await page.route(pattern, (route) => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) }))
+}
+
+async function authenticated(page: Page, session = ownerSession) {
+  await json(page, '**/api/auth/refresh', { success: true, data: session })
+  await json(page, '**/api/auth/me', { success: true, data: session })
+}
+
+test('login and public password recovery routes are operational', async ({ page }) => {
+  await json(page, '**/api/auth/refresh', { error: { code: 'AUTH_UNAUTHENTICATED' } }, 401)
+  await json(page, '**/api/auth/login', { success: true, data: ownerSession })
+  await page.goto('/login')
+  await page.getByLabel('اسم المستخدم أو البريد الإلكتروني').fill('owner@classdent.local')
+  await page.getByLabel('كلمة المرور', { exact: true }).fill('OwnerSecure1')
+  await page.getByRole('button', { name: 'دخول إلى مساحة العمل' }).click()
+  await expect(page).toHaveURL(/reception\/today/)
+  await page.goto('/forgot-password')
+  await expect(page.getByRole('heading', { name: 'نسيت كلمة المرور؟' })).toBeVisible()
+  await page.goto('/reset-password?token=test-token')
+  await expect(page.getByRole('heading', { name: 'إعادة تعيين كلمة المرور' })).toBeVisible()
+})
+
+test('logout confirmation supports cancel and server-confirmed logout', async ({ page }) => {
+  await authenticated(page)
+  let logoutCalls = 0
+  await page.route('**/api/auth/logout', async (route) => { logoutCalls += 1; await route.fulfill({ status: 204 }) })
+  await page.goto('/reception/today')
+  await page.getByRole('button', { name: 'تسجيل الخروج' }).click()
+  await expect(page.getByRole('heading', { name: 'تسجيل الخروج؟' })).toBeVisible()
+  await page.getByRole('button', { name: 'رجوع' }).click()
+  expect(logoutCalls).toBe(0)
+  await expect(page).toHaveURL(/reception\/today/)
+  await page.getByRole('button', { name: 'تسجيل الخروج' }).click()
+  await page.getByRole('button', { name: 'تسجيل الخروج', exact: true }).last().click()
+  await expect(page).toHaveURL(/login/)
+  expect(logoutCalls).toBe(1)
+})
+
+test('protected and forbidden routes enforce authentication and permission UX', async ({ page }) => {
+  await json(page, '**/api/auth/refresh', { error: { code: 'AUTH_UNAUTHENTICATED' } }, 401)
+  await page.goto('/users')
+  await expect(page).toHaveURL(/login/)
+
+  const reception = { ...ownerSession, user: { ...ownerSession.user, id: 'reception-1', username: 'reception' }, roles: ['RECEPTION'], permissions: ['appointments.view'] }
+  await page.unrouteAll()
+  await authenticated(page, reception)
+  await page.goto('/users')
+  await expect(page).toHaveURL(/unauthorized/)
+})
+
+test('change password is available only from the account menu', async ({ page }) => {
+  await authenticated(page)
+  await page.goto('/reception/today')
+  await expect(page.getByText('تسجيل الخروج من كل الأجهزة')).toHaveCount(0)
+  await page.getByRole('button', { name: /مدير Class Dent/ }).click()
+  await page.getByRole('menuitem', { name: 'الأمان وتغيير كلمة المرور' }).click()
+  await expect(page).toHaveURL(/account\/change-password/)
+  await expect(page.getByLabel('كلمة المرور الحالية')).toBeVisible()
+  await expect(page.getByText('تسجيل الخروج من كل الأجهزة')).toHaveCount(0)
+})
+
+test('Owner confirms and terminates one employee session', async ({ page }) => {
+  await authenticated(page)
+  await json(page, '**/api/auth/users', { success: true, data: [{
+    id: 'user-1', username: 'sara', email: 'sara@classdent.local', name: 'سارة محمد', status: 'ACTIVE',
+    roles: [{ id: 'role-reception', code: 'RECEPTION' }], branches: [{ id: 'branch-1', name: 'الشيخ زايد' }],
+  }] })
+  await json(page, '**/api/auth/account-reference-data', { success: true, data: { roles: [{ id: 'role-reception', code: 'RECEPTION', name: 'الاستقبال' }], branches: [{ id: 'branch-1', name: 'الشيخ زايد' }] } })
+  let terminated = false
+  await page.route('**/api/auth/users/user-1/sessions', (route) => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ success: true, data: terminated ? [] : [{ id: 'session-1', device: 'Mac', browser: 'Chrome', createdAt: new Date().toISOString(), lastActiveAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 60_000).toISOString() }] }) }))
+  await page.route('**/api/auth/users/user-1/sessions/session-1', async (route) => { terminated = true; await route.fulfill({ status: 204 }) })
+  await page.goto('/users')
+  await page.getByRole('button', { name: 'عرض الجلسات النشطة' }).click()
+  await expect(page.getByText('Mac — Chrome')).toBeVisible()
+  await page.getByRole('button', { name: 'إنهاء الجلسة' }).click()
+  await expect(page.getByRole('heading', { name: 'إنهاء هذه الجلسة؟' })).toBeVisible()
+  await page.getByRole('button', { name: 'إنهاء الجلسة', exact: true }).last().click()
+  await expect(page.getByText('لا توجد جلسات نشطة.')).toBeVisible()
+})
+
+test('warns before leaving an employee form with unsaved changes', async ({ page }) => {
+  await authenticated(page)
+  await json(page, '**/api/auth/users', { success: true, data: [] })
+  await json(page, '**/api/auth/account-reference-data', { success: true, data: { roles: [{ id: 'role-owner', code: 'OWNER', name: 'Owner' }], branches: [{ id: 'branch-1', name: 'الشيخ زايد' }] } })
+  await page.goto('/users')
+  await page.getByLabel('الاسم').fill('موظف تجريبي')
+  await page.locator('a[href="/dashboard"]').click()
+  await expect(page.getByRole('heading', { name: 'لديك تعديلات غير محفوظة' })).toBeVisible()
+  await page.getByRole('button', { name: 'رجوع' }).click()
+  await expect(page).toHaveURL(/users/)
+})

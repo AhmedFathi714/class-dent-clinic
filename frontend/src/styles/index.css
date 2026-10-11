@@ -1,0 +1,49 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  font-family: 'IBM Plex Sans Arabic', sans-serif;
+  color: #171717;
+  background: #f5f1e8;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  --color-primary-dark: #171717;
+  --color-secondary-dark: #292929;
+  --color-primary-light: #f5f1e8;
+  --color-secondary-light: #fcfaf5;
+  --color-champagne-gold: #c9a45c;
+  --color-dark-gold: #a9823f;
+  --color-success: #3f7d5a;
+  --color-warning: #b78635;
+  --color-error: #b44a4a;
+  --color-info: #55758a;
+}
+
+* { box-sizing: border-box; }
+
+html { background: #f5f1e8; direction: rtl; }
+
+body {
+  min-width: 320px;
+  min-height: 100vh;
+  margin: 0;
+  background: radial-gradient(circle at 14% 8%, rgba(201, 164, 92, 0.09), transparent 26rem), #f5f1e8;
+}
+
+button, input, select, textarea { font: inherit; }
+button, a { -webkit-tap-highlight-color: transparent; }
+::selection { color: #171717; background: rgba(201, 164, 92, 0.4); }
+
+@layer components {
+  .page-container { @apply mx-auto w-full max-w-[1600px] px-4 pb-10 pt-6 sm:px-6 lg:px-8 lg:pt-8; }
+  .section-title { @apply text-lg font-semibold tracking-tight text-ink-950; }
+  .section-description { @apply mt-1 text-sm leading-6 text-ink-500; }
+  .number-ltr {
+    direction: ltr;
+    font-family: 'DM Sans', sans-serif;
+    font-variant-numeric: tabular-nums;
+  }
+  .focus-ring { @apply outline-none ring-gold-400/35 transition focus-visible:ring-4; }
+  .scrollbar-subtle { scrollbar-color: rgba(201, 164, 92, 0.35) transparent; scrollbar-width: thin; }
+}
