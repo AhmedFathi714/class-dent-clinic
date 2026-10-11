@@ -1,19 +1,21 @@
+import "dotenv/config";
 import pino from "pino";
-import { env } from "../../config/env";
+
+const nodeEnv = process.env.NODE_ENV ?? "development";
 
 const getLogLevel = (): string => {
-  if (env.NODE_ENV === "production") {
+  if (nodeEnv === "production") {
     return "info";
   }
 
-  if (env.NODE_ENV === "test") {
+  if (nodeEnv === "test") {
     return "warn";
   }
 
   return "debug";
 };
 
-const isDevelopment = env.NODE_ENV === "development";
+const isDevelopment = nodeEnv === "development";
 
 export const logger = pino({
   level: getLogLevel(),
@@ -27,6 +29,22 @@ export const logger = pino({
 
       "token",
       "*.token",
+      "accessToken",
+      "*.accessToken",
+      "refreshToken",
+      "*.refreshToken",
+      "resetToken",
+      "*.resetToken",
+      "invitationToken",
+      "*.invitationToken",
+      "tokenHash",
+      "*.tokenHash",
+      "passwordHash",
+      "*.passwordHash",
+      "req.body.password",
+      "req.body.currentPassword",
+      "req.body.newPassword",
+      "req.body.token",
 
       "authorization",
       "*.authorization",

@@ -1,0 +1,578 @@
+import express from "express";
+import request from "supertest";
+import { beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { AppError } from "../../shared/errors/appError";
+import { errorMiddleware } from "../../shared/middleware/error.middleware";
+import { AccountAdminService } from "./application/account-admin.service";
+import { AuthService } from "./application/auth.service";
+import { createAuthRouter } from "./auth.routes";
+import type {
+  AdminUserSummary,
+  AuthContext,
+  AuthUserRecord,
+  CreateInvitedUserInput,
+  OneTimeTokenRecord,
+  RefreshSessionRecord,
+  UserStatus,
+} from "./auth.types";
+import type { EmailSender } from "./contracts/email-sender";
+import type { AuthRepository } from "./contracts/auth.repository";
+import type { OneTimeTokenService } from "./contracts/one-time-token-service";
+import type { PasswordHasher } from "./contracts/password-hasher";
+import type { RateLimiter } from "./contracts/rate-limiter";
+import type { SecurityAuditEvent, SecurityAuditWriter } from "./contracts/security-audit-writer";
+import type { CreatedRefreshToken, RefreshTokenPayload, TokenService } from "./contracts/token-service";
+import { BcryptPasswordHasher } from "./infrastructure/bcrypt-password-hasher";
+import { CryptoOneTimeTokenService } from "./infrastructure/crypto-one-time-token.service";
+import { JwtTokenService } from "./infrastructure/jwt-token.service";
+
+class MemoryAuthRepository implements AuthRepository {
+  users = new Map<string, AuthUserRecord>();
+  sessions = new Map<string, RefreshSessionRecord>();
+  invitations = new Map<string, OneTimeTokenRecord>();
+  resets = new Map<string, OneTimeTokenRecord>();
+  sequence = 1;
+  roleIds = new Map<string, string[]>([["owner-1", ["role-owner"]], ["user-1", ["role-reception"]]]);
+  branchIds = new Map<string, string[]>([["owner-1", ["branch-1"]], ["user-1", ["branch-1"]]]);
+
+  async findUserByIdentifier(identifier: string) {
+    const value = identifier.toLowerCase();
+    return [...this.users.values()].find((user) => user.username === value || user.email === value) ?? null;
+  }
+
+  async findUserByEmail(email: string) {
+    return [...this.users.values()].find((user) => user.email === email.toLowerCase()) ?? null;
+  }
+
+  async findUserById(userId: string) {
+    return this.users.get(userId) ?? null;
+  }
+
+  async getAuthContext(userId: string) {
+    const user = this.users.get(userId);
+    if (!user) return null;
+    return {
+      user: { id: user.id, username: user.username, email: user.email, name: user.name, initials: user.initials, status: user.status },
+      clinic: { id: user.clinicId, name: "Class Dent" },
+      branches: [{ id: "branch-1", name: "الشيخ زايد" }],
+      roles: [user.username === "owner" ? "OWNER" : user.username === "admin" ? "ADMIN" : "RECEPTION"],
+      permissions: ["owner", "admin"].includes(user.username) ? ["users.manage", "appointments.view"] : ["appointments.view"],
+      isActive: user.status === "ACTIVE",
+    };
+  }
+
+  async createRefreshSession(session: RefreshSessionRecord) { this.sessions.set(session.id, session); }
+  async findRefreshSession(sessionId: string) { return this.sessions.get(sessionId) ?? null; }
+
+  async rotateRefreshSession(currentId: string, next: RefreshSessionRecord, revokedAt: Date) {
+    const current = this.sessions.get(currentId);
+    if (!current || current.revokedAt || current.expiresAt <= revokedAt) return false;
+    current.revokedAt = revokedAt;
+    current.revokedReason = "ROTATED";
+    this.sessions.set(next.id, next);
+    return true;
+  }
+
+  async revokeRefreshSession(sessionId: string, revokedAt: Date) {
+    const session = this.sessions.get(sessionId);
+    if (!session || session.revokedAt) return false;
+    session.revokedAt = revokedAt;
+    session.revokedReason = "LOGOUT";
+    return true;
+  }
+
+  async revokeAllRefreshSessions(userId: string, revokedAt: Date, reason: string) {
+    let count = 0;
+    for (const session of this.sessions.values()) {
+      if (session.userId === userId && !session.revokedAt) {
+        session.revokedAt = revokedAt;
+        session.revokedReason = reason;
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  async touchRefreshSession(sessionId: string, userId: string, now: Date) {
+    const session = this.sessions.get(sessionId);
+    if (!session || session.userId !== userId || session.revokedAt || session.expiresAt <= now) return false;
+    session.lastActiveAt = now;
+    return true;
+  }
+
+  async recordFailedLogin(userId: string, maximumAttempts: number, _now: Date) {
+    const user = this.users.get(userId)!;
+    user.failedLoginAttempts += 1;
+    if (user.failedLoginAttempts >= maximumAttempts) user.status = "LOCKED";
+    return user.status;
+  }
+
+  async clearFailedLogins(userId: string, _now: Date) { this.users.get(userId)!.failedLoginAttempts = 0; }
+  async listAdminUsers(_clinicId: string) { return [...this.users.values()].map((item) => this.summary(item)); }
+  async listActiveSessions(userId: string, clinicId: string, now: Date) {
+    const user = this.users.get(userId);
+    if (!user || user.clinicId !== clinicId) return null;
+    return [...this.sessions.values()]
+      .filter((session) => session.userId === userId && !session.revokedAt && session.expiresAt > now)
+      .map((session) => ({
+        id: session.id,
+        device: session.userAgent?.includes("Mac") ? "Mac" : "جهاز غير معروف",
+        browser: session.userAgent?.includes("Chrome") ? "Chrome" : "متصفح غير معروف",
+        createdAt: session.createdAt,
+        lastActiveAt: session.lastActiveAt,
+        expiresAt: session.expiresAt,
+      }));
+  }
+  async revokeUserSession(sessionId: string, userId: string, clinicId: string, revokedAt: Date) {
+    const user = this.users.get(userId);
+    const session = this.sessions.get(sessionId);
+    if (!user || user.clinicId !== clinicId || !session || session.userId !== userId || session.revokedAt) return false;
+    session.revokedAt = revokedAt;
+    session.revokedReason = "ADMIN_TERMINATED";
+    return true;
+  }
+  async getAccountReferenceData(_clinicId: string) { return { roles: [{ id: "role-owner", code: "OWNER", name: "Owner" }, { id: "role-reception", code: "RECEPTION", name: "Reception" }], branches: [{ id: "branch-1", name: "الشيخ زايد" }] }; }
+  async roleIdsBelongToClinic(_clinicId: string, roleIds: string[]) { return roleIds.every((id) => ["role-owner", "role-reception"].includes(id)); }
+  async branchIdsBelongToClinic(_clinicId: string, branchIds: string[]) { return branchIds.every((id) => id === "branch-1"); }
+  async userIdentityExists(clinicId: string, username: string, email: string) {
+    return [...this.users.values()].some((user) => user.clinicId === clinicId && (user.username === username || user.email === email));
+  }
+
+  async createInvitedUser(input: CreateInvitedUserInput): Promise<AdminUserSummary> {
+    const id = `user-${++this.sequence}`;
+    const user: AuthUserRecord = {
+      id,
+      clinicId: input.clinicId,
+      username: input.username,
+      email: input.email,
+      name: input.displayName,
+      initials: input.displayName.charAt(0),
+      passwordHash: null,
+      status: "INVITED",
+      failedLoginAttempts: 0,
+    };
+    this.users.set(id, user);
+    this.roleIds.set(id, input.roleIds);
+    this.branchIds.set(id, input.branchIds);
+    this.invitations.set(input.invitation.tokenHash, { userId: id, ...input.invitation });
+    return this.summary(user);
+  }
+
+  async createInvitation(record: OneTimeTokenRecord & { createdByUserId: string }) {
+    for (const invitation of this.invitations.values()) if (invitation.userId === record.userId) invitation.usedAt = new Date();
+    this.invitations.set(record.tokenHash, record);
+  }
+
+  async acceptInvitation(tokenHash: string, passwordHash: string, now: Date) {
+    const invitation = this.invitations.get(tokenHash);
+    const user = invitation ? this.users.get(invitation.userId) : null;
+    if (!invitation || invitation.usedAt || invitation.expiresAt <= now || user?.status !== "INVITED") return null;
+    invitation.usedAt = now;
+    user.passwordHash = passwordHash;
+    user.status = "ACTIVE";
+    return user.id;
+  }
+
+  async createPasswordReset(record: OneTimeTokenRecord) {
+    for (const reset of this.resets.values()) if (reset.userId === record.userId) reset.usedAt = new Date();
+    this.resets.set(record.tokenHash, record);
+  }
+
+  async completePasswordReset(tokenHash: string, passwordHash: string, now: Date) {
+    const reset = this.resets.get(tokenHash);
+    const user = reset ? this.users.get(reset.userId) : null;
+    if (!reset || reset.usedAt || reset.expiresAt <= now || !user || !["ACTIVE", "LOCKED"].includes(user.status)) return null;
+    reset.usedAt = now;
+    user.passwordHash = passwordHash;
+    user.status = "ACTIVE";
+    user.failedLoginAttempts = 0;
+    await this.revokeAllRefreshSessions(user.id, now, "PASSWORD_RESET");
+    return user.id;
+  }
+
+  async changeOwnPassword(userId: string, passwordHash: string, now: Date) {
+    this.users.get(userId)!.passwordHash = passwordHash;
+    await this.revokeAllRefreshSessions(userId, now, "PASSWORD_CHANGED");
+  }
+
+  async setUserStatus(userId: string, clinicId: string, status: UserStatus, now: Date) {
+    const user = this.users.get(userId);
+    if (!user || user.clinicId !== clinicId) return null;
+    if (user.status === "ACTIVE" && status !== "ACTIVE" && this.roleIds.get(userId)?.includes("role-owner") && this.activeOwnerCount() <= 1) return { blockedReason: "LAST_ACTIVE_OWNER" } as const;
+    user.status = status === "ACTIVE" && !user.passwordHash ? "INVITED" : status;
+    if (user.status !== "ACTIVE") await this.revokeAllRefreshSessions(userId, now, user.status);
+    return { value: this.summary(user) };
+  }
+
+  async setUserRoles(userId: string, clinicId: string, roleIds: string[]) {
+    const target = this.users.get(userId);
+    if (!target || target.clinicId !== clinicId) return null;
+    if (target.status === "ACTIVE" && this.roleIds.get(userId)?.includes("role-owner") && !roleIds.includes("role-owner") && this.activeOwnerCount() <= 1) return { blockedReason: "LAST_ACTIVE_OWNER" } as const;
+    this.roleIds.set(userId, roleIds);
+    return { value: this.summary(target) };
+  }
+
+  async setUserBranches(userId: string, clinicId: string, branchIds: string[]) {
+    const target = this.users.get(userId);
+    if (!target || target.clinicId !== clinicId) return null;
+    this.branchIds.set(userId, branchIds);
+    return this.summary(target);
+  }
+
+  private activeOwnerCount() { return [...this.users.values()].filter((item) => item.status === "ACTIVE" && this.roleIds.get(item.id)?.includes("role-owner")).length; }
+
+  private summary(user: AuthUserRecord): AdminUserSummary {
+    const roles = (this.roleIds.get(user.id) ?? []).map((id) => ({ id, code: id === "role-owner" ? "OWNER" : "RECEPTION" }));
+    const branches = (this.branchIds.get(user.id) ?? []).map((id) => ({ id, name: "الشيخ زايد" }));
+    return { id: user.id, username: user.username, email: user.email, name: user.name, status: user.status, roles, branches };
+  }
+}
+
+class FakePasswordHasher implements PasswordHasher {
+  async hash(password: string) { return `hashed:${password}`; }
+  async compare(password: string, hash: string) { return hash === `hashed:${password}`; }
+}
+
+class FakeTokenService implements TokenService {
+  private sequence = 0;
+  createAccessToken(userId: string, sessionId: string) { return `access:${userId}:${sessionId}`; }
+  createRefreshToken(userId: string): CreatedRefreshToken {
+    const sessionId = `session-${++this.sequence}`;
+    return { sessionId, token: `refresh:${userId}:${sessionId}`, expiresAt: new Date(Date.now() + 60_000) };
+  }
+  verifyAccessToken(token: string) {
+    const [type, userId, sessionId] = token.split(":");
+    if (type !== "access" || !userId || !sessionId) throw this.unauthenticated();
+    return { userId, sessionId };
+  }
+  verifyRefreshToken(token: string): RefreshTokenPayload {
+    const [type, userId, sessionId] = token.split(":");
+    if (type !== "refresh" || !userId || !sessionId) throw this.unauthenticated();
+    return { userId, sessionId };
+  }
+  private unauthenticated() { return new AppError("Authentication is required", 401, "AUTH_UNAUTHENTICATED"); }
+}
+
+class FakeOneTimeTokens implements OneTimeTokenService {
+  private sequence = 0;
+  create() { const value = `opaque-${++this.sequence}`; return { value, hash: this.hash(value) }; }
+  hash(value: string) { return `hash:${value}`; }
+}
+
+class FakeNotifier implements EmailSender {
+  invitations: Array<{ email: string; token: string }> = [];
+  resets: Array<{ email: string; token: string }> = [];
+  async sendInvitation(input: { email: string; name: string; token: string }) { this.invitations.push(input); }
+  async sendPasswordReset(input: { email: string; name: string; token: string }) { this.resets.push(input); }
+  async sendPasswordChanged(_input: { email: string; name: string }) {}
+}
+
+class FakeAudit implements SecurityAuditWriter {
+  events: SecurityAuditEvent[] = [];
+  async record(event: SecurityAuditEvent) { this.events.push(event); }
+}
+
+class AllowRateLimiter implements RateLimiter {
+  async consume() { return { allowed: true, retryAfterSeconds: 0 }; }
+}
+
+function user(id: string, username: string, status: UserStatus = "ACTIVE"): AuthUserRecord {
+  return {
+    id,
+    clinicId: "clinic-1",
+    username,
+    email: `${username}@classdent.local`,
+    name: username === "owner" ? "مدير Class Dent" : "سارة محمد",
+    initials: username === "owner" ? "م" : "س",
+    passwordHash: status === "INVITED" ? null : "hashed:ReceptionDev!2026",
+    status,
+    failedLoginAttempts: 0,
+  };
+}
+
+describe("complete auth lifecycle", () => {
+  let repository: MemoryAuthRepository;
+  let notifier: FakeNotifier;
+  let oneTimeTokens: FakeOneTimeTokens;
+  let audit: FakeAudit;
+  let authService: AuthService;
+  let adminService: AccountAdminService;
+  let app: express.Express;
+
+  beforeAll(() => {
+    process.env.JWT_ACCESS_SECRET = "test-access-secret-with-at-least-32-characters";
+    process.env.JWT_REFRESH_SECRET = "test-refresh-secret-with-at-least-32-characters";
+  });
+
+  beforeEach(() => {
+    repository = new MemoryAuthRepository();
+    repository.users.set("user-1", user("user-1", "reception"));
+    repository.users.set("owner-1", user("owner-1", "owner"));
+    notifier = new FakeNotifier();
+    audit = new FakeAudit();
+    oneTimeTokens = new FakeOneTimeTokens();
+    authService = new AuthService(repository, new FakePasswordHasher(), new FakeTokenService(), oneTimeTokens, notifier, audit);
+    adminService = new AccountAdminService(repository, oneTimeTokens, notifier, audit);
+    app = express();
+    app.use(express.json());
+    app.use("/api/auth", createAuthRouter({ authService, accountAdminService: adminService, rateLimiter: new AllowRateLimiter() }));
+    app.use(errorMiddleware);
+  });
+
+  async function login(identifier = "reception") {
+    return request(app).post("/api/auth/login").send({ identifier, password: "ReceptionDev!2026" });
+  }
+
+  it("logs in an active user and returns roles, permissions, branch and an access token", async () => {
+    const response = await login();
+    expect(response.status).toBe(200);
+    expect(response.body.data).toMatchObject({ roles: ["RECEPTION"], permissions: ["appointments.view"] });
+    expect(response.body.data.accessToken).toContain("access:user-1:");
+    expect(response.body.data.refreshToken).toBeUndefined();
+    expect(response.headers["set-cookie"][0]).toContain("HttpOnly");
+  });
+
+  it("locks an account after repeated bad passwords", async () => {
+    for (let attempt = 1; attempt <= 4; attempt += 1) expect((await request(app).post("/api/auth/login").send({ identifier: "reception", password: "wrong" })).status).toBe(401);
+    const locked = await request(app).post("/api/auth/login").send({ identifier: "reception", password: "wrong" });
+    expect(locked.status).toBe(423);
+    expect(repository.users.get("user-1")?.status).toBe("LOCKED");
+  });
+
+  it("returns the same safe 401 for an unknown login identifier", async () => {
+    const response = await request(app).post("/api/auth/login").send({ identifier: "missing@classdent.local", password: "WrongPassword1" });
+    expect(response.status).toBe(401);
+    expect(response.body.error.code).toBe("AUTH_INVALID_CREDENTIALS");
+  });
+
+  it("rejects invited and disabled accounts", async () => {
+    repository.users.set("invited-1", user("invited-1", "invited", "INVITED"));
+    repository.users.set("disabled-1", user("disabled-1", "disabled", "DISABLED"));
+    expect((await login("invited")).status).toBe(401);
+    expect((await login("disabled")).status).toBe(403);
+  });
+
+  it("requires an active server-side session for /auth/me", async () => {
+    expect((await request(app).get("/api/auth/me")).status).toBe(401);
+    const session = await login();
+    expect((await request(app).get("/api/auth/me").set("Authorization", `Bearer ${session.body.data.accessToken}`)).status).toBe(200);
+  });
+
+  it("rotates refresh credentials and rejects reuse", async () => {
+    const session = await login();
+    const oldCookie = session.headers["set-cookie"][0].split(";")[0];
+    await request(app).post("/api/auth/refresh").set("Cookie", oldCookie).expect(200);
+    await request(app).post("/api/auth/refresh").set("Cookie", oldCookie).expect(401);
+  });
+
+  it("rejects an invalid refresh credential", async () => {
+    await request(app).post("/api/auth/refresh").set("Cookie", "class_dent_refresh=invalid").expect(401);
+  });
+
+  it("logout revokes both refresh use and access through its session", async () => {
+    const session = await login();
+    const cookie = session.headers["set-cookie"][0].split(";")[0];
+    const access = session.body.data.accessToken;
+    await request(app).post("/api/auth/logout").set("Cookie", cookie).set("Authorization", `Bearer ${access}`).expect(204);
+    await request(app).post("/api/auth/refresh").set("Cookie", cookie).expect(401);
+    await request(app).get("/api/auth/me").set("Authorization", `Bearer ${access}`).expect(401);
+  });
+
+  it("lets an Owner terminate one employee session without revoking the others", async () => {
+    const owner = await login("owner");
+    const first = await request(app).post("/api/auth/login").set("User-Agent", "Mozilla Mac Chrome/123").send({ identifier: "reception", password: "ReceptionDev!2026" });
+    const second = await login();
+    const firstSessionId = first.body.data.accessToken.split(":")[2];
+    const listed = await request(app).get("/api/auth/users/user-1/sessions").set("Authorization", `Bearer ${owner.body.data.accessToken}`).expect(200);
+    expect(listed.body.data).toHaveLength(2);
+    expect(listed.body.data.find((session: { id: string }) => session.id === firstSessionId)).toMatchObject({ device: "Mac", browser: "Chrome" });
+    await request(app).delete(`/api/auth/users/user-1/sessions/${firstSessionId}`).set("Authorization", `Bearer ${owner.body.data.accessToken}`).expect(204);
+    await request(app).get("/api/auth/me").set("Authorization", `Bearer ${first.body.data.accessToken}`).expect(401);
+    await request(app).get("/api/auth/me").set("Authorization", `Bearer ${second.body.data.accessToken}`).expect(200);
+    expect(audit.events.at(-1)?.action).toBe("SESSION_TERMINATED");
+  });
+
+  it("allows an Owner to invite a user and the invitation is single-use", async () => {
+    const owner = await login("owner");
+    const created = await request(app).post("/api/auth/users")
+      .set("Authorization", `Bearer ${owner.body.data.accessToken}`)
+      .send({ username: "new.user", email: "new.user@classdent.local", displayName: "موظف جديد", roleIds: ["role-reception"], branchIds: ["branch-1"] });
+    expect(created.status).toBe(201);
+    expect(created.body.data.status).toBe("INVITED");
+    expect(notifier.invitations).toHaveLength(1);
+
+    const invitationToken = notifier.invitations[0].token;
+    await request(app).post("/api/auth/invitations/accept").send({ token: invitationToken, password: "NewSecure1Pass" }).expect(204);
+    await request(app).post("/api/auth/invitations/accept").send({ token: invitationToken, password: "NewSecure1Pass" }).expect(400);
+    expect(repository.users.get(created.body.data.id)?.status).toBe("ACTIVE");
+  });
+
+  it("enforces users.manage on account provisioning", async () => {
+    const reception = await login();
+    await request(app).post("/api/auth/users")
+      .set("Authorization", `Bearer ${reception.body.data.accessToken}`)
+      .send({ username: "blocked", email: "blocked@classdent.local", displayName: "Blocked User", roleIds: ["role-reception"], branchIds: ["branch-1"] })
+      .expect(403);
+  });
+
+  it("uses identical forgot-password responses and never sends for an unknown email", async () => {
+    const known = await request(app).post("/api/auth/forgot-password").send({ email: "reception@classdent.local" });
+    const unknown = await request(app).post("/api/auth/forgot-password").send({ email: "missing@classdent.local" });
+    expect(known.status).toBe(202);
+    expect(unknown.status).toBe(202);
+    expect(known.body).toEqual(unknown.body);
+    expect(notifier.resets).toHaveLength(1);
+  });
+
+  it("uses reset tokens once and revokes existing sessions", async () => {
+    const session = await login();
+    await request(app).post("/api/auth/forgot-password").send({ email: "reception@classdent.local" }).expect(202);
+    const token = notifier.resets[0].token;
+    await request(app).post("/api/auth/reset-password").send({ token, password: "ResetSecure1Pass" }).expect(204);
+    await request(app).post("/api/auth/reset-password").send({ token, password: "ResetSecure1Pass" }).expect(400);
+    await request(app).get("/api/auth/me").set("Authorization", `Bearer ${session.body.data.accessToken}`).expect(401);
+  });
+
+  it("rejects an expired password reset token", async () => {
+    await request(app).post("/api/auth/forgot-password").send({ email: "reception@classdent.local" }).expect(202);
+    const token = notifier.resets[0].token;
+    repository.resets.get(oneTimeTokens.hash(token))!.expiresAt = new Date(Date.now() - 1);
+    await request(app).post("/api/auth/reset-password").send({ token, password: "ResetSecure1Pass" }).expect(400);
+  });
+
+  it("changes only the authenticated user's password and rejects target identity fields", async () => {
+    const session = await login();
+    const ownerHash = repository.users.get("owner-1")?.passwordHash;
+    await request(app).post("/api/auth/change-password")
+      .set("Authorization", `Bearer ${session.body.data.accessToken}`)
+      .send({ currentPassword: "wrong", newPassword: "ChangedSecure1" })
+      .expect(401);
+    await request(app).post("/api/auth/change-password")
+      .set("Authorization", `Bearer ${session.body.data.accessToken}`)
+      .send({
+        currentPassword: "ReceptionDev!2026",
+        newPassword: "ChangedSecure1",
+        userId: "owner-1",
+        email: "owner@classdent.local",
+        username: "owner",
+      })
+      .expect(400);
+    expect(repository.users.get("user-1")?.passwordHash).toBe("hashed:ReceptionDev!2026");
+    expect(repository.users.get("owner-1")?.passwordHash).toBe(ownerHash);
+
+    await request(app).post("/api/auth/change-password")
+      .set("Authorization", `Bearer ${session.body.data.accessToken}`)
+      .send({ currentPassword: "ReceptionDev!2026", newPassword: "ChangedSecure1" })
+      .expect(204);
+    expect(repository.users.get("user-1")?.passwordHash).toBe("hashed:ChangedSecure1");
+    expect(repository.users.get("owner-1")?.passwordHash).toBe(ownerHash);
+    await request(app).get("/api/auth/me").set("Authorization", `Bearer ${session.body.data.accessToken}`).expect(401);
+  });
+
+  it("allows only a permitted admin to request an employee reset and never accepts a replacement password", async () => {
+    const owner = await login("owner");
+    const reception = await login();
+    const originalHash = repository.users.get("user-1")?.passwordHash;
+
+    await request(app).post("/api/auth/users/owner-1/password-reset")
+      .set("Authorization", `Bearer ${reception.body.data.accessToken}`)
+      .send({ password: "AttackerChosen1" })
+      .expect(403);
+
+    await request(app).post("/api/auth/users/user-1/password-reset")
+      .set("Authorization", `Bearer ${owner.body.data.accessToken}`)
+      .send({ password: "AdminChosen1", newPassword: "AdminChosen2" })
+      .expect(400);
+
+    await request(app).post("/api/auth/users/user-1/password-reset")
+      .set("Authorization", `Bearer ${owner.body.data.accessToken}`)
+      .expect(204);
+
+    expect(repository.users.get("user-1")?.passwordHash).toBe(originalHash);
+    expect(notifier.resets).toHaveLength(1);
+  });
+
+  it("disables an account, revokes sessions, and allows administrative reactivation", async () => {
+    const owner = await login("owner");
+    const reception = await login();
+    const disabled = await request(app).patch("/api/auth/users/user-1/status")
+      .set("Authorization", `Bearer ${owner.body.data.accessToken}`)
+      .send({ enabled: false });
+    expect(disabled.body.data.status).toBe("DISABLED");
+    await request(app).get("/api/auth/me").set("Authorization", `Bearer ${reception.body.data.accessToken}`).expect(401);
+    const reactivated = await request(app).patch("/api/auth/users/user-1/status")
+      .set("Authorization", `Bearer ${owner.body.data.accessToken}`)
+      .send({ enabled: true });
+    expect(reactivated.body.data.status).toBe("ACTIVE");
+  });
+
+  it("protects the last active Owner from disable and role removal", async () => {
+    repository.users.set("admin-1", user("admin-1", "admin"));
+    repository.roleIds.set("admin-1", ["role-reception"]);
+    repository.branchIds.set("admin-1", ["branch-1"]);
+    const admin = await login("admin");
+    await request(app).patch("/api/auth/users/owner-1/status")
+      .set("Authorization", `Bearer ${admin.body.data.accessToken}`)
+      .send({ enabled: false })
+      .expect(409);
+    await request(app).put("/api/auth/users/owner-1/roles")
+      .set("Authorization", `Bearer ${admin.body.data.accessToken}`)
+      .send({ roleIds: ["role-reception"] })
+      .expect(409);
+    expect(repository.users.get("owner-1")?.status).toBe("ACTIVE");
+    expect(repository.roleIds.get("owner-1")).toContain("role-owner");
+  });
+
+  it("allows authorized role and branch changes and records secret-free audit events", async () => {
+    const owner = await login("owner");
+    await request(app).put("/api/auth/users/user-1/roles")
+      .set("Authorization", `Bearer ${owner.body.data.accessToken}`)
+      .send({ roleIds: ["role-reception"] })
+      .expect(200);
+    await request(app).put("/api/auth/users/user-1/branches")
+      .set("Authorization", `Bearer ${owner.body.data.accessToken}`)
+      .send({ branchIds: ["branch-1"] })
+      .expect(200);
+    expect(audit.events.map((event) => event.action)).toEqual(expect.arrayContaining(["ROLES_CHANGED", "BRANCH_ACCESS_CHANGED"]));
+    expect(JSON.stringify(audit.events)).not.toContain("opaque-");
+  });
+
+  it("returns 429 with Retry-After when a sensitive operation is rate limited", async () => {
+    const denied: RateLimiter = { consume: async () => ({ allowed: false, retryAfterSeconds: 60 }) };
+    const limitedApp = express();
+    limitedApp.use(express.json());
+    limitedApp.use("/api/auth", createAuthRouter({ authService, accountAdminService: adminService, rateLimiter: denied }));
+    limitedApp.use(errorMiddleware);
+    const response = await request(limitedApp).post("/api/auth/login").send({ identifier: "reception", password: "wrong" });
+    expect(response.status).toBe(429);
+    expect(response.headers["retry-after"]).toBe("60");
+  });
+});
+
+describe("security infrastructure", () => {
+  it("hashes passwords with bcrypt", async () => {
+    const hasher = new BcryptPasswordHasher(4);
+    const hash = await hasher.hash("example-password");
+    expect(hash).not.toBe("example-password");
+    expect(await hasher.compare("example-password", hash)).toBe(true);
+  });
+
+  it("binds access JWTs to a session and refresh JWTs to a jti", () => {
+    const tokens = new JwtTokenService();
+    const access = tokens.createAccessToken("user-1", "session-1");
+    const refresh = tokens.createRefreshToken("user-1");
+    expect(tokens.verifyAccessToken(access)).toEqual({ userId: "user-1", sessionId: "session-1" });
+    expect(tokens.verifyRefreshToken(refresh.token)).toEqual({ userId: "user-1", sessionId: refresh.sessionId });
+  });
+
+  it("creates high-entropy opaque tokens and stores only deterministic hashes", () => {
+    const tokens = new CryptoOneTimeTokenService();
+    const first = tokens.create();
+    const second = tokens.create();
+    expect(first.value).not.toBe(second.value);
+    expect(first.value.length).toBeGreaterThanOrEqual(40);
+    expect(first.hash).toHaveLength(64);
+    expect(tokens.hash(first.value)).toBe(first.hash);
+    expect(first.hash).not.toContain(first.value);
+  });
+});

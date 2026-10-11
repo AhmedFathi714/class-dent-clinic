@@ -1,0 +1,533 @@
+import type { Knex } from "knex";
+import { db } from "../../../shared/database/knex";
+import type {
+  AccountMutationResult,
+  AccountReferenceData,
+  ActiveSessionSummary,
+  AdminUserSummary,
+  AuthContext,
+  AuthUserRecord,
+  CreateInvitedUserInput,
+  OneTimeTokenRecord,
+  RefreshSessionRecord,
+  UserStatus,
+} from "../auth.types";
+import type { AuthRepository } from "../contracts/auth.repository";
+
+interface UserRow {
+  id: string;
+  clinic_id: string;
+  username: string;
+  email: string | null;
+  display_name: string;
+  password_hash: string | null;
+  status: UserStatus;
+  failed_login_attempts: number;
+}
+
+export class KnexAuthRepository implements AuthRepository {
+  async findUserByIdentifier(identifier: string): Promise<AuthUserRecord | null> {
+    const normalized = identifier.trim().toLowerCase();
+    const row = await db<UserRow>("users")
+      .whereRaw("LOWER(username) = ? OR LOWER(COALESCE(email, '')) = ?", [normalized, normalized])
+      .first();
+    return row ? this.mapUser(row) : null;
+  }
+
+  async findUserByEmail(email: string): Promise<AuthUserRecord | null> {
+    const row = await db<UserRow>("users")
+      .whereRaw("LOWER(email) = ?", [email.trim().toLowerCase()])
+      .first();
+    return row ? this.mapUser(row) : null;
+  }
+
+  async findUserById(userId: string): Promise<AuthUserRecord | null> {
+    const row = await db<UserRow>("users").where({ id: userId }).first();
+    return row ? this.mapUser(row) : null;
+  }
+
+  async getAuthContext(userId: string): Promise<(AuthContext & { isActive: boolean }) | null> {
+    const user = await db<UserRow>("users").where({ id: userId }).first();
+    if (!user) return null;
+
+    const clinic = await db("clinics").select("id", "name").where({ id: user.clinic_id }).first();
+    if (!clinic) return null;
+
+    const [branches, roleRows, permissionRows] = await Promise.all([
+      db("branches")
+        .select("branches.id", "branches.name")
+        .join("user_branches", "branches.id", "user_branches.branch_id")
+        .where("user_branches.user_id", userId)
+        .andWhere("branches.is_active", true)
+        .orderBy("branches.name"),
+      db("roles")
+        .select("roles.code")
+        .join("user_roles", "roles.id", "user_roles.role_id")
+        .where("user_roles.user_id", userId)
+        .andWhere("roles.is_active", true)
+        .orderBy("roles.code"),
+      db("permissions")
+        .distinct("permissions.code")
+        .join("role_permissions", "permissions.id", "role_permissions.permission_id")
+        .join("roles", "role_permissions.role_id", "roles.id")
+        .join("user_roles", "roles.id", "user_roles.role_id")
+        .where("user_roles.user_id", userId)
+        .andWhere("roles.is_active", true)
+        .andWhere("permissions.is_active", true)
+        .orderBy("permissions.code"),
+    ]);
+
+    return {
+      user: {
+        id: user.id,
+        username: user.username,
+        email: user.email ?? "",
+        name: user.display_name,
+        initials: user.display_name.trim().charAt(0),
+        status: user.status,
+      },
+      clinic,
+      branches,
+      roles: roleRows.map((row) => row.code),
+      permissions: permissionRows.map((row) => row.code),
+      isActive: user.status === "ACTIVE",
+    };
+  }
+
+  async createRefreshSession(session: RefreshSessionRecord): Promise<void> {
+    await db("auth_sessions").insert(this.toSessionRow(session));
+  }
+
+  async findRefreshSession(sessionId: string): Promise<RefreshSessionRecord | null> {
+    const row = await db("auth_sessions").where({ id: sessionId }).first();
+    return row ? this.mapSession(row) : null;
+  }
+
+  async rotateRefreshSession(currentSessionId: string, nextSession: RefreshSessionRecord, revokedAt: Date): Promise<boolean> {
+    return db.transaction(async (transaction) => {
+      const revokedCount = await transaction("auth_sessions")
+        .where({ id: currentSessionId })
+        .whereNull("revoked_at")
+        .andWhere("expires_at", ">", revokedAt)
+        .update({ revoked_at: revokedAt, revoked_reason: "ROTATED" });
+      if (revokedCount !== 1) return false;
+      await transaction("auth_sessions").insert(this.toSessionRow(nextSession));
+      return true;
+    });
+  }
+
+  async revokeRefreshSession(sessionId: string, revokedAt: Date): Promise<boolean> {
+    const count = await db("auth_sessions")
+      .where({ id: sessionId })
+      .whereNull("revoked_at")
+      .update({ revoked_at: revokedAt, revoked_reason: "LOGOUT" });
+    return count === 1;
+  }
+
+  async revokeAllRefreshSessions(userId: string, revokedAt: Date, reason: string): Promise<number> {
+    return db("auth_sessions")
+      .where({ user_id: userId })
+      .whereNull("revoked_at")
+      .update({ revoked_at: revokedAt, revoked_reason: reason });
+  }
+
+  async touchRefreshSession(sessionId: string, userId: string, now: Date): Promise<boolean> {
+    const count = await db("auth_sessions")
+      .where({ id: sessionId, user_id: userId })
+      .whereNull("revoked_at")
+      .andWhere("expires_at", ">", now)
+      .update({ last_active_at: now });
+    return count === 1;
+  }
+
+  async recordFailedLogin(userId: string, maximumAttempts: number, now: Date): Promise<UserStatus> {
+    return db.transaction(async (transaction) => {
+      const user = await transaction<UserRow>("users").where({ id: userId }).forUpdate().first();
+      if (!user) return "DISABLED";
+      const attempts = Number(user.failed_login_attempts) + 1;
+      const shouldLock = attempts >= maximumAttempts && user.status === "ACTIVE";
+      await transaction("users").where({ id: userId }).update({
+        failed_login_attempts: attempts,
+        status: shouldLock ? "LOCKED" : user.status,
+        locked_at: shouldLock ? now : null,
+        updated_at: now,
+      });
+      return shouldLock ? "LOCKED" : user.status;
+    });
+  }
+
+  async clearFailedLogins(userId: string, now: Date): Promise<void> {
+    await db("users").where({ id: userId }).update({
+      failed_login_attempts: 0,
+      locked_at: null,
+      last_login_at: now,
+      updated_at: now,
+    });
+  }
+
+  async listAdminUsers(clinicId: string): Promise<AdminUserSummary[]> {
+    const rows = await db("users")
+      .select("id")
+      .where({ clinic_id: clinicId })
+      .orderBy("display_name");
+    return Promise.all(rows.map((row) => this.findAdminUserById(String(row.id), clinicId, db)));
+  }
+
+  async listActiveSessions(userId: string, clinicId: string, now: Date): Promise<ActiveSessionSummary[] | null> {
+    const user = await db("users").select("id").where({ id: userId, clinic_id: clinicId }).first();
+    if (!user) return null;
+    const rows = await db("auth_sessions")
+      .select("id", "user_agent", "created_at", "last_active_at", "expires_at")
+      .where({ user_id: userId })
+      .whereNull("revoked_at")
+      .andWhere("expires_at", ">", now)
+      .orderBy("last_active_at", "desc");
+    return rows.map((row) => {
+      const client = this.describeClient(row.user_agent ? String(row.user_agent) : null);
+      return {
+        id: String(row.id),
+        ...client,
+        createdAt: new Date(String(row.created_at)),
+        lastActiveAt: new Date(String(row.last_active_at)),
+        expiresAt: new Date(String(row.expires_at)),
+      };
+    });
+  }
+
+  async revokeUserSession(sessionId: string, userId: string, clinicId: string, revokedAt: Date): Promise<boolean> {
+    const count = await db("auth_sessions")
+      .where({ id: sessionId, user_id: userId })
+      .whereNull("revoked_at")
+      .whereExists(db("users").select(db.raw("1")).whereRaw("users.id = auth_sessions.user_id").andWhere("users.clinic_id", clinicId))
+      .update({ revoked_at: revokedAt, revoked_reason: "ADMIN_TERMINATED" });
+    return count === 1;
+  }
+
+  async getAccountReferenceData(clinicId: string): Promise<AccountReferenceData> {
+    const [roles, branches] = await Promise.all([
+      db("roles").select("id", "code", "name").where({ clinic_id: clinicId, is_active: true }).orderBy("name"),
+      db("branches").select("id", "name").where({ clinic_id: clinicId, is_active: true }).orderBy("name"),
+    ]);
+    return { roles, branches };
+  }
+
+  async roleIdsBelongToClinic(clinicId: string, roleIds: string[]): Promise<boolean> {
+    if (roleIds.length === 0) return false;
+    const [{ count }] = await db("roles")
+      .where({ clinic_id: clinicId, is_active: true })
+      .whereIn("id", [...new Set(roleIds)])
+      .countDistinct("id as count");
+    return Number(count) === new Set(roleIds).size;
+  }
+
+  async branchIdsBelongToClinic(clinicId: string, branchIds: string[]): Promise<boolean> {
+    if (branchIds.length === 0) return false;
+    const [{ count }] = await db("branches")
+      .where({ clinic_id: clinicId, is_active: true })
+      .whereIn("id", [...new Set(branchIds)])
+      .countDistinct("id as count");
+    return Number(count) === new Set(branchIds).size;
+  }
+
+  async userIdentityExists(clinicId: string, username: string, email: string): Promise<boolean> {
+    const row = await db("users")
+      .select("id")
+      .where({ clinic_id: clinicId })
+      .andWhere((builder) => builder.whereRaw("LOWER(username) = ?", [username.toLowerCase()]).orWhereRaw("LOWER(email) = ?", [email.toLowerCase()]))
+      .first();
+    return Boolean(row);
+  }
+
+  async createInvitedUser(input: CreateInvitedUserInput): Promise<AdminUserSummary> {
+    return db.transaction(async (transaction) => {
+      const [user] = await transaction("users").insert({
+        clinic_id: input.clinicId,
+        username: input.username,
+        email: input.email,
+        display_name: input.displayName,
+        phone: input.phone ?? null,
+        password_hash: null,
+        status: "INVITED",
+      }).returning(["id", "username", "email", "display_name", "status"]);
+
+      await transaction("user_roles").insert(input.roleIds.map((roleId) => ({
+        clinic_id: input.clinicId,
+        user_id: user.id,
+        role_id: roleId,
+      })));
+      await transaction("user_branches").insert(input.branchIds.map((branchId) => ({
+        clinic_id: input.clinicId,
+        user_id: user.id,
+        branch_id: branchId,
+      })));
+      await transaction("auth_invitations").insert({
+        user_id: user.id,
+        created_by_user_id: input.invitation.createdByUserId,
+        token_hash: input.invitation.tokenHash,
+        expires_at: input.invitation.expiresAt,
+        used_at: null,
+      });
+      return this.findAdminUserById(String(user.id), input.clinicId, transaction);
+    });
+  }
+
+  async createInvitation(record: OneTimeTokenRecord & { createdByUserId: string }): Promise<void> {
+    await db.transaction(async (transaction) => {
+      const now = new Date();
+      await transaction("auth_invitations").where({ user_id: record.userId }).whereNull("used_at").update({ used_at: now });
+      await transaction("auth_invitations").insert({
+        user_id: record.userId,
+        created_by_user_id: record.createdByUserId,
+        token_hash: record.tokenHash,
+        expires_at: record.expiresAt,
+        used_at: null,
+      });
+    });
+  }
+
+  async acceptInvitation(tokenHash: string, passwordHash: string, now: Date): Promise<string | null> {
+    return db.transaction(async (transaction) => {
+      const invitation = await transaction("auth_invitations as invitations")
+        .join("users", "users.id", "invitations.user_id")
+        .select("invitations.id", "invitations.user_id", "invitations.expires_at", "invitations.used_at", "users.status")
+        .where("invitations.token_hash", tokenHash)
+        .forUpdate()
+        .first();
+      if (!invitation || invitation.used_at || new Date(invitation.expires_at) <= now || invitation.status !== "INVITED") return null;
+
+      await transaction("auth_invitations").where({ id: invitation.id }).update({ used_at: now });
+      await transaction("users").where({ id: invitation.user_id }).update({
+        password_hash: passwordHash,
+        password_changed_at: now,
+        status: "ACTIVE",
+        failed_login_attempts: 0,
+        locked_at: null,
+        updated_at: now,
+      });
+      return invitation.user_id;
+    });
+  }
+
+  async createPasswordReset(record: OneTimeTokenRecord): Promise<void> {
+    await db.transaction(async (transaction) => {
+      const now = new Date();
+      await transaction("password_reset_tokens").where({ user_id: record.userId }).whereNull("used_at").update({ used_at: now });
+      await transaction("password_reset_tokens").insert({
+        user_id: record.userId,
+        token_hash: record.tokenHash,
+        expires_at: record.expiresAt,
+        used_at: null,
+      });
+    });
+  }
+
+  async completePasswordReset(tokenHash: string, passwordHash: string, now: Date): Promise<string | null> {
+    return db.transaction(async (transaction) => {
+      const reset = await transaction("password_reset_tokens as resets")
+        .join("users", "users.id", "resets.user_id")
+        .select("resets.id", "resets.user_id", "resets.expires_at", "resets.used_at", "users.status")
+        .where("resets.token_hash", tokenHash)
+        .forUpdate()
+        .first();
+      if (!reset || reset.used_at || new Date(reset.expires_at) <= now || !["ACTIVE", "LOCKED"].includes(reset.status)) return null;
+
+      await transaction("password_reset_tokens").where({ user_id: reset.user_id }).whereNull("used_at").update({ used_at: now });
+      await transaction("users").where({ id: reset.user_id }).update({
+        password_hash: passwordHash,
+        password_changed_at: now,
+        status: "ACTIVE",
+        failed_login_attempts: 0,
+        locked_at: null,
+        updated_at: now,
+      });
+      await transaction("auth_sessions").where({ user_id: reset.user_id }).whereNull("revoked_at").update({
+        revoked_at: now,
+        revoked_reason: "PASSWORD_RESET",
+      });
+      return reset.user_id;
+    });
+  }
+
+  async changeOwnPassword(userId: string, passwordHash: string, now: Date): Promise<void> {
+    await db.transaction(async (transaction) => {
+      await transaction("users").where({ id: userId }).update({
+        password_hash: passwordHash,
+        password_changed_at: now,
+        failed_login_attempts: 0,
+        updated_at: now,
+      });
+      await transaction("auth_sessions").where({ user_id: userId }).whereNull("revoked_at").update({
+        revoked_at: now,
+        revoked_reason: "PASSWORD_CHANGED",
+      });
+    });
+  }
+
+  async setUserStatus(userId: string, clinicId: string, status: UserStatus, now: Date): Promise<AccountMutationResult<AdminUserSummary> | null> {
+    return db.transaction(async (transaction) => {
+      await this.lockClinicAccountChanges(transaction, clinicId);
+      const user = await transaction<UserRow>("users").where({ id: userId, clinic_id: clinicId }).forUpdate().first();
+      if (!user) return null;
+      const nextStatus: UserStatus = status === "ACTIVE" && !user.password_hash ? "INVITED" : status;
+      if (user.status === "ACTIVE" && nextStatus !== "ACTIVE" && await this.wouldRemoveLastActiveOwner(transaction, userId, clinicId)) {
+        return { blockedReason: "LAST_ACTIVE_OWNER" };
+      }
+      await transaction("users").where({ id: userId }).update({
+        status: nextStatus,
+        failed_login_attempts: nextStatus === "ACTIVE" ? 0 : user.failed_login_attempts,
+        locked_at: nextStatus === "LOCKED" ? now : null,
+        updated_at: now,
+      });
+
+      if (nextStatus !== "ACTIVE") {
+        await transaction("auth_sessions").where({ user_id: userId }).whereNull("revoked_at").update({
+          revoked_at: now,
+          revoked_reason: nextStatus,
+        });
+      }
+      return { value: await this.findAdminUserById(userId, clinicId, transaction) };
+    });
+  }
+
+  async setUserRoles(userId: string, clinicId: string, roleIds: string[]): Promise<AccountMutationResult<AdminUserSummary> | null> {
+    return db.transaction(async (transaction) => {
+      await this.lockClinicAccountChanges(transaction, clinicId);
+      const user = await transaction<UserRow>("users").where({ id: userId, clinic_id: clinicId }).forUpdate().first();
+      if (!user) return null;
+      const ownerRole = await transaction("roles").select("id").where({ clinic_id: clinicId, code: "OWNER" }).first();
+      const currentlyOwner = ownerRole
+        ? Boolean(await transaction("user_roles").where({ user_id: userId, role_id: ownerRole.id }).first())
+        : false;
+      const remainsOwner = ownerRole ? roleIds.includes(String(ownerRole.id)) : false;
+      if (user.status === "ACTIVE" && currentlyOwner && !remainsOwner && await this.wouldRemoveLastActiveOwner(transaction, userId, clinicId)) {
+        return { blockedReason: "LAST_ACTIVE_OWNER" };
+      }
+      await transaction("user_roles").where({ user_id: userId }).delete();
+      await transaction("user_roles").insert(roleIds.map((roleId) => ({ clinic_id: clinicId, user_id: userId, role_id: roleId })));
+      return { value: await this.findAdminUserById(userId, clinicId, transaction) };
+    });
+  }
+
+  async setUserBranches(userId: string, clinicId: string, branchIds: string[]): Promise<AdminUserSummary | null> {
+    return db.transaction(async (transaction) => {
+      const user = await transaction<UserRow>("users").where({ id: userId, clinic_id: clinicId }).forUpdate().first();
+      if (!user) return null;
+      await transaction("user_branches").where({ user_id: userId }).delete();
+      await transaction("user_branches").insert(branchIds.map((branchId) => ({ clinic_id: clinicId, user_id: userId, branch_id: branchId })));
+      return this.findAdminUserById(userId, clinicId, transaction);
+    });
+  }
+
+  private async wouldRemoveLastActiveOwner(transaction: Knex.Transaction, userId: string, clinicId: string): Promise<boolean> {
+    const targetIsOwner = await transaction("user_roles")
+      .join("roles", "roles.id", "user_roles.role_id")
+      .where("user_roles.user_id", userId)
+      .andWhere("roles.code", "OWNER")
+      .first();
+    if (!targetIsOwner) return false;
+    const [{ count }] = await transaction("users")
+      .join("user_roles", "user_roles.user_id", "users.id")
+      .join("roles", "roles.id", "user_roles.role_id")
+      .where("users.clinic_id", clinicId)
+      .andWhere("users.status", "ACTIVE")
+      .andWhere("roles.code", "OWNER")
+      .countDistinct("users.id as count");
+    return Number(count) <= 1;
+  }
+
+  private async lockClinicAccountChanges(transaction: Knex.Transaction, clinicId: string): Promise<void> {
+    // Serializing security mutations per clinic closes the race where two Owners could remove each other concurrently.
+    await transaction.raw("SELECT pg_advisory_xact_lock(hashtext(?))", [clinicId]);
+  }
+
+  private async findAdminUserById(userId: string, clinicId: string, connection: Knex | Knex.Transaction): Promise<AdminUserSummary> {
+    const user = await connection("users")
+      .select("id", "username", "email", "display_name", "status")
+      .where({ id: userId, clinic_id: clinicId })
+      .first();
+    const [roles, branches] = await Promise.all([
+      connection("roles")
+        .select("roles.id", "roles.code")
+        .join("user_roles", "roles.id", "user_roles.role_id")
+        .where("user_roles.user_id", userId)
+        .orderBy("roles.code"),
+      connection("branches")
+        .select("branches.id", "branches.name")
+        .join("user_branches", "branches.id", "user_branches.branch_id")
+        .where("user_branches.user_id", userId)
+        .orderBy("branches.name"),
+    ]);
+    return { ...this.mapAdminUser(user), roles, branches };
+  }
+
+  private toSessionRow(session: RefreshSessionRecord) {
+    return {
+      id: session.id,
+      user_id: session.userId,
+      expires_at: session.expiresAt,
+      revoked_at: session.revokedAt,
+      revoked_reason: session.revokedReason,
+      user_agent: session.userAgent,
+      ip_address: session.ipAddress,
+      last_active_at: session.lastActiveAt,
+      created_at: session.createdAt,
+    };
+  }
+
+  private mapSession(row: Record<string, unknown>): RefreshSessionRecord {
+    return {
+      id: String(row.id),
+      userId: String(row.user_id),
+      expiresAt: new Date(String(row.expires_at)),
+      revokedAt: row.revoked_at ? new Date(String(row.revoked_at)) : null,
+      revokedReason: row.revoked_reason ? String(row.revoked_reason) : null,
+      userAgent: row.user_agent ? String(row.user_agent) : null,
+      ipAddress: row.ip_address ? String(row.ip_address) : null,
+      lastActiveAt: new Date(String(row.last_active_at ?? row.created_at)),
+      createdAt: new Date(String(row.created_at)),
+    };
+  }
+
+  private describeClient(userAgent: string | null): { device: string; browser: string } {
+    if (!userAgent) return { device: "جهاز غير معروف", browser: "متصفح غير معروف" };
+    const device = /iPhone/i.test(userAgent) ? "iPhone"
+      : /iPad/i.test(userAgent) ? "iPad"
+        : /Android/i.test(userAgent) ? "Android"
+          : /Mac OS X|Macintosh/i.test(userAgent) ? "Mac"
+            : /Windows/i.test(userAgent) ? "Windows PC"
+              : /Linux/i.test(userAgent) ? "Linux"
+                : "جهاز غير معروف";
+    const browser = /Edg\//i.test(userAgent) ? "Edge"
+      : /Firefox\//i.test(userAgent) ? "Firefox"
+        : /Chrome\//i.test(userAgent) ? "Chrome"
+          : /Safari\//i.test(userAgent) ? "Safari"
+            : "متصفح غير معروف";
+    return { device, browser };
+  }
+
+  private mapUser(row: UserRow): AuthUserRecord {
+    return {
+      id: row.id,
+      clinicId: row.clinic_id,
+      username: row.username,
+      email: row.email ?? "",
+      name: row.display_name,
+      initials: row.display_name.trim().charAt(0),
+      passwordHash: row.password_hash,
+      status: row.status,
+      failedLoginAttempts: Number(row.failed_login_attempts),
+    };
+  }
+
+  private mapAdminUser(row: Record<string, unknown>): AdminUserSummary {
+    return {
+      id: String(row.id),
+      username: String(row.username),
+      email: String(row.email ?? ""),
+      name: String(row.display_name),
+      status: row.status as UserStatus,
+      roles: [],
+      branches: [],
+    };
+  }
+}

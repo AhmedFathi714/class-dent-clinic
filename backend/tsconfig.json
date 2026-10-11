@@ -2,18 +2,14 @@
   "compilerOptions": {
     "target": "ES2022",
     "module": "CommonJS",
-
-    "rootDir": "./src",
+    "rootDir": ".",
     "outDir": "./dist",
-
     "strict": true,
-
     "esModuleInterop": true,
     "skipLibCheck": true,
-
-    "sourceMap": true
+    "sourceMap": true,
+    "types": ["node"]
   },
-
-  "include": ["src/**/*.ts"],
+  "include": ["src/**/*.ts", "knexfile.js", "database/**/*.ts"],
   "exclude": ["node_modules", "dist"]
 }
