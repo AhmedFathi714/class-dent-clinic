@@ -1,7 +1,7 @@
 # Dependencies
 node_modules/
 
-# Environment variables
+# Environment
 .env
 .env.*
 !.env.example
@@ -9,9 +9,16 @@ node_modules/
 # Builds
 dist/
 build/
+coverage/
+test-results/
+playwright-report/
+
+# TypeScript
+*.tsbuildinfo
 
 # Logs
 *.log
+logs/
 
 # OS
 .DS_Store
