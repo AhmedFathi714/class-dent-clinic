@@ -7,6 +7,12 @@ import { SetPasswordPage } from '../../features/auth/pages/SetPasswordPage'
 import { ChangePasswordPage } from '../../features/auth/pages/ChangePasswordPage'
 import { EmployeeAccountsPage } from '../../features/auth/pages/EmployeeAccountsPage'
 import { UnauthorizedPage } from '../../features/auth/pages/UnauthorizedPage'
+import { ReceptionDashboardPage } from '../../features/reception/pages/ReceptionDashboardPage'
+import { ReceptionAccountsPage } from '../../features/reception/pages/ReceptionAccountsPage'
+import { ReceptionAppointmentsPage } from '../../features/reception/pages/ReceptionAppointmentsPage'
+import { ReceptionDailyClosingPage } from '../../features/reception/pages/ReceptionDailyClosingPage'
+import { ReceptionPatientsPage } from '../../features/reception/pages/ReceptionPatientsPage'
+import { ReceptionTodayWorkspacePage } from '../../features/reception/pages/ReceptionTodayWorkspacePage'
 import type { Permission } from '../../shared/types/auth'
 import { AppShell } from '../layout/AppShell'
 import { useAuth } from '../../features/auth/hooks/useAuth'
@@ -39,14 +45,14 @@ export function AppRouter() {
       <Route path="accept-invitation" element={<SetPasswordPage mode="invitation" />} />
       <Route element={<RequireAuth><AppShell /></RequireAuth>}>
         <Route index element={<DefaultWorkspaceRoute />} />
-        <Route path="dashboard" element={<ProtectedModuleRoute title="الرئيسية" permissions={['reports.view']} />} />
+        <Route path="dashboard" element={<ReceptionDashboardPage />} />
         <Route path="unauthorized" element={<UnauthorizedPage />} />
         <Route path="account/change-password" element={<ChangePasswordPage />} />
-        <Route path="reception/today" element={<ProtectedModuleRoute title="استقبال اليوم" permissions={['appointments.view']} />} />
-        <Route path="reception/appointments" element={<ProtectedModuleRoute title="الحجوزات" permissions={['appointments.view', 'appointments.create']} />} />
-        <Route path="reception/patients" element={<ProtectedModuleRoute title="المرضى" permissions={['patients.view', 'patients.search']} />} />
-        <Route path="reception/accounts" element={<ProtectedModuleRoute title="الحسابات" permissions={['finance.payment.create', 'finance.expense.create']} />} />
-        <Route path="reception/daily-closing" element={<ProtectedModuleRoute title="اليومية" permissions={['finance.today.view']} />} />
+        <Route path="reception/today" element={<RequirePermission permissions={['appointments.view']}><ReceptionTodayWorkspacePage /></RequirePermission>} />
+        <Route path="reception/appointments" element={<RequirePermission permissions={['appointments.view', 'appointments.create']}><ReceptionAppointmentsPage /></RequirePermission>} />
+        <Route path="reception/patients" element={<RequirePermission permissions={['patients.view', 'patients.search']}><ReceptionPatientsPage /></RequirePermission>} />
+        <Route path="reception/accounts" element={<RequirePermission permissions={['finance.payment.create', 'finance.expense.create']}><ReceptionAccountsPage /></RequirePermission>} />
+        <Route path="reception/daily-closing" element={<RequirePermission permissions={['finance.today.view']}><ReceptionDailyClosingPage /></RequirePermission>} />
         <Route path="patients" element={<Navigate to="/reception/patients" replace />} />
         <Route path="appointments" element={<Navigate to="/reception/appointments" replace />} />
         <Route path="finance/payments" element={<Navigate to="/reception/accounts" replace />} />
