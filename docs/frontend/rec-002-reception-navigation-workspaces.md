@@ -1,5 +1,7 @@
 # REC-002 — Reception Navigation & Workspaces
 
+> **Superseded implementation brief.** قائمة الخمس صفحات و`/reception/patients` واليومية المستقلة وMock actions أدناه تاريخية. المرجع الحالي: [Reception contract](../product/reception.md). القائمة الحالية أربع وجهات، وPatients في `/patients`.
+
 ## Status
 
 Frontend-only implementation complete with local mock state. No backend, API, Owner/Admin, Doctor, or Call Center module was added.

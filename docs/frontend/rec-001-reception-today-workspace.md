@@ -1,5 +1,7 @@
 # REC-001 — Reception Today Workspace
 
+> **Superseded implementation brief.** Patient drawer و`CONFIRMED` ضمن V1 والتدفقات المحلية الموضحة أدناه لا تعبّر عن القرار الحالي أو الكود الحالي. المرجع الحالي: [Reception contract](../product/reception.md) و[Appointment contract](../product/appointments.md).
+
 ## Status
 
 Frontend complete with realistic local mock state. API integration and persistence are intentionally deferred.

@@ -1,0 +1,1 @@
+import{LaboratoryService}from'./application/laboratory.service';import{KnexLaboratoryRepository}from'./infrastructure/knex-laboratory.repository';export const createLaboratoryModule=()=>new LaboratoryService(new KnexLaboratoryRepository())

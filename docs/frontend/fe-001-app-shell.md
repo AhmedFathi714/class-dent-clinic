@@ -1,5 +1,7 @@
 # FE-001 — Class Dent Application Shell
 
+> **Superseded implementation brief.** تفاصيل mock authentication وpermission bundles هنا تاريخية؛ النظام الحالي يستخدم Backend Auth/RBAC. المرجع الحالي: [Engineering Guidelines](../engineering-guidelines.md) و[Reception contract](../product/reception.md). لا تستخدم هذا الملف لتحديد Business Rules جديدة.
+
 ## Status
 
 Frontend complete with mock authentication context. Backend authentication and integration are intentionally deferred.

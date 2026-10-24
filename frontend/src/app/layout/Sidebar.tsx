@@ -5,6 +5,7 @@ import { useAuth } from '../../features/auth/hooks/useAuth'
 import { BrandMark } from '../../shared/components/BrandMark'
 import { cn } from '../../shared/lib/cn'
 import { confirmAction, showActionError } from '../../shared/lib/confirmAction'
+import { hasUnsavedChanges } from '../../shared/hooks/useUnsavedChanges'
 import { NAVIGATION_ITEMS, type NavigationItem } from './navigation'
 
 interface SidebarProps {
@@ -18,7 +19,7 @@ function NavigationLink({ item, onClick }: { item: NavigationItem; onClick: () =
   return (
     <NavLink
       to={item.path}
-      end={item.path === '/'}
+      end={item.path === '/' || item.path === '/call-center' || item.path === '/inventory'}
       onClick={onClick}
       className={({ isActive }) => cn(
         'focus-ring relative flex min-h-11 w-full items-center gap-3 rounded-xl px-3.5 text-sm font-medium transition',
@@ -43,15 +44,21 @@ export function Sidebar({ open, onClose }: SidebarProps) {
   const navigate = useNavigate()
   if (!currentUser) return null
   const primaryRole = currentUser.roles[0]
-  const visibleItems = NAVIGATION_ITEMS.filter((item) => canAny(item.permissions))
+  const visibleItems = NAVIGATION_ITEMS.filter((item) => canAny(item.permissions)
+    && (!item.roles || item.roles.some((role) => currentUser.roles.includes(role)))
+    && (!item.allPermissions || item.allPermissions.every((permission) => currentUser.permissions.includes(permission))))
   const workspaceItems = visibleItems.filter((item) => item.section === 'workspace')
   const managementItems = visibleItems.filter((item) => item.section === 'management')
 
   async function handleLogout() {
+    const hasDirtyForm = hasUnsavedChanges()
     const confirmed = await confirmAction({
-      title: 'تسجيل الخروج؟',
-      description: 'سيتم إنهاء هذه الجلسة على الجهاز الحالي فقط.',
-      confirmLabel: 'تسجيل الخروج',
+      title: hasDirtyForm ? 'لديك تغييرات غير محفوظة' : 'تسجيل الخروج؟',
+      description: hasDirtyForm
+        ? 'إذا سجلت الخروج الآن، ستفقد التغييرات التي لم يتم حفظها.'
+        : 'سيتم تسجيل خروجك من النظام على هذا الجهاز. سيستمر يوم العمل والبيانات الحالية دون تغيير.',
+      confirmLabel: hasDirtyForm ? 'تسجيل الخروج بدون حفظ' : 'تسجيل الخروج',
+      cancelLabel: hasDirtyForm ? 'متابعة العمل' : 'إلغاء',
       tone: 'danger',
     })
     if (!confirmed) return

@@ -1,0 +1,249 @@
+import { createHash, randomUUID } from "node:crypto";
+import path from "node:path";
+import { AppError } from "../../shared/errors/appError";
+import type { AuthContext } from "../auth/auth.types";
+import type { PatientService } from "../patients/application/patient.service";
+import type { JourneyService } from "../journey/application/journey.service";
+import type { FinanceService } from "../finance/application/finance.service";
+import type { AgreementService } from "../finance/agreements/agreement.service";
+import { calculateAgreementSchedule } from "../finance/agreements/agreement-schedule";
+import type { PrivateObjectStorage } from "./contracts/private-object-storage";
+import { DocumentRepository } from "./document.repository";
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const DATE = /^\d{4}-\d{2}-\d{2}$/;
+const CATEGORIES = ["RADIOGRAPH", "PRESCRIPTION", "CLINICAL_PHOTO", "PATIENT_DOCUMENT", "SIGNED_AGREEMENT", "ADMINISTRATIVE_OTHER"] as const;
+const CLINICAL_CATEGORIES = new Set(["RADIOGRAPH", "PRESCRIPTION", "CLINICAL_PHOTO"]);
+const MIME_EXTENSIONS: Record<string, string[]> = { "image/jpeg": [".jpg", ".jpeg"], "image/png": [".png"], "application/pdf": [".pdf"] };
+type Category = typeof CATEGORIES[number];
+type Row = Record<string, any>;
+
+export interface UploadMetadata {
+  branchId: unknown; category: unknown; title: unknown; originalFilename: unknown; documentDate?: unknown;
+  visitId?: unknown; orthodonticCaseId?: unknown; agreementId?: unknown; agreementVersionId?: unknown;
+  supersedesAttachmentId?: unknown; supersessionReason?: unknown; idempotencyKey: unknown;
+}
+
+export class DocumentService {
+  constructor(
+    private readonly repository: DocumentRepository,
+    private readonly storage: PrivateObjectStorage,
+    private readonly patients: PatientService,
+    private readonly journey: JourneyService,
+    private readonly finance: FinanceService,
+    private readonly agreements: AgreementService,
+    private readonly maxBytes = 20 * 1024 * 1024,
+    private readonly now = () => new Date(),
+    private readonly unscannedUploadsAllowed = true,
+  ) {}
+
+  async list(context: AuthContext, patientValue: string) {
+    this.require(context, "patient_documents.list");
+    const patientId = this.uuid(patientValue, "patientId");
+    if (!(await this.repository.patient(context.clinic.id, patientId))) throw this.notFound("PATIENT_NOT_FOUND");
+    const categories = await this.allowedCategories(context, patientId, "download");
+    if (!categories.length) throw this.forbidden();
+    return (await this.repository.listAttachments(context.clinic.id, patientId, categories)).map((row) => this.project(row));
+  }
+
+  async agreementVersions(context: AuthContext, patientValue: string) {
+    this.require(context, "patient_documents.print_financial");
+    const patientId = this.uuid(patientValue, "patientId");
+    if (!(await this.repository.patient(context.clinic.id, patientId))) throw this.notFound("PATIENT_NOT_FOUND");
+    const rows = await this.repository.agreementVersionOptions(context.clinic.id, patientId);
+    return rows.filter((row) => context.branches.some((branch) => branch.id === row.branch_id)).map((row) => ({ agreementId: row.agreement_id, agreementNumber: row.agreement_number, branchId: row.branch_id, versionId: row.version_id, version: Number(row.version), status: row.status, createdAt: row.created_at }));
+  }
+
+  async upload(context: AuthContext, patientValue: string, metadataInput: UploadMetadata, bytes: Buffer) {
+    if (!this.unscannedUploadsAllowed) throw new AppError("Document upload is unavailable until malware scanning is configured", 503, "DOCUMENT_UPLOAD_NOT_CONFIGURED");
+    const patientId = this.uuid(patientValue, "patientId");
+    if (!(await this.repository.patient(context.clinic.id, patientId))) throw this.notFound("PATIENT_NOT_FOUND");
+    const category = this.oneOf(metadataInput.category, CATEGORIES, "category");
+    await this.assertCategoryAccess(context, patientId, category, "upload");
+    const branchId = this.branch(context, metadataInput.branchId);
+    const title = this.text(metadataInput.title, "title", 180);
+    const originalFilename = this.filename(metadataInput.originalFilename);
+    const documentDate = metadataInput.documentDate == null || metadataInput.documentDate === "" ? null : this.date(metadataInput.documentDate, "documentDate");
+    const idempotencyKey = this.text(metadataInput.idempotencyKey, "idempotencyKey", 120, 8);
+    const links = await this.links(context, patientId, branchId, category, metadataInput);
+    let row = await this.repository.attachmentByRetry(context.clinic.id, context.user.id, idempotencyKey);
+    if (row) {
+      if (row.patient_id !== patientId || row.category !== category || row.original_filename !== originalFilename) throw this.conflict("DOCUMENT_UPLOAD_IDEMPOTENCY_CONFLICT");
+      if (row.availability_status === "AVAILABLE") return this.project(row);
+      if (["FAILED", "QUARANTINED"].includes(row.availability_status)) throw this.conflict("DOCUMENT_UPLOAD_NOT_RETRYABLE");
+    } else {
+      const id = randomUUID();
+      row = await this.repository.createAttachment({ id, clinic_id: context.clinic.id, branch_id: branchId, patient_id: patientId, ...links, category, title, original_filename: originalFilename, storage_key: `${id.slice(0, 2)}/${id}`, document_date: documentDate, availability_status: "UPLOADING", malware_scan_status: "NOT_CONFIGURED", idempotency_key: idempotencyKey, uploaded_by: context.user.id });
+    }
+
+    let detected: { mime: string; checksum: string };
+    try {
+      detected = this.validateFile(bytes, originalFilename);
+    } catch (error) {
+      const appError = error instanceof AppError ? error : this.invalid("file");
+      await this.repository.updateAttachment(context.clinic.id, row.id, { availability_status: appError.code === "DOCUMENT_FILE_TOO_LARGE" ? "FAILED" : "QUARANTINED", failure_code: appError.code, ...(appError.code !== "DOCUMENT_FILE_TOO_LARGE" ? { quarantined_by: context.user.id, quarantined_at: this.now(), quarantine_reason: "Upload validation failed" } : {}) });
+      throw appError;
+    }
+
+    try {
+      if (await this.storage.exists(row.storage_key)) {
+        const stored = await this.storage.read(row.storage_key);
+        if (createHash("sha256").update(stored).digest("hex") !== detected.checksum) throw this.conflict("DOCUMENT_UPLOAD_IDEMPOTENCY_CONFLICT");
+      } else {
+        await this.storage.discardStage(row.id);
+        await this.storage.stage(row.id, bytes);
+        await this.repository.updateAttachment(context.clinic.id, row.id, { availability_status: "VALIDATING", detected_mime_type: detected.mime, byte_size: bytes.length, sha256_checksum: detected.checksum });
+        await this.storage.commit(row.id, row.storage_key, detected.checksum);
+      }
+      const available = await this.repository.transaction(async (repo) => {
+        const updated = await repo.updateAttachment(context.clinic.id, row.id, { availability_status: "AVAILABLE", detected_mime_type: detected.mime, byte_size: bytes.length, sha256_checksum: detected.checksum, available_at: this.now(), failure_code: null });
+        await repo.audit(context.clinic.id, context.user.id, "PATIENT_ATTACHMENT_UPLOADED", "PATIENT_ATTACHMENT", row.id, { patientId, category, byteSize: bytes.length, checksum: detected.checksum, scanStatus: "NOT_CONFIGURED", agreementVersionId: links.agreement_version_id ?? null, supersedesAttachmentId: links.supersedes_attachment_id ?? null });
+        if (links.supersedes_attachment_id) await repo.audit(context.clinic.id, context.user.id, "PATIENT_ATTACHMENT_SUPERSEDED", "PATIENT_ATTACHMENT", links.supersedes_attachment_id, { patientId, replacementAttachmentId: row.id, reason: links.supersession_reason });
+        return updated;
+      });
+      return this.project(available);
+    } catch (error) {
+      const durableObjectExists = await this.storage.exists(row.storage_key);
+      if (!durableObjectExists) {
+        await this.repository.updateAttachment(context.clinic.id, row.id, { availability_status: "FAILED", failure_code: "DOCUMENT_STORAGE_WRITE_FAILED" }).catch(() => undefined);
+        throw error instanceof AppError ? error : new AppError("Private file storage failed", 503, "DOCUMENT_STORAGE_FAILED");
+      }
+      throw error instanceof AppError ? error : new AppError("Private file metadata finalization failed", 503, "DOCUMENT_METADATA_COMMIT_FAILED");
+    } finally {
+      await this.storage.discardStage(row.id).catch(() => undefined);
+    }
+  }
+
+  async download(context: AuthContext, attachmentValue: string) {
+    const id = this.uuid(attachmentValue, "attachmentId");
+    const row = await this.repository.attachment(context.clinic.id, id);
+    if (!row) throw this.notFound("DOCUMENT_NOT_FOUND");
+    await this.assertCategoryAccess(context, row.patient_id, row.category, "download");
+    this.assertBranch(context, row.branch_id);
+    if (row.availability_status !== "AVAILABLE") throw this.conflict("DOCUMENT_NOT_AVAILABLE");
+    let bytes: Buffer;
+    try { bytes = await this.storage.read(row.storage_key); } catch { throw new AppError("Private file is unavailable", 503, "DOCUMENT_OBJECT_MISSING"); }
+    const checksum = createHash("sha256").update(bytes).digest("hex");
+    if (checksum !== row.sha256_checksum) throw new AppError("Private file integrity check failed", 503, "DOCUMENT_OBJECT_INTEGRITY_FAILED");
+    await this.repository.audit(context.clinic.id, context.user.id, "PATIENT_ATTACHMENT_DOWNLOADED", "PATIENT_ATTACHMENT", id, { patientId: row.patient_id, category: row.category, checksum });
+    return { bytes, mime: row.detected_mime_type, filename: row.original_filename, title: row.title, category: row.category };
+  }
+
+  async quarantine(context: AuthContext, attachmentValue: string, reasonValue: unknown) {
+    this.require(context, "patient_documents.quarantine");
+    const id = this.uuid(attachmentValue, "attachmentId"), reason = this.text(reasonValue, "reason", 1000);
+    const row = await this.repository.attachment(context.clinic.id, id);
+    if (!row) throw this.notFound("DOCUMENT_NOT_FOUND");
+    await this.assertCategoryAccess(context, row.patient_id, row.category, "download");
+    if (row.availability_status === "QUARANTINED") return this.project(row);
+    if (row.availability_status !== "AVAILABLE") throw this.conflict("DOCUMENT_NOT_AVAILABLE");
+    const updated = await this.repository.transaction(async (repo) => {
+      const changed = await repo.updateAttachment(context.clinic.id, id, { availability_status: "QUARANTINED", quarantined_by: context.user.id, quarantined_at: this.now(), quarantine_reason: reason });
+      await repo.audit(context.clinic.id, context.user.id, "PATIENT_ATTACHMENT_QUARANTINED", "PATIENT_ATTACHMENT", id, { patientId: row.patient_id, category: row.category, reason });
+      return changed;
+    });
+    return this.project(updated);
+  }
+
+  async printSnapshot(context: AuthContext, patientValue: string, input: Record<string, unknown>) {
+    const patientId = this.uuid(patientValue, "patientId");
+    const type = this.oneOf(input.type, ["CLINICAL_FILE", "ORTHODONTIC_NOTEBOOK", "ACCOUNT_STATEMENT", "ORTHODONTIC_AGREEMENT"] as const, "type");
+    const generatedAt = this.now().toISOString();
+    const patient = await this.patients.get(context, patientId);
+    let content: unknown;
+    if (type === "CLINICAL_FILE") {
+      await this.assertClinicalPrint(context, patientId);
+      content = { patient, patientReportedIntakes: await this.patients.healthIntakes(context, patientId), medicalSafety: await this.patients.medicalSafety(context, patientId), dentalChart: await this.patients.dentalChart(context, patientId), journey: await this.journey.patientJourney(context, patientId), chartSnapshot: "CURRENT_AS_OF_GENERATION" };
+    } else if (type === "ORTHODONTIC_NOTEBOOK") {
+      await this.assertClinicalPrint(context, patientId);
+      const caseId = input.caseId ? this.uuid(input.caseId, "caseId") : undefined;
+      const data = await this.repository.orthodonticPrintData(context.clinic.id, patientId, caseId);
+      if (!data) throw this.notFound("ORTHODONTIC_CASE_NOT_FOUND");
+      if (!context.roles.includes("OWNER")) {
+        const doctorId = await this.repository.doctorIdForUser(context.clinic.id, context.user.id);
+        if (!doctorId || doctorId !== data.orthodonticCase.responsible_doctor_id) throw this.forbidden();
+      }
+      const from = input.from ? this.date(input.from, "from") : null, to = input.to ? this.date(input.to, "to") : null, noteId = input.noteId ? this.uuid(input.noteId, "noteId") : null;
+      const notes = data.notes.filter((note: Row) => (!noteId || note.id === noteId) && (!from || this.dateOnly(note.ended_at ?? note.finalized_at ?? note.created_at) >= from) && (!to || this.dateOnly(note.ended_at ?? note.finalized_at ?? note.created_at) <= to));
+      content = { patient, case: data.orthodonticCase, notes, scope: noteId ? "SELECTED_NOTE" : from || to ? "DATE_RANGE" : "AVAILABLE_HISTORY", from, to };
+    } else if (type === "ACCOUNT_STATEMENT") {
+      this.require(context, "patient_documents.print_financial");
+      content = { patient, account: await this.finance.patientAccount(context, patientId), agreements: await this.agreements.patientAgreements(context, patientId), cutoffAt: generatedAt, scope: "ALL_PATIENT_ACCOUNT" };
+    } else {
+      this.require(context, "patient_documents.print_financial");
+      const agreementId = this.uuid(input.agreementId, "agreementId"), version = this.integer(input.version, "version");
+      const data = await this.repository.agreementVersionPrintData(context.clinic.id, patientId, agreementId, version);
+      if (!data) throw this.notFound("ORTHODONTIC_AGREEMENT_NOT_FOUND");
+      this.assertBranch(context, data.agreement.branch_id);
+      if (data.agreement.final_due_type === "MILESTONE") throw this.conflict("ORTHODONTIC_MILESTONE_NOT_SUPPORTED");
+      const schedule = data.obligations.length ? data.obligations : calculateAgreementSchedule({ pricingMethod: data.agreement.pricing_method, paymentMode: data.agreement.payment_mode, dueBasis: data.agreement.due_basis, agreedTotal: data.agreement.agreed_total, downPaymentAmount: data.agreement.down_payment_percentage == null ? data.agreement.down_payment_amount : undefined, downPaymentPercentage: data.agreement.down_payment_percentage, downPaymentDueDate: data.agreement.down_payment_due_date ? this.dateOnly(data.agreement.down_payment_due_date) : undefined, firstInstallmentDate: data.agreement.first_installment_date ? this.dateOnly(data.agreement.first_installment_date) : undefined, monthlyInstallmentCount: Number(data.agreement.monthly_installment_count), monthlyInstallmentAmount: data.agreement.monthly_installment_amount, finalPaymentAmount: data.agreement.final_payment_amount, finalDueType: data.agreement.final_due_type, finalDueDate: data.agreement.final_due_date ? this.dateOnly(data.agreement.final_due_date) : undefined }).rows;
+      content = { patient, agreement: data.agreement, scope: data.scope, schedule, amendments: data.amendments, exactVersion: version, templateStatus: "FINANCIAL_TERMS_ONLY_NOT_APPROVED_FOR_SIGNING" };
+    }
+    const attachmentIds = input.attachmentIds === undefined ? [] : Array.isArray(input.attachmentIds) ? input.attachmentIds.map((value) => this.uuid(value, "attachmentIds")) : (() => { throw this.invalid("attachmentIds"); })();
+    if (attachmentIds.length > 6) throw this.invalid("attachmentIds");
+    const selectedAttachments = [];
+    for (const attachmentId of attachmentIds) {
+      const file = await this.download(context, attachmentId);
+      selectedAttachments.push(file.mime.startsWith("image/") ? { id: attachmentId, title: file.title, mime: file.mime, previewDataUrl: `data:${file.mime};base64,${file.bytes.toString("base64")}`, previewDisclaimer: "Browser preview only - use the original file for diagnostic review" } : { id: attachmentId, title: file.title, mime: file.mime, previewDataUrl: null, previewDisclaimer: "PDF is available through authorized download only" });
+    }
+    if (content && typeof content === "object") Object.assign(content, { selectedAttachments });
+    const snapshotId = randomUUID();
+    await this.repository.audit(context.clinic.id, context.user.id, "PATIENT_DOCUMENT_PREPARED", "PATIENT", patientId, { snapshotId, documentType: type, generatedAt, agreementId: input.agreementId ?? null, version: input.version ?? null, cutoffAt: type === "ACCOUNT_STATEMENT" ? generatedAt : null });
+    return { snapshotId, type, generatedAt, clinic: context.clinic, content };
+  }
+
+  private async links(context: AuthContext, patientId: string, branchId: string, category: Category, input: UploadMetadata) {
+    const visitId = input.visitId ? this.uuid(input.visitId, "visitId") : null;
+    const caseId = input.orthodonticCaseId ? this.uuid(input.orthodonticCaseId, "orthodonticCaseId") : null;
+    const agreementId = input.agreementId ? this.uuid(input.agreementId, "agreementId") : null;
+    const agreementVersionId = input.agreementVersionId ? this.uuid(input.agreementVersionId, "agreementVersionId") : null;
+    const supersedes = input.supersedesAttachmentId ? this.uuid(input.supersedesAttachmentId, "supersedesAttachmentId") : null;
+    const reason = supersedes ? this.text(input.supersessionReason, "supersessionReason", 1000) : null;
+    const [visit, orthodonticCase, agreement, version, prior] = await Promise.all([
+      visitId ? this.repository.linkedVisit(context.clinic.id, patientId, visitId) : null,
+      caseId ? this.repository.linkedCase(context.clinic.id, patientId, caseId) : null,
+      agreementId ? this.repository.linkedAgreement(context.clinic.id, patientId, agreementId) : null,
+      agreementId && agreementVersionId ? this.repository.linkedAgreementVersion(context.clinic.id, agreementId, agreementVersionId) : null,
+      supersedes ? this.repository.attachment(context.clinic.id, supersedes) : null,
+    ]);
+    if ((visitId && (!visit || visit.branch_id !== branchId)) || (caseId && !orthodonticCase) || (agreementId && (!agreement || agreement.branch_id !== branchId)) || (agreementVersionId && !version) || (supersedes && (!prior || prior.patient_id !== patientId || prior.category !== category))) throw this.invalid("linkedRecord");
+    if (category === "SIGNED_AGREEMENT" && (!agreement || !version)) throw this.invalid("agreementVersionId");
+    return { visit_id: visitId, orthodontic_case_id: caseId, agreement_id: agreementId, agreement_version_id: agreementVersionId, supersedes_attachment_id: supersedes, supersession_reason: reason };
+  }
+
+  private validateFile(bytes: Buffer, filename: string) {
+    if (!bytes.length) throw this.invalid("file");
+    if (bytes.length > this.maxBytes) throw new AppError("File exceeds configured limit", 413, "DOCUMENT_FILE_TOO_LARGE", { maxBytes: this.maxBytes });
+    const mime = bytes.subarray(0, 5).toString("ascii") === "%PDF-" ? "application/pdf" : bytes.subarray(0, 8).equals(Buffer.from([137,80,78,71,13,10,26,10])) ? "image/png" : bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff ? "image/jpeg" : null;
+    if (!mime) throw new AppError("Unsupported file content", 415, "DOCUMENT_UNSUPPORTED_FORMAT");
+    if (!MIME_EXTENSIONS[mime].includes(path.extname(filename).toLowerCase())) throw new AppError("File extension does not match content", 415, "DOCUMENT_TYPE_MISMATCH");
+    return { mime, checksum: createHash("sha256").update(bytes).digest("hex") };
+  }
+
+  private async allowedCategories(context: AuthContext, patientId: string, operation: "upload" | "download") {
+    const categories: string[] = [];
+    if (context.permissions.includes(`patient_documents.${operation}_administrative`)) categories.push("PATIENT_DOCUMENT", "SIGNED_AGREEMENT", "ADMINISTRATIVE_OTHER");
+    const authorizedClinicalReader = operation === "download" && context.roles.includes("OWNER")
+      ? true
+      : await this.repository.doctorCanAccessPatient(context.clinic.id, context.user.id, patientId);
+    if (context.permissions.includes(`patient_documents.${operation}_clinical`) && context.permissions.includes("patients.view_clinical") && authorizedClinicalReader) categories.push(...CLINICAL_CATEGORIES);
+    return categories;
+  }
+  private async assertCategoryAccess(context: AuthContext, patientId: string, category: Category, operation: "upload" | "download") { if (!(await this.allowedCategories(context, patientId, operation)).includes(category)) throw this.forbidden(); }
+  private async assertClinicalPrint(context: AuthContext, patientId: string) { this.require(context, "patient_documents.print_clinical"); this.require(context, "patients.view_clinical"); if (!context.roles.includes("OWNER") && !(await this.repository.doctorCanAccessPatient(context.clinic.id, context.user.id, patientId))) throw this.forbidden(); }
+  private project(row: Row) { return { id: row.id, patientId: row.patient_id, branchId: row.branch_id, visitId: row.visit_id, relatedVisitAt: row.related_visit_at ?? null, orthodonticCaseId: row.orthodontic_case_id, relatedCaseStage: row.related_case_stage ?? null, agreementId: row.agreement_id, agreementVersionId: row.agreement_version_id, relatedAgreementNumber: row.related_agreement_number ?? null, relatedAgreementVersion: row.related_agreement_version == null ? null : Number(row.related_agreement_version), category: row.category, title: row.title, originalFilename: row.original_filename, detectedMimeType: row.detected_mime_type, byteSize: row.byte_size == null ? null : Number(row.byte_size), checksum: row.sha256_checksum, documentDate: row.document_date ? this.dateOnly(row.document_date) : null, status: row.availability_status, scanStatus: row.malware_scan_status, uploadedBy: row.uploaded_by, uploadedByName: row.uploaded_by_name ?? null, uploadedAt: row.uploaded_at, availableAt: row.available_at, supersedesAttachmentId: row.supersedes_attachment_id, supersessionReason: row.supersession_reason, failureCode: row.failure_code }; }
+  private filename(value: unknown) { const name = this.text(value, "originalFilename", 180); if (path.basename(name) !== name || /[\u0000-\u001f\u007f]/.test(name) || !/^[^/\\]+$/.test(name)) throw this.invalid("originalFilename"); return name; }
+  private branch(context: AuthContext, value: unknown) { const id = this.uuid(value, "branchId"); this.assertBranch(context, id); return id; }
+  private assertBranch(context: AuthContext, id: string) { if (!context.branches.some((branch) => branch.id === id)) throw this.forbidden(); }
+  private require(context: AuthContext, permission: string) { if (!context.permissions.includes(permission)) throw this.forbidden(); }
+  private uuid(value: unknown, field: string) { if (typeof value !== "string" || !UUID.test(value)) throw this.invalid(field); return value; }
+  private integer(value: unknown, field: string) { const number = Number(value); if (!Number.isInteger(number) || number < 1) throw this.invalid(field); return number; }
+  private text(value: unknown, field: string, max: number, min = 1) { if (typeof value !== "string" || value.trim().length < min || value.trim().length > max) throw this.invalid(field); return value.trim(); }
+  private date(value: unknown, field: string) { if (typeof value !== "string" || !DATE.test(value) || Number.isNaN(Date.parse(`${value}T00:00:00Z`))) throw this.invalid(field); return value; }
+  private dateOnly(value: unknown) { return value instanceof Date ? `${value.getFullYear()}-${String(value.getMonth() + 1).padStart(2, "0")}-${String(value.getDate()).padStart(2, "0")}` : String(value).slice(0, 10); }
+  private oneOf<T extends readonly string[]>(value: unknown, allowed: T, field: string) { if (typeof value !== "string" || !allowed.includes(value)) throw this.invalid(field); return value as T[number]; }
+  private invalid(field: string) { return new AppError("Invalid document input", 400, "DOCUMENT_INVALID_INPUT", { field }); }
+  private forbidden() { return new AppError("Forbidden", 403, "AUTH_FORBIDDEN"); }
+  private notFound(code: string) { return new AppError("Document record not found", 404, code); }
+  private conflict(code: string) { return new AppError("Document operation conflicts with current state", 409, code); }
+}

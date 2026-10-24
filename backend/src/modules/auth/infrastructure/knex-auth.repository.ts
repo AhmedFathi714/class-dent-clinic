@@ -7,12 +7,12 @@ import type {
   AdminUserSummary,
   AuthContext,
   AuthUserRecord,
-  CreateInvitedUserInput,
   OneTimeTokenRecord,
   RefreshSessionRecord,
   UserStatus,
 } from "../auth.types";
 import type { AuthRepository } from "../contracts/auth.repository";
+import { setAccountStatus } from "./knex-account-status";
 
 interface UserRow {
   id: string;
@@ -59,6 +59,7 @@ export class KnexAuthRepository implements AuthRepository {
         .join("user_branches", "branches.id", "user_branches.branch_id")
         .where("user_branches.user_id", userId)
         .andWhere("branches.is_active", true)
+        .orderByRaw("CASE WHEN branches.code = 'MAIN' THEN 0 ELSE 1 END")
         .orderBy("branches.name"),
       db("roles")
         .select("roles.code")
@@ -232,43 +233,13 @@ export class KnexAuthRepository implements AuthRepository {
   async userIdentityExists(clinicId: string, username: string, email: string): Promise<boolean> {
     const row = await db("users")
       .select("id")
-      .where({ clinic_id: clinicId })
-      .andWhere((builder) => builder.whereRaw("LOWER(username) = ?", [username.toLowerCase()]).orWhereRaw("LOWER(email) = ?", [email.toLowerCase()]))
+      .where((builder) => builder
+        .where((usernameBuilder) => usernameBuilder
+          .where({ clinic_id: clinicId })
+          .andWhereRaw("LOWER(username) = ?", [username.toLowerCase()]))
+        .orWhereRaw("LOWER(email) = ?", [email.toLowerCase()]))
       .first();
     return Boolean(row);
-  }
-
-  async createInvitedUser(input: CreateInvitedUserInput): Promise<AdminUserSummary> {
-    return db.transaction(async (transaction) => {
-      const [user] = await transaction("users").insert({
-        clinic_id: input.clinicId,
-        username: input.username,
-        email: input.email,
-        display_name: input.displayName,
-        phone: input.phone ?? null,
-        password_hash: null,
-        status: "INVITED",
-      }).returning(["id", "username", "email", "display_name", "status"]);
-
-      await transaction("user_roles").insert(input.roleIds.map((roleId) => ({
-        clinic_id: input.clinicId,
-        user_id: user.id,
-        role_id: roleId,
-      })));
-      await transaction("user_branches").insert(input.branchIds.map((branchId) => ({
-        clinic_id: input.clinicId,
-        user_id: user.id,
-        branch_id: branchId,
-      })));
-      await transaction("auth_invitations").insert({
-        user_id: user.id,
-        created_by_user_id: input.invitation.createdByUserId,
-        token_hash: input.invitation.tokenHash,
-        expires_at: input.invitation.expiresAt,
-        used_at: null,
-      });
-      return this.findAdminUserById(String(user.id), input.clinicId, transaction);
-    });
   }
 
   async createInvitation(record: OneTimeTokenRecord & { createdByUserId: string }): Promise<void> {
@@ -365,27 +336,14 @@ export class KnexAuthRepository implements AuthRepository {
 
   async setUserStatus(userId: string, clinicId: string, status: UserStatus, now: Date): Promise<AccountMutationResult<AdminUserSummary> | null> {
     return db.transaction(async (transaction) => {
-      await this.lockClinicAccountChanges(transaction, clinicId);
-      const user = await transaction<UserRow>("users").where({ id: userId, clinic_id: clinicId }).forUpdate().first();
-      if (!user) return null;
-      const nextStatus: UserStatus = status === "ACTIVE" && !user.password_hash ? "INVITED" : status;
-      if (user.status === "ACTIVE" && nextStatus !== "ACTIVE" && await this.wouldRemoveLastActiveOwner(transaction, userId, clinicId)) {
-        return { blockedReason: "LAST_ACTIVE_OWNER" };
-      }
-      await transaction("users").where({ id: userId }).update({
-        status: nextStatus,
-        failed_login_attempts: nextStatus === "ACTIVE" ? 0 : user.failed_login_attempts,
-        locked_at: nextStatus === "LOCKED" ? now : null,
-        updated_at: now,
-      });
-
-      if (nextStatus !== "ACTIVE") {
-        await transaction("auth_sessions").where({ user_id: userId }).whereNull("revoked_at").update({
-          revoked_at: now,
-          revoked_reason: nextStatus,
-        });
-      }
-      return { value: await this.findAdminUserById(userId, clinicId, transaction) };
+      return setAccountStatus(
+        transaction,
+        userId,
+        clinicId,
+        status,
+        now,
+        () => this.findAdminUserById(userId, clinicId, transaction),
+      );
     });
   }
 
@@ -402,20 +360,46 @@ export class KnexAuthRepository implements AuthRepository {
       if (user.status === "ACTIVE" && currentlyOwner && !remainsOwner && await this.wouldRemoveLastActiveOwner(transaction, userId, clinicId)) {
         return { blockedReason: "LAST_ACTIVE_OWNER" };
       }
+      if (!remainsOwner && !await this.accessBranchesFitEmployeeWork(transaction, userId, clinicId)) {
+        return { blockedReason: "BRANCH_ACCESS_OUTSIDE_WORK" };
+      }
       await transaction("user_roles").where({ user_id: userId }).delete();
       await transaction("user_roles").insert(roleIds.map((roleId) => ({ clinic_id: clinicId, user_id: userId, role_id: roleId })));
       return { value: await this.findAdminUserById(userId, clinicId, transaction) };
     });
   }
 
-  async setUserBranches(userId: string, clinicId: string, branchIds: string[]): Promise<AdminUserSummary | null> {
+  async setUserBranches(userId: string, clinicId: string, branchIds: string[]): Promise<AccountMutationResult<AdminUserSummary> | null> {
     return db.transaction(async (transaction) => {
       const user = await transaction<UserRow>("users").where({ id: userId, clinic_id: clinicId }).forUpdate().first();
       if (!user) return null;
+      const owner = await transaction("user_roles").join("roles", "roles.id", "user_roles.role_id")
+        .where("user_roles.user_id", userId).andWhere("roles.code", "OWNER").first();
+      if (!owner && !await this.requestedBranchesFitEmployeeWork(transaction, userId, clinicId, branchIds)) {
+        return { blockedReason: "BRANCH_ACCESS_OUTSIDE_WORK" };
+      }
       await transaction("user_branches").where({ user_id: userId }).delete();
       await transaction("user_branches").insert(branchIds.map((branchId) => ({ clinic_id: clinicId, user_id: userId, branch_id: branchId })));
-      return this.findAdminUserById(userId, clinicId, transaction);
+      return { value: await this.findAdminUserById(userId, clinicId, transaction) };
     });
+  }
+
+  private async accessBranchesFitEmployeeWork(transaction: Knex.Transaction, userId: string, clinicId: string): Promise<boolean> {
+    const branchRows = await transaction("user_branches").select("branch_id").where({ user_id: userId });
+    return this.requestedBranchesFitEmployeeWork(transaction, userId, clinicId, branchRows.map((row) => String(row.branch_id)));
+  }
+
+  private async requestedBranchesFitEmployeeWork(
+    transaction: Knex.Transaction,
+    userId: string,
+    clinicId: string,
+    branchIds: string[],
+  ): Promise<boolean> {
+    const employee = await transaction("employees").select("id").where({ clinic_id: clinicId, user_id: userId }).first();
+    if (!employee) return false;
+    const [{ count }] = await transaction("employee_branches").where({ employee_id: employee.id })
+      .whereIn("branch_id", branchIds).countDistinct("branch_id as count");
+    return Number(count) === new Set(branchIds).size;
   }
 
   private async wouldRemoveLastActiveOwner(transaction: Knex.Transaction, userId: string, clinicId: string): Promise<boolean> {
@@ -455,6 +439,7 @@ export class KnexAuthRepository implements AuthRepository {
         .select("branches.id", "branches.name")
         .join("user_branches", "branches.id", "user_branches.branch_id")
         .where("user_branches.user_id", userId)
+        .orderByRaw("CASE WHEN branches.code = 'MAIN' THEN 0 ELSE 1 END")
         .orderBy("branches.name"),
     ]);
     return { ...this.mapAdminUser(user), roles, branches };

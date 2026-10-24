@@ -47,37 +47,9 @@ The project will be developed incrementally instead of building the entire syste
 
 Current development order:
 
-1. Project Foundation
-2. Finance V1
-3. Patients
-4. Doctors & Schedules
-5. Appointments & Reception
-6. Clinical Visits & Treatment Plans
-7. Finance V2
-8. Inventory & Suppliers
-9. Owner Dashboard & Reports
-10. Call Center & Follow-ups
-11. Clinic Website
+Foundation / Auth / RBAC / Branch → Patient Core → Doctors → Services Catalog → Doctor Schedule / Availability → Appointment Engine → Booking UI → Reception Operations → Clinical Visit / Doctor Handoff → Finance → Follow-up / Call Center → Inventory → Reporting.
 
-## First Milestone — Finance V1
-
-The first usable release will focus on the clinic's most urgent requirement: daily financial tracking.
-
-Reception will be able to:
-
-- Record patient payments.
-- Record clinic expenses.
-- Select payment methods.
-- View today's transactions.
-- View today's collected amount by payment method.
-
-The Owner will be able to:
-
-- Navigate between dates.
-- View previous transactions.
-- Review all financial activity.
-- Void or correct incorrect transactions.
-- Access management-level financial information.
+The public website remains a separate future scope. Finance is not implemented yet and requires its own safety review before coding.
 
 ## Tech Stack
 
@@ -112,7 +84,9 @@ class-dent-project/
 │   ├── requirements/
 │   ├── diagrams/
 │   ├── adr/
-│   └── database/
+│   ├── database/
+│   └── product/
+├── AGENTS.md
 ├── .env.example
 ├── .gitignore
 └── README.md
@@ -120,6 +94,6 @@ class-dent-project/
 
 ## Current Status
 
-Planning and architecture phase.
+Auth and Patient Core have backend/frontend implementations. Reception Today and Appointments still contain clearly marked mock operational data; Accounts awaits Finance. Doctor, Appointment, Services, Clinical, and Finance backends are not implemented.
 
-The project requirements, architecture, workflows, and technical decisions are being documented before implementation begins.
+Start with [engineering guidelines](docs/engineering-guidelines.md), [architecture ADR](docs/adr/001-modular-monolith.md), [naming conventions](docs/database/naming-conventions.md), and the relevant [product contracts](docs/product/). Historical frontend briefs are not the current source of Business Rules.

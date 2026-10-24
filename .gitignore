@@ -19,6 +19,11 @@ playwright-report/
 # Logs
 *.log
 logs/
+.db-backups/
+.private-storage/
+.uat-evidence/
+output/pdf/
+tmp/pdfs/
 
 # OS
 .DS_Store

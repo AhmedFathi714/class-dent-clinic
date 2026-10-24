@@ -1,0 +1,41 @@
+import { Router } from "express";
+import { requireAuth, type RequestAuthenticator } from "../../shared/middleware/auth.middleware";
+import type { JourneyService } from "./application/journey.service";
+import { JourneyController } from "./journey.controller";
+
+export function createJourneyRouter(auth: RequestAuthenticator, service: JourneyService) {
+  const router = Router(); const controller = new JourneyController(service); router.use(requireAuth(auth));
+  router.get("/appointments/availability", controller.availability);
+  router.get("/treatment-slot-exceptions", controller.listSlotExceptions);
+  router.post("/treatment-slot-exceptions", controller.requestSlotException);
+  router.post("/treatment-slot-exceptions/:id/decision", controller.decideSlotException);
+  router.get("/appointments/nearest-availability", controller.nearestAvailability);
+  router.get("/appointments", controller.listAppointments); router.post("/appointments", controller.createAppointment);
+  router.put("/appointments/:id/communication", controller.setCommunication);
+  router.patch("/appointments/:id/reschedule", controller.reschedule); router.post("/appointments/:id/cancel", controller.cancel);
+  router.post("/appointments/:id/no-show", controller.noShow); router.post("/appointments/:id/check-in", controller.checkIn);
+  router.post("/appointments/:id/correct-outcome", controller.correctOutcome); router.post("/appointments/:id/confirm-cashier-payment", controller.confirmCashierPayment);
+  router.post("/appointments/:id/waiting", controller.waiting); router.post("/appointments/:id/visits/start", controller.startVisit);
+  router.post("/appointments/:id/left-before-seen", controller.leftBeforeSeen);
+  router.get("/appointments/:id/visit", controller.getVisit); router.post("/appointments/:id/checkout", controller.checkout);
+  router.put("/visits/:id/draft", controller.saveVisit); router.post("/visits/:id/review-case-context", controller.reviewCaseContext); router.post("/visits/:id/send-to-cashier", controller.sendVisitToCashier); router.post("/visits/:id/complete", controller.completeVisit); router.post("/visits/:id/interrupt", controller.interruptVisit);
+  router.post("/visits/:id/addenda", controller.addVisitAddendum);
+  router.get("/operations/orthodontic-files", controller.orthodonticFiles);
+  router.get("/appointments/:id/orthodontic-workspace", controller.orthodonticWorkspace);
+  router.post("/appointments/:id/orthodontic-case", controller.createOrthodonticCase);
+  router.post("/orthodontic-notes/:id/addenda", controller.addOrthodonticAddendum);
+  router.get("/operations/reception-handoffs", controller.receptionHandoffs); router.post("/operations/reception-handoffs/:id/acknowledge", controller.acknowledgeReceptionHandoff);
+  router.get("/patients/:id/journey", controller.patientJourney);
+  router.post("/patients/:id/follow-up-requests", controller.createReceptionFollowUpRequest);
+  router.post("/patients/:id/contact-attempts", controller.recordPatientContactAttempt);
+  router.get("/follow-ups", controller.listFollowUps); router.post("/follow-ups/:id/contact-attempts", controller.recordContactAttempt); router.patch("/follow-ups/:id/assignee", controller.reassignFollowUp);
+  router.get("/finance/expense-categories", controller.expenseCategories);
+  router.get("/finance/payments", controller.listPayments);
+  router.get("/finance/expenses", controller.listExpenses); router.post("/finance/expenses", controller.postExpense); router.post("/finance/expenses/:id/reverse", controller.reverseExpense);
+  router.get("/finance/cash-movements", controller.listCashMovements); router.post("/finance/cash-movements", controller.postCashMovement); router.post("/finance/cash-movements/:id/reverse", controller.reverseCashMovement);
+  router.get("/finance/daily-summary", controller.dailySummary); router.post("/finance/cash-days/open", controller.openCashDay); router.post("/finance/cash-days/close", controller.closeCashDay); router.post("/finance/cash-days/reopen", controller.reopenCashDay);
+  router.get("/operations/today-summary", controller.ownerDashboard);
+  router.get("/operations/review-invitations", controller.reviewInvitationJobs);
+  router.get("/operations/doctor-schedule", controller.ownDoctorSchedule);
+  return router;
+}

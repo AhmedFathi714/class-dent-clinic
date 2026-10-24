@@ -1,7 +1,7 @@
 import type { ButtonHTMLAttributes, ReactNode } from 'react'
 import { cn } from '../../lib/cn'
 
-type ButtonVariant = 'primary' | 'secondary' | 'ghost' | 'gold'
+type ButtonVariant = 'primary' | 'secondary' | 'ghost' | 'gold' | 'danger'
 type ButtonSize = 'sm' | 'md' | 'lg' | 'icon'
 
 interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
@@ -15,6 +15,7 @@ const variants: Record<ButtonVariant, string> = {
   secondary: 'border border-cream-200 bg-cream-50 text-ink-950 hover:bg-white',
   ghost: 'bg-transparent text-ink-700 hover:bg-ink-950/5',
   gold: 'bg-gold-400 text-ink-950 hover:bg-[#d3b16d] shadow-sm',
+  danger: 'border border-danger/30 bg-danger/[0.07] text-danger hover:bg-danger/[0.13]',
 }
 
 const sizes: Record<ButtonSize, string> = {

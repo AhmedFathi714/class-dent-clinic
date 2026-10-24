@@ -94,4 +94,4 @@ export interface AccountReferenceData {
 
 export type AccountMutationResult<T> =
   | { value: T; blockedReason?: never }
-  | { value?: never; blockedReason: "LAST_ACTIVE_OWNER" };
+  | { value?: never; blockedReason: "LAST_ACTIVE_OWNER" | "EMPLOYEE_INACTIVE" | "BRANCH_ACCESS_OUTSIDE_WORK" };

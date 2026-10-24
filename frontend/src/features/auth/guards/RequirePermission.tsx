@@ -5,14 +5,15 @@ import type { Permission } from '../../../shared/types/auth'
 
 interface RequirePermissionProps {
   permissions: Permission[]
+  requireAll?: boolean
   children: ReactNode
 }
 
-export function RequirePermission({ permissions, children }: RequirePermissionProps) {
-  const { canAny } = useAuth()
+export function RequirePermission({ permissions, requireAll = false, children }: RequirePermissionProps) {
+  const { can, canAny } = useAuth()
   const location = useLocation()
 
-  if (!canAny(permissions)) {
+  if (requireAll ? !permissions.every((permission) => can(permission)) : !canAny(permissions)) {
     return <Navigate to="/unauthorized" replace state={{ from: location.pathname }} />
   }
 

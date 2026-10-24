@@ -2,9 +2,11 @@ import { Eye, EyeOff, LockKeyhole, LogIn, UserRound } from 'lucide-react'
 import { useState, type FormEvent } from 'react'
 import { Link, Navigate, useLocation, useNavigate } from 'react-router-dom'
 import { BrandMark } from '../../../shared/components/BrandMark'
+import { EnvironmentBanner } from '../../../shared/components/EnvironmentBanner'
 import { Button } from '../../../shared/components/ui/Button'
 import { AuthApiError } from '../api/authApi'
 import { useAuth } from '../hooks/useAuth'
+import { defaultWorkspace } from '../model/workspaceRouting'
 
 export function LoginPage() {
   const { currentUser, isLoading, login } = useAuth()
@@ -27,7 +29,7 @@ export function LoginPage() {
       const requestedPath = (location.state as { from?: string } | null)?.from
       const destination = requestedPath && requestedPath !== '/login'
         ? requestedPath
-        : user.permissions.includes('appointments.view') ? '/reception/today' : '/unauthorized'
+        : defaultWorkspace(user.permissions)
       navigate(destination, { replace: true })
     } catch (loginError) {
       if (loginError instanceof AuthApiError && loginError.code === 'AUTH_ACCOUNT_LOCKED') setError('الحساب مقفول. تواصل مع مدير النظام لإعادة تنشيطه.')
@@ -41,7 +43,9 @@ export function LoginPage() {
   }
 
   return (
-    <main className="relative grid min-h-screen overflow-hidden bg-cream-100 lg:grid-cols-[0.9fr_1.1fr]" dir="rtl">
+    <main className="relative min-h-screen overflow-hidden bg-cream-100" dir="rtl">
+      <EnvironmentBanner />
+      <div className="grid min-h-[calc(100vh-32px)] lg:grid-cols-[0.9fr_1.1fr]">
       <section className="relative hidden overflow-hidden bg-ink-950 p-12 text-white lg:flex lg:flex-col lg:justify-between">
         <div className="absolute inset-0 bg-[radial-gradient(circle_at_20%_15%,rgba(201,164,92,0.18),transparent_30rem)]" />
         <div className="absolute -bottom-40 -left-28 size-[34rem] rounded-full border border-white/[0.05]" />
@@ -117,6 +121,7 @@ export function LoginPage() {
           <p className="mt-8 text-center text-xs leading-6 text-ink-500">بيانات الدخول مخصصة لفريق العيادة فقط.</p>
         </div>
       </section>
+      </div>
     </main>
   )
 }

@@ -1,0 +1,30 @@
+export type DocumentCategory = 'RADIOGRAPH'|'PRESCRIPTION'|'CLINICAL_PHOTO'|'PATIENT_DOCUMENT'|'SIGNED_AGREEMENT'|'ADMINISTRATIVE_OTHER'
+export type DocumentStatus = 'UPLOADING'|'VALIDATING'|'AVAILABLE'|'QUARANTINED'|'FAILED'
+
+export interface PatientAttachment {
+  id:string;patientId:string;branchId:string;visitId:string|null;relatedVisitAt:string|null;orthodonticCaseId:string|null;relatedCaseStage:string|null;agreementId:string|null;agreementVersionId:string|null;relatedAgreementNumber:string|null;relatedAgreementVersion:number|null;
+  category:DocumentCategory;title:string;originalFilename:string;detectedMimeType:string|null;byteSize:number|null;checksum:string|null;documentDate:string|null;
+  status:DocumentStatus;scanStatus:'NOT_CONFIGURED'|'PENDING'|'PASSED'|'FAILED';uploadedBy:string;uploadedByName:string|null;uploadedAt:string;availableAt:string|null;
+  supersedesAttachmentId:string|null;supersessionReason:string|null;failureCode:string|null;
+}
+
+export interface PrintSnapshot { snapshotId:string;type:'CLINICAL_FILE'|'ORTHODONTIC_NOTEBOOK'|'ACCOUNT_STATEMENT'|'ORTHODONTIC_AGREEMENT';generatedAt:string;clinic:{id:string;name:string};content:unknown }
+export interface AgreementVersionOption { agreementId:string;agreementNumber:string;branchId:string;versionId:string;version:number;status:string;createdAt:string }
+interface Envelope<T>{success:boolean;data:T}
+interface ErrorEnvelope{error?:{code?:string;message?:string}}
+export class DocumentApiError extends Error{constructor(public status:number,public code:string,message:string){super(message)}}
+
+async function responseError(response:Response){const body=await response.json().catch(()=>({})) as ErrorEnvelope;throw new DocumentApiError(response.status,body.error?.code??'DOCUMENT_REQUEST_FAILED',body.error?.message??'تعذر تنفيذ إجراء المستند')}
+async function request<T>(token:string,path:string,init?:RequestInit):Promise<T>{const response=await fetch(`/api/documents${path}`,{...init,credentials:'include',headers:{Authorization:`Bearer ${token}`,...init?.headers}});if(!response.ok)await responseError(response);return((await response.json())as Envelope<T>).data}
+
+export const documentApi={
+  list:(token:string,patientId:string)=>request<PatientAttachment[]>(token,`/patients/${patientId}/attachments`),
+  agreementVersions:(token:string,patientId:string)=>request<AgreementVersionOption[]>(token,`/patients/${patientId}/agreement-versions`),
+  upload:(token:string,patientId:string,file:File,metadata:Record<string,unknown>)=>request<PatientAttachment>(token,`/patients/${patientId}/attachments`,{method:'POST',headers:{'Content-Type':'application/octet-stream','X-Document-Metadata':toBase64Url(JSON.stringify({...metadata,originalFilename:file.name}))},body:file}),
+  download:async(token:string,id:string)=>{const response=await fetch(`/api/documents/attachments/${id}/content`,{credentials:'include',headers:{Authorization:`Bearer ${token}`}});if(!response.ok)await responseError(response);return{blob:await response.blob(),filename:contentFilename(response.headers.get('content-disposition'))}},
+  quarantine:(token:string,id:string,reason:string)=>request<PatientAttachment>(token,`/attachments/${id}/quarantine`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({reason})}),
+  printSnapshot:(token:string,patientId:string,input:Record<string,unknown>)=>request<PrintSnapshot>(token,`/patients/${patientId}/print-snapshots`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(input)}),
+}
+
+function toBase64Url(value:string){const bytes=new TextEncoder().encode(value);let binary='';for(const byte of bytes)binary+=String.fromCharCode(byte);return btoa(binary).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'')}
+function contentFilename(value:string|null){if(!value)return'document';const match=value.match(/filename\*=UTF-8''([^;]+)/i);return match?decodeURIComponent(match[1]):'document'}

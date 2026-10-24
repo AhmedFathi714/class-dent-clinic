@@ -68,12 +68,21 @@ export function toCurrentUser(payload: Omit<AuthResponse, 'accessToken'> | AuthR
   }
 }
 
+let refreshInFlight: Promise<AuthResponse> | null = null
+function refreshSession() {
+  if (!refreshInFlight) {
+    refreshInFlight = request<AuthResponse>('/refresh', { method: 'POST' })
+      .finally(() => { refreshInFlight = null })
+  }
+  return refreshInFlight
+}
+
 export const authApi = {
   login: (identifier: string, password: string) => request<AuthResponse>('/login', {
     method: 'POST',
     body: JSON.stringify({ identifier, password }),
   }),
-  refresh: () => request<AuthResponse>('/refresh', { method: 'POST' }),
+  refresh: refreshSession,
   me: (accessToken: string) => request<Omit<AuthResponse, 'accessToken'>>('/me', {
     headers: { Authorization: `Bearer ${accessToken}` },
   }),
@@ -95,7 +104,6 @@ export const authApi = {
     headers: { Authorization: `Bearer ${accessToken}` },
     body: JSON.stringify({ currentPassword, newPassword }),
   }),
-  listUsers: (accessToken: string) => request<ManagedUser[]>('/users', { headers: { Authorization: `Bearer ${accessToken}` } }),
   listActiveSessions: (accessToken: string, userId: string) => request<ActiveSession[]>(`/users/${userId}/sessions`, {
     headers: { Authorization: `Bearer ${accessToken}` },
   }),
@@ -103,9 +111,6 @@ export const authApi = {
     method: 'DELETE', headers: { Authorization: `Bearer ${accessToken}` },
   }),
   accountReferenceData: (accessToken: string) => request<AccountReferenceData>('/account-reference-data', { headers: { Authorization: `Bearer ${accessToken}` } }),
-  createUser: (accessToken: string, input: { username: string; email: string; displayName: string; roleIds: string[]; branchIds: string[] }) => request<ManagedUser>('/users', {
-    method: 'POST', headers: { Authorization: `Bearer ${accessToken}` }, body: JSON.stringify(input),
-  }),
   setUserStatus: (accessToken: string, userId: string, enabled: boolean) => request<ManagedUser>(`/users/${userId}/status`, {
     method: 'PATCH', headers: { Authorization: `Bearer ${accessToken}` }, body: JSON.stringify({ enabled }),
   }),

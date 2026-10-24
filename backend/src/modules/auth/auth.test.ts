@@ -10,7 +10,6 @@ import type {
   AdminUserSummary,
   AuthContext,
   AuthUserRecord,
-  CreateInvitedUserInput,
   OneTimeTokenRecord,
   RefreshSessionRecord,
   UserStatus,
@@ -31,7 +30,6 @@ class MemoryAuthRepository implements AuthRepository {
   sessions = new Map<string, RefreshSessionRecord>();
   invitations = new Map<string, OneTimeTokenRecord>();
   resets = new Map<string, OneTimeTokenRecord>();
-  sequence = 1;
   roleIds = new Map<string, string[]>([["owner-1", ["role-owner"]], ["user-1", ["role-reception"]]]);
   branchIds = new Map<string, string[]>([["owner-1", ["branch-1"]], ["user-1", ["branch-1"]]]);
 
@@ -135,27 +133,7 @@ class MemoryAuthRepository implements AuthRepository {
   async roleIdsBelongToClinic(_clinicId: string, roleIds: string[]) { return roleIds.every((id) => ["role-owner", "role-reception"].includes(id)); }
   async branchIdsBelongToClinic(_clinicId: string, branchIds: string[]) { return branchIds.every((id) => id === "branch-1"); }
   async userIdentityExists(clinicId: string, username: string, email: string) {
-    return [...this.users.values()].some((user) => user.clinicId === clinicId && (user.username === username || user.email === email));
-  }
-
-  async createInvitedUser(input: CreateInvitedUserInput): Promise<AdminUserSummary> {
-    const id = `user-${++this.sequence}`;
-    const user: AuthUserRecord = {
-      id,
-      clinicId: input.clinicId,
-      username: input.username,
-      email: input.email,
-      name: input.displayName,
-      initials: input.displayName.charAt(0),
-      passwordHash: null,
-      status: "INVITED",
-      failedLoginAttempts: 0,
-    };
-    this.users.set(id, user);
-    this.roleIds.set(id, input.roleIds);
-    this.branchIds.set(id, input.branchIds);
-    this.invitations.set(input.invitation.tokenHash, { userId: id, ...input.invitation });
-    return this.summary(user);
+    return [...this.users.values()].some((user) => (user.clinicId === clinicId && user.username === username) || user.email === email);
   }
 
   async createInvitation(record: OneTimeTokenRecord & { createdByUserId: string }) {
@@ -216,7 +194,7 @@ class MemoryAuthRepository implements AuthRepository {
     const target = this.users.get(userId);
     if (!target || target.clinicId !== clinicId) return null;
     this.branchIds.set(userId, branchIds);
-    return this.summary(target);
+    return { value: this.summary(target) };
   }
 
   private activeOwnerCount() { return [...this.users.values()].filter((item) => item.status === "ACTIVE" && this.roleIds.get(item.id)?.includes("role-owner")).length; }
@@ -392,27 +370,27 @@ describe("complete auth lifecycle", () => {
     expect(audit.events.at(-1)?.action).toBe("SESSION_TERMINATED");
   });
 
-  it("allows an Owner to invite a user and the invitation is single-use", async () => {
-    const owner = await login("owner");
-    const created = await request(app).post("/api/auth/users")
-      .set("Authorization", `Bearer ${owner.body.data.accessToken}`)
-      .send({ username: "new.user", email: "new.user@classdent.local", displayName: "موظف جديد", roleIds: ["role-reception"], branchIds: ["branch-1"] });
-    expect(created.status).toBe(201);
-    expect(created.body.data.status).toBe("INVITED");
-    expect(notifier.invitations).toHaveLength(1);
-
-    const invitationToken = notifier.invitations[0].token;
+  it("accepts an invitation once", async () => {
+    const invited = user("invited-1", "invited", "INVITED");
+    repository.users.set(invited.id, invited);
+    const invitationToken = oneTimeTokens.create().value;
+    repository.invitations.set(oneTimeTokens.hash(invitationToken), {
+      userId: invited.id,
+      tokenHash: oneTimeTokens.hash(invitationToken),
+      expiresAt: new Date(Date.now() + 60_000),
+      usedAt: null,
+    });
     await request(app).post("/api/auth/invitations/accept").send({ token: invitationToken, password: "NewSecure1Pass" }).expect(204);
     await request(app).post("/api/auth/invitations/accept").send({ token: invitationToken, password: "NewSecure1Pass" }).expect(400);
-    expect(repository.users.get(created.body.data.id)?.status).toBe("ACTIVE");
+    expect(repository.users.get(invited.id)?.status).toBe("ACTIVE");
   });
 
-  it("enforces users.manage on account provisioning", async () => {
-    const reception = await login();
+  it("does not expose the legacy account-only provisioning route", async () => {
+    const owner = await login("owner");
     await request(app).post("/api/auth/users")
-      .set("Authorization", `Bearer ${reception.body.data.accessToken}`)
-      .send({ username: "blocked", email: "blocked@classdent.local", displayName: "Blocked User", roleIds: ["role-reception"], branchIds: ["branch-1"] })
-      .expect(403);
+      .set("Authorization", `Bearer ${owner.body.data.accessToken}`)
+      .send({ username: "orphan", email: "orphan@classdent.local" })
+      .expect(404);
   });
 
   it("uses identical forgot-password responses and never sends for an unknown email", async () => {

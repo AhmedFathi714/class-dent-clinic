@@ -1,0 +1,2 @@
+import{createApplicationClock}from'../../shared/time/application-clock';import{CommunicationService}from'./application/communication.service';import{DisabledMessageProvider}from'./infrastructure/disabled-message-provider';import{KnexCommunicationRepository}from'./infrastructure/knex-communication.repository';
+export const createCommunicationModule=()=>new CommunicationService(new KnexCommunicationRepository(),new DisabledMessageProvider(),createApplicationClock())

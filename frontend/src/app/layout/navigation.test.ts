@@ -1,22 +1,16 @@
 import { describe, expect, it } from 'vitest'
-import { hasAnyPermission } from '../../features/auth/model/permissions'
+import { PERMISSIONS, type Permission, type UserRole } from '../../shared/types/auth'
 import { NAVIGATION_ITEMS } from './navigation'
 
-describe('reception navigation', () => {
-  it('contains only the four approved reception destinations', () => {
-    const receptionPermissions = [
-      'appointments.view',
-      'appointments.create',
-      'patients.view',
-      'patients.search',
-      'finance.payment.create',
-      'finance.expense.create',
-      'finance.today.view',
-    ] as const
-    const labels = NAVIGATION_ITEMS
-      .filter((item) => hasAnyPermission(receptionPermissions, item.permissions))
-      .map((item) => item.label)
-
-    expect(labels).toEqual(['استقبال اليوم', 'الحجوزات', 'المرضى', 'الحسابات'])
+function labels(role: UserRole, permissions: readonly Permission[]) { return NAVIGATION_ITEMS.filter((item) => (!item.roles || item.roles.includes(role)) && (!item.permissions || item.permissions.some((permission) => permissions.includes(permission))) && (!item.allPermissions || item.allPermissions.every((permission) => permissions.includes(permission)))).map((item) => item.label) }
+describe('role-aware navigation', () => {
+  it('requires the narrow request permission for Reception daily supplies', () => {
+    expect(labels('RECEPTION', ['inventory.request'])).toEqual(['مستلزمات اليوم'])
+    expect(labels('RECEPTION', [])).not.toContain('مستلزمات اليوم')
+    expect(labels('DOCTOR', ['inventory.request'])).not.toContain('مستلزمات اليوم')
   })
+it('shows Owner only implemented owner modules', () => { expect(labels('OWNER', PERMISSIONS)).toEqual(['مركز العمل','الرئيسية','الاستقبال','الحجوزات','المرضى','الحسابات','الكول سنتر','مستلزمات اليوم','الأطباء','المخزون','الموردون','التقارير','الفريق','الرواتب','إعدادات النظام']) })
+  it('keeps Reception navigation operational and excludes Doctor/Call Center', () => { expect(labels('RECEPTION',['operations.work.view','laboratory.view','appointments.view','appointments.create','appointments.check_in','patients.view','patients.search','payments.view'])).toEqual(['مركز العمل','استقبال اليوم','الحجوزات','المرضى','الحسابات']) })
+  it('keeps patient search available without duplicating it in Call Center primary navigation', () => { expect(labels('CALL_CENTER',['operations.work.view','waitlist.view','followups.manage','appointments.view','appointments.create','appointments.communication.manage','patients.view','patients.search','doctor_schedules.view'])).toEqual(['مركز العمل','شغل اليوم','الحجوزات','التأكيدات','المتابعات','انتظار موعد','جدول الأطباء']) })
+  it('shows the Doctor only connected work, today and own schedule', () => { expect(labels('DOCTOR',['operations.work.view','laboratory.view','visits.view','visits.start','patients.view','patients.search','doctor_schedules.view_own'])).toEqual(['مركز العمل','مرضاي اليوم','جدولي']) })
 })

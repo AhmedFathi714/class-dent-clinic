@@ -1,0 +1,390 @@
+{
+  "sourceVersion": "CLASS_DENT_PRICE_CATALOG_V2_2026-10-17",
+  "currency": "EGP",
+  "sourceRows": [
+    {
+      "sourceKey": "EXAM_GENERAL",
+      "kind": "SERVICE",
+      "businessCode": "EXAM_GENERAL",
+      "name": "كشف",
+      "category": "GENERAL",
+      "referencePrice": "150.00",
+      "pricingMode": "APPROVED_DEFAULT"
+    },
+
+    {
+      "sourceKey": "FIXED_PORCELAIN",
+      "kind": "SERVICE",
+      "businessCode": "BRIDGE_PORCELAIN",
+      "name": "تركيبة ثابتة — بورسلين",
+      "category": "PROSTHODONTIC",
+      "referencePrice": "950.00",
+      "pricingMode": "APPROVED_DEFAULT",
+      "restoration": {
+        "mode": "BRIDGE",
+        "materialCode": "PORCELAIN",
+        "materialName": "بورسلين",
+        "supportedModes": ["SINGLE_CROWN", "BRIDGE"]
+      }
+    },
+    {
+      "sourceKey": "FIXED_ZIRCON_TURKISH",
+      "kind": "SERVICE",
+      "businessCode": "BRIDGE_ZIRCON_TURKISH",
+      "name": "تركيبة ثابتة — زيركون تركي",
+      "category": "PROSTHODONTIC",
+      "referencePrice": "1800.00",
+      "pricingMode": "APPROVED_DEFAULT",
+      "restoration": {
+        "mode": "BRIDGE",
+        "materialCode": "ZIRCON_TURKISH",
+        "materialName": "زيركون تركي",
+        "supportedModes": ["BRIDGE"]
+      }
+    },
+    {
+      "sourceKey": "FIXED_ZIRCON_GERMAN",
+      "kind": "SERVICE",
+      "businessCode": "BRIDGE_ZIRCON_GERMAN",
+      "name": "تركيبة ثابتة — زيركون ألماني",
+      "category": "PROSTHODONTIC",
+      "referencePrice": "2200.00",
+      "pricingMode": "APPROVED_DEFAULT",
+      "restoration": {
+        "mode": "BRIDGE",
+        "materialCode": "ZIRCON_GERMAN",
+        "materialName": "زيركون ألماني",
+        "supportedModes": ["BRIDGE"]
+      }
+    },
+
+    {
+      "sourceKey": "REMOVABLE_ONE_ARCH",
+      "kind": "SERVICE",
+      "businessCode": "REMOVABLE_ONE_ARCH",
+      "name": "تركيبة متحركة — فك واحد",
+      "category": "PROSTHODONTIC",
+      "referencePrice": "4000.00",
+      "pricingMode": "APPROVED_DEFAULT",
+      "sourcePriceNote": "أكثر من 3 أسنان بسعر فك كامل"
+    },
+    {
+      "sourceKey": "REMOVABLE_TWO_ARCHES",
+      "kind": "SERVICE",
+      "businessCode": "REMOVABLE_TWO_ARCHES",
+      "name": "تركيبة متحركة — فكين",
+      "category": "PROSTHODONTIC",
+      "referencePrice": "7000.00",
+      "pricingMode": "APPROVED_DEFAULT"
+    },
+    {
+      "sourceKey": "REMOVABLE_PARTIAL_ARCH",
+      "kind": "SERVICE",
+      "businessCode": "REMOVABLE_PARTIAL_ARCH",
+      "name": "تركيبة متحركة — جزئية",
+      "category": "PROSTHODONTIC",
+      "referencePrice": null,
+      "pricingMode": "MANUAL_REQUIRED",
+      "sourcePriceNote": "السعر غير محدد في المصدر — تسعير الحالة مطلوب"
+    },
+
+    {
+      "sourceKey": "LASER_FILLING_CHILD",
+      "kind": "SERVICE",
+      "businessCode": "LASER_FILLING_CHILD",
+      "name": "حشو ليزر — أطفال",
+      "category": "RESTORATIVE",
+      "referencePrice": "700.00",
+      "pricingMode": "APPROVED_DEFAULT"
+    },
+    {
+      "sourceKey": "LASER_FILLING_ADULT",
+      "kind": "SERVICE",
+      "businessCode": "LASER_FILLING_ADULT",
+      "name": "حشو ليزر — كبار",
+      "category": "RESTORATIVE",
+      "referencePrice": "900.00",
+      "pricingMode": "APPROVED_DEFAULT"
+    },
+    {
+      "sourceKey": "LASER_FILLING_COSMETIC",
+      "kind": "SERVICE",
+      "businessCode": "LASER_FILLING_COSMETIC",
+      "name": "حشو ليزر — تجميلي",
+      "category": "COSMETIC",
+      "referencePrice": "1000.00",
+      "pricingMode": "APPROVED_DEFAULT"
+    },
+
+    {
+      "sourceKey": "RCT_CHILD",
+      "kind": "SERVICE",
+      "businessCode": "RCT_CHILD",
+      "name": "حشو عصب — أطفال",
+      "category": "ENDODONTIC",
+      "referencePrice": "900.00",
+      "pricingMode": "APPROVED_DEFAULT"
+    },
+    {
+      "sourceKey": "RCT_2_CANALS",
+      "kind": "SERVICE",
+      "businessCode": "RCT_2_CANALS",
+      "name": "حشو عصب — قناتان",
+      "category": "ENDODONTIC",
+      "referencePrice": "1500.00",
+      "pricingMode": "APPROVED_DEFAULT"
+    },
+    {
+      "sourceKey": "RCT_3_CANALS",
+      "kind": "SERVICE",
+      "businessCode": "RCT_3_CANALS",
+      "name": "حشو عصب — 3 قنوات",
+      "category": "ENDODONTIC",
+      "referencePrice": "1700.00",
+      "pricingMode": "APPROVED_DEFAULT"
+    },
+    {
+      "sourceKey": "RCT_4_CANALS",
+      "kind": "SERVICE",
+      "businessCode": "RCT_4_CANALS",
+      "name": "حشو عصب — 4 قنوات",
+      "category": "ENDODONTIC",
+      "referencePrice": "1800.00",
+      "pricingMode": "APPROVED_DEFAULT"
+    },
+    {
+      "sourceKey": "RCT_RETREATMENT",
+      "kind": "SERVICE",
+      "businessCode": "RCT_RETREATMENT",
+      "name": "إعادة حشو عصب",
+      "category": "ENDODONTIC",
+      "referencePrice": "2500.00",
+      "pricingMode": "APPROVED_DEFAULT"
+    },
+
+    {
+      "sourceKey": "CROWN_PORCELAIN",
+      "kind": "SERVICE",
+      "businessCode": "CROWN_PORCELAIN",
+      "name": "طربوش — بورسلين",
+      "category": "PROSTHODONTIC",
+      "referencePrice": "950.00",
+      "pricingMode": "APPROVED_DEFAULT",
+      "restoration": {
+        "mode": "SINGLE_CROWN",
+        "materialCode": "PORCELAIN",
+        "materialName": "بورسلين",
+        "supportedModes": ["SINGLE_CROWN", "BRIDGE"]
+      }
+    },
+    {
+      "sourceKey": "CROWN_ZIRCON_GENERIC",
+      "kind": "SERVICE",
+      "businessCode": "CROWN_ZIRCON_GENERIC",
+      "name": "طربوش — زيركون (المصدر العام)",
+      "category": "PROSTHODONTIC",
+      "referencePrice": "2200.00",
+      "pricingMode": "APPROVED_DEFAULT",
+      "sourcePriceNote": "النوع الفرعي غير محدد في المصدر",
+      "restoration": {
+        "mode": "SINGLE_CROWN",
+        "materialCode": "ZIRCON_GENERIC",
+        "materialName": "زيركون — نوع غير محدد",
+        "supportedModes": ["SINGLE_CROWN"]
+      }
+    },
+    {
+      "sourceKey": "CROWN_EMAX",
+      "kind": "SERVICE",
+      "businessCode": "CROWN_EMAX",
+      "name": "طربوش — E-max",
+      "category": "PROSTHODONTIC",
+      "referencePrice": "3200.00",
+      "pricingMode": "APPROVED_DEFAULT",
+      "restoration": {
+        "mode": "SINGLE_CROWN",
+        "materialCode": "EMAX",
+        "materialName": "E-max",
+        "supportedModes": ["SINGLE_CROWN"]
+      }
+    },
+
+    {
+      "sourceKey": "CEMENT_CROWN_PORCELAIN",
+      "kind": "SERVICE",
+      "businessCode": "CEMENT_CROWN_PORCELAIN",
+      "name": "تثبيت طربوش — بورسلين",
+      "category": "PROSTHODONTIC",
+      "referencePrice": "250.00",
+      "pricingMode": "APPROVED_DEFAULT"
+    },
+    {
+      "sourceKey": "CEMENT_CROWN_ZIRCON",
+      "kind": "SERVICE",
+      "businessCode": "CEMENT_CROWN_ZIRCON",
+      "name": "تثبيت طربوش — زيركون",
+      "category": "PROSTHODONTIC",
+      "referencePrice": "500.00",
+      "pricingMode": "APPROVED_DEFAULT"
+    },
+
+    {
+      "sourceKey": "EXTRACTION_ORDINARY",
+      "kind": "SERVICE",
+      "businessCode": "EXTRACTION_ORDINARY",
+      "name": "خلع عادي",
+      "category": "SURGERY",
+      "referencePrice": "350.00",
+      "pricingMode": "APPROVED_DEFAULT"
+    },
+    {
+      "sourceKey": "EXTRACTION_WISDOM",
+      "kind": "SERVICE",
+      "businessCode": "EXTRACTION_WISDOM",
+      "name": "خلع ضرس عقل",
+      "category": "SURGERY",
+      "referencePrice": "450.00",
+      "pricingMode": "APPROVED_DEFAULT"
+    },
+    {
+      "sourceKey": "EXTRACTION_SURGICAL",
+      "kind": "SERVICE",
+      "businessCode": "EXTRACTION_SURGICAL",
+      "name": "خلع جراحي",
+      "category": "SURGERY",
+      "referencePrice": "550.00",
+      "pricingMode": "MANUAL_REQUIRED",
+      "sourcePriceNote": "550 ↑ — يلزم تسعير الحالة صراحة"
+    },
+    {
+      "sourceKey": "EXTRACTION_IMPACTED",
+      "kind": "SERVICE",
+      "businessCode": "EXTRACTION_IMPACTED",
+      "name": "خلع سن مدفون",
+      "category": "SURGERY",
+      "referencePrice": "800.00",
+      "pricingMode": "MANUAL_REQUIRED",
+      "sourcePriceNote": "800 ↑ — يلزم تسعير الحالة صراحة"
+    },
+
+    {
+      "sourceKey": "CLEANING_CALCULUS",
+      "kind": "SERVICE",
+      "businessCode": "CLEANING_CALCULUS",
+      "name": "تنظيف جير",
+      "category": "PREVENTIVE",
+      "referencePrice": "350.00",
+      "pricingMode": "APPROVED_DEFAULT"
+    },
+    {
+      "sourceKey": "CLEANING_CALCULUS_POLISH",
+      "kind": "SERVICE",
+      "businessCode": "CLEANING_CALCULUS_POLISH",
+      "name": "تنظيف جير وتلميع",
+      "category": "PREVENTIVE",
+      "referencePrice": "500.00",
+      "pricingMode": "APPROVED_DEFAULT"
+    },
+    {
+      "sourceKey": "WHITENING",
+      "kind": "SERVICE",
+      "businessCode": "WHITENING",
+      "name": "تبييض",
+      "category": "COSMETIC",
+      "referencePrice": "3000.00",
+      "pricingMode": "APPROVED_DEFAULT"
+    },
+    {
+      "sourceKey": "POLISH_WHITENING",
+      "kind": "SERVICE",
+      "businessCode": "POLISH_WHITENING",
+      "name": "تلميع وتبييض",
+      "category": "COSMETIC",
+      "referencePrice": "3500.00",
+      "pricingMode": "APPROVED_DEFAULT"
+    },
+
+    {
+      "sourceKey": "IMPLANT_EGYPTIAN",
+      "kind": "SERVICE",
+      "businessCode": "IMPLANT_EGYPTIAN",
+      "name": "زراعة — مصري",
+      "category": "IMPLANTOLOGY",
+      "referencePrice": "6000.00",
+      "pricingMode": "APPROVED_DEFAULT"
+    },
+    {
+      "sourceKey": "IMPLANT_KOREAN",
+      "kind": "SERVICE",
+      "businessCode": "IMPLANT_KOREAN",
+      "name": "زراعة — كوري",
+      "category": "IMPLANTOLOGY",
+      "referencePrice": "7500.00",
+      "pricingMode": "APPROVED_DEFAULT"
+    },
+    {
+      "sourceKey": "IMPLANT_GERMAN",
+      "kind": "SERVICE",
+      "businessCode": "IMPLANT_GERMAN",
+      "name": "زراعة — ألماني",
+      "category": "IMPLANTOLOGY",
+      "referencePrice": "9000.00",
+      "pricingMode": "APPROVED_DEFAULT"
+    },
+    {
+      "sourceKey": "IMPLANT_AMERICAN",
+      "kind": "SERVICE",
+      "businessCode": "IMPLANT_AMERICAN",
+      "name": "زراعة — أمريكي",
+      "category": "IMPLANTOLOGY",
+      "referencePrice": "12000.00",
+      "pricingMode": "APPROVED_DEFAULT"
+    },
+
+    {
+      "sourceKey": "ORTHODONTIC_DOWN_PAYMENT_DEFAULT",
+      "kind": "AGREEMENT_DEFAULT",
+      "defaultCode": "ORTHODONTIC_DOWN_PAYMENT",
+      "name": "مقدم تقويم افتراضي",
+      "referencePrice": "900.00"
+    },
+    {
+      "sourceKey": "ORTHODONTIC_FOLLOW_UP_INSTALLMENT_DEFAULT",
+      "kind": "AGREEMENT_DEFAULT",
+      "defaultCode": "ORTHODONTIC_FOLLOW_UP_INSTALLMENT",
+      "name": "قسط متابعة تقويم افتراضي",
+      "referencePrice": "900.00"
+    },
+
+    {
+      "sourceKey": "SNAP_ON",
+      "kind": "SERVICE",
+      "businessCode": "SNAP_ON",
+      "name": "Snap On",
+      "category": "PROSTHODONTIC",
+      "referencePrice": "4000.00",
+      "pricingMode": "APPROVED_DEFAULT"
+    },
+    {
+      "sourceKey": "FIBER_POST_LASER_FILLING",
+      "kind": "SERVICE",
+      "businessCode": "FIBER_POST_LASER_FILLING",
+      "pricingUnit": "PER_TOOTH",
+      "name": "Fiber Post + حشو ليزر",
+      "category": "RESTORATIVE",
+      "referencePrice": "1000.00",
+      "pricingMode": "APPROVED_DEFAULT",
+      "sourcePriceNote": "خدمة مجمعة — لا تُنشئ مكونات مالية تلقائيًا"
+    },
+    {
+      "sourceKey": "CHILD_SPACE_MAINTAINER",
+      "kind": "SERVICE",
+      "businessCode": "CHILD_SPACE_MAINTAINER",
+      "name": "حافظ مسافة للأطفال",
+      "category": "ORTHODONTIC",
+      "referencePrice": null,
+      "pricingMode": "MANUAL_REQUIRED",
+      "sourcePriceNote": "السعر غير محدد في المصدر — تسعير الحالة مطلوب"
+    }
+  ]
+}

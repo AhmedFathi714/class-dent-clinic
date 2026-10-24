@@ -18,20 +18,17 @@ The development server starts on `http://localhost:5173`.
 - `npm run preview` — preview the production build locally.
 - `npm run lint` — run ESLint.
 - `npm test -- --run` — run frontend unit tests once.
-- `npm run test:e2e` — run the authentication browser tests.
+- `npm run test:e2e` — run the available browser tests.
 
 ## Current scope
 
 The frontend currently contains:
 
 - FOUND-01: real login/session state, password lifecycle, protected routes, permission-aware navigation, user administration, and 403 handling.
-- FE-002: the receptionist daily-accounting dashboard using realistic mock data.
-- REC-001/002/003: operational Reception workspaces with appointment tracking, patient search, status actions, payments, daily closing, and realistic mock business data.
+- Patient Core: API-backed search, creation, profile, and administrative history.
+- Reception Today and Appointments: structural workspaces with clearly marked mock operational data; booking and journey actions are not connected yet.
+- Accounts: placeholder pending Finance API; no mock financial transactions presented as real.
 
-Authentication, roles, branches, and permissions come from the backend session. Reception business records remain mocked until their backend slices are implemented.
+Authentication, roles, branches, and permissions come from the backend session. The current Reception navigation is استقبال اليوم، الحجوزات، المرضى، الحسابات.
 
-See [`../docs/frontend/fe-001-app-shell.md`](../docs/frontend/fe-001-app-shell.md) for the feature brief, data contract, business rules, and acceptance criteria.
-
-See [`../docs/frontend/fe-002-reception-dashboard.md`](../docs/frontend/fe-002-reception-dashboard.md) for the dashboard feature brief and data contract.
-
-See [`../docs/frontend/rec-001-reception-today-workspace.md`](../docs/frontend/rec-001-reception-today-workspace.md) for the daily reception workspace feature brief and data contract.
+Current decisions: [Reception](../docs/product/reception.md), [Appointments](../docs/product/appointments.md), [Patients](../docs/product/patients.md). The FE/REC briefs under `docs/frontend/` are historical and marked Superseded.

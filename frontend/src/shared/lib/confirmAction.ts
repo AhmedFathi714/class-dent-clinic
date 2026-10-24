@@ -50,3 +50,24 @@ export function showActionError(message = 'تعذر إتمام الإجراء. �
     customClass: { popup: 'class-dent-confirm', confirmButton: 'class-dent-confirm-button' },
   })
 }
+
+export async function confirmActionWithReason(options: Omit<ConfirmActionOptions, 'tone'> & { inputLabel: string }): Promise<string | null> {
+  const result = await Swal.fire({
+    title: options.title,
+    text: options.description,
+    input: 'textarea',
+    inputLabel: options.inputLabel,
+    inputAttributes: { maxlength: '500', dir: 'rtl' },
+    showCancelButton: true,
+    reverseButtons: true,
+    focusCancel: true,
+    confirmButtonText: options.confirmLabel,
+    cancelButtonText: options.cancelLabel ?? 'إلغاء',
+    confirmButtonColor: '#B44A4A',
+    cancelButtonColor: '#746F66',
+    background: '#FCFAF5',
+    color: '#171717',
+    customClass: { popup: 'class-dent-confirm', confirmButton: 'class-dent-confirm-button', cancelButton: 'class-dent-confirm-button' },
+  })
+  return result.isConfirmed ? String(result.value ?? '').trim() : null
+}

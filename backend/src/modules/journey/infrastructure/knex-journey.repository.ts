@@ -1,0 +1,1147 @@
+import type { Knex } from "knex";
+import { nextFinanceReference, type FinanceReferenceType } from "../../../shared/finance-reference";
+import { db } from "../../../shared/database/knex";
+import { centsToMoney, moneyToCents, normalizeMoney } from "../../../shared/money";
+import { AppError } from "../../../shared/errors/appError";
+import type { VisitDraftInput } from "../journey.types";
+import { restorationTotal } from "../domain/restoration-pricing";
+
+type Connection = Knex | Knex.Transaction;
+type Row = Record<string, any>;
+
+const dateOnly = (value: string | Date) => value instanceof Date
+  ? `${value.getFullYear()}-${String(value.getMonth() + 1).padStart(2, "0")}-${String(value.getDate()).padStart(2, "0")}`
+  : String(value).slice(0, 10);
+const money = (value: unknown) => normalizeMoney(value ?? 0);
+const filePrefix = (code: string) => {
+  const parts = code.toUpperCase().split(/[^A-Z0-9]+/).filter(Boolean);
+  if (parts.length > 1) return parts.map((part) => part[0]).join("").slice(0, 5);
+  return (parts[0] ?? "PT").slice(0, 2).padEnd(2, "P");
+};
+
+export class KnexJourneyRepository {
+  constructor(private readonly connection: Connection = db) {}
+
+  transaction<T>(work: (repository: KnexJourneyRepository) => Promise<T>): Promise<T> {
+    if ("isTransaction" in this.connection && this.connection.isTransaction) return work(this);
+    return (this.connection as Knex).transaction((trx) => work(new KnexJourneyRepository(trx)));
+  }
+
+  async lockAppointment(clinicId: string, id: string) { return this.connection("appointments").where({ clinic_id: clinicId, id }).forUpdate().first(); }
+  async issuePatientFileNumber(clinicId: string, patientId: string, actorUserId: string, issuedAt: Date) {
+    const patient = await this.connection("patients").where({ clinic_id: clinicId, id: patientId }).forUpdate().first();
+    if (!patient || patient.status !== "ACTIVE") return null;
+    if (patient.file_number) return { patient, issued: false };
+
+    const clinic = await this.connection("clinics").select("code").where({ id: clinicId }).first();
+    if (!clinic) return null;
+    const counter = await this.connection.raw(`
+      INSERT INTO patient_file_counters (clinic_id, prefix, last_value, updated_at)
+      VALUES (?, ?, 1, now())
+      ON CONFLICT (clinic_id) DO UPDATE
+      SET last_value = patient_file_counters.last_value + 1, updated_at = now()
+      RETURNING prefix, last_value
+    `, [clinicId, filePrefix(clinic.code)]);
+    const fileNumber = `${counter.rows[0].prefix}-${String(counter.rows[0].last_value).padStart(6, "0")}`;
+    const [updated] = await this.connection("patients")
+      .where({ clinic_id: clinicId, id: patientId })
+      .whereNull("file_number")
+      .update({ file_number: fileNumber, file_number_issued_at: issuedAt, file_number_issued_by: actorUserId, updated_by: actorUserId })
+      .returning("*");
+    if (!updated) {
+      const current = await this.connection("patients").where({ clinic_id: clinicId, id: patientId }).first();
+      return current ? { patient: current, issued: false } : null;
+    }
+    await this.audit(clinicId, actorUserId, "PATIENT_FILE_ISSUED", "PATIENT", patientId, { fileNumber, issuedAt });
+    return { patient: updated, issued: true };
+  }
+  async initialExaminationForPatient(clinicId: string, patientId: string) {
+    return this.connection("patient_initial_examinations")
+      .where({ clinic_id: clinicId, patient_id: patientId })
+      .whereIn("outcome_status", ["PENDING", "COMPLETED"])
+      .orderBy("created_at", "desc").first();
+  }
+  async prepareInitialExamination(input: { clinicId: string; patientId: string; appointmentId: string; examKind: string; decision: "NO_PRIOR_COMPLETED_EXAM" | "PRIOR_COMPLETED_EXAM"; actor: string; now: Date }) {
+    const existing = await this.initialExaminationForPatient(input.clinicId, input.patientId);
+    if (existing) return existing;
+    if (input.decision === "PRIOR_COMPLETED_EXAM") {
+      const [verified] = await this.connection("patient_initial_examinations").insert({ clinic_id: input.clinicId, patient_id: input.patientId, appointment_id: null, exam_kind: input.examKind, source: "HISTORY_VERIFICATION", fee_amount: null, outcome_status: "COMPLETED", verified_by: input.actor, verified_at: input.now, completed_at: input.now }).returning("*");
+      await this.audit(input.clinicId, input.actor, "INITIAL_EXAM_HISTORY_VERIFIED", "PATIENT_INITIAL_EXAMINATION", verified.id, { patientId: input.patientId, decision: input.decision });
+      return verified;
+    }
+    const [exam] = await this.connection("patient_initial_examinations").insert({ clinic_id: input.clinicId, patient_id: input.patientId, appointment_id: input.appointmentId, exam_kind: input.examKind, source: "ATTENDANCE", fee_amount: "150.00", outcome_status: "PENDING", verified_by: input.actor, verified_at: input.now }).returning("*");
+    await this.connection("charges").insert({ clinic_id: input.clinicId, patient_id: input.patientId, visit_id: null, service_line_id: null, doctor_id: null, service_id: null, service_name_snapshot: "الكشف الأول", tooth_numbers: [], surfaces: [], source: "INITIAL_EXAMINATION", agreement_obligation_id: null, initial_examination_id: exam.id, amount: "150.00", finalized_at: input.now, status: "ACTIVE" });
+    await this.audit(input.clinicId, input.actor, "INITIAL_EXAM_OBLIGATION_CREATED", "PATIENT_INITIAL_EXAMINATION", exam.id, { patientId: input.patientId, appointmentId: input.appointmentId, amount: "150.00", examKind: input.examKind });
+    return exam;
+  }
+  async initialExaminationState(clinicId: string, appointmentId: string) {
+    const row = await this.connection("patient_initial_examinations as exam")
+      .select("exam.id", "exam.source", "exam.outcome_status", "exam.fee_amount", "charge.id as charge_id", "balance.net_paid", "balance.outstanding_amount")
+      .leftJoin("charges as charge", function joinCharge(){this.on("charge.initial_examination_id", "=", "exam.id").andOn("charge.clinic_id", "=", "exam.clinic_id")})
+      .leftJoin("charge_financial_balances as balance", function joinBalance(){this.on("balance.id", "=", "charge.id").andOn("balance.clinic_id", "=", "charge.clinic_id")})
+      .where({ "exam.clinic_id": clinicId, "exam.appointment_id": appointmentId }).first();
+    return row ? { id: row.id, source: row.source, outcomeStatus: row.outcome_status, feeAmount: row.fee_amount == null ? null : money(row.fee_amount), chargeId: row.charge_id ?? null, paid: money(row.net_paid), remaining: money(row.outstanding_amount) } : null;
+  }
+  async completeInitialExamination(clinicId: string, appointmentId: string, visitId: string, actor: string, now: Date) {
+    const [row] = await this.connection("patient_initial_examinations").where({ clinic_id: clinicId, appointment_id: appointmentId, outcome_status: "PENDING" }).update({ outcome_status: "COMPLETED", completed_visit_id: visitId, completed_at: now }).returning("*");
+    if (row) await this.audit(clinicId, actor, "INITIAL_EXAM_COMPLETED", "PATIENT_INITIAL_EXAMINATION", row.id, { appointmentId, visitId });
+    return row ?? null;
+  }
+  async triggerAttendanceInstallment(input: { clinicId: string; patientId: string; appointmentId: string; actor: string; dueDate: string; now: Date }) {
+    const existing = await this.connection("orthodontic_obligation_due_events").where({ clinic_id: input.clinicId, appointment_id: input.appointmentId }).first();
+    if (existing) return existing;
+    const agreement = await this.connection("orthodontic_financial_agreements as agreement")
+      .select("agreement.id", "agreement.orthodontic_case_id", "version.id as version_id")
+      .join("orthodontic_agreement_versions as version", function joinVersion(){this.on("version.agreement_id", "=", "agreement.id").andOn("version.version", "=", "agreement.current_version")})
+      .where({ "agreement.clinic_id": input.clinicId, "agreement.patient_id": input.patientId, "agreement.status": "ACTIVE", "version.status": "ACTIVE", "version.due_basis": "QUALIFYING_ATTENDANCE" }).forUpdate("agreement").first();
+    if (!agreement) return null;
+    const priorFinalizedFollowUp = await this.connection("orthodontic_follow_up_notes")
+      .where({ clinic_id: input.clinicId, case_id: agreement.orthodontic_case_id, status: "FINALIZED" })
+      .first("id");
+    const priorClinicalExecution = priorFinalizedFollowUp ? null : await this.connection("clinical_executions as execution")
+      .select("execution.id")
+      .join("treatment_plan_items as item", function joinItem() { this.on("item.id", "=", "execution.treatment_plan_item_id").andOn("item.clinic_id", "=", "execution.clinic_id"); })
+      .join("orthodontic_cases as ortho_case", function joinCase() { this.on("ortho_case.treatment_plan_id", "=", "item.treatment_plan_id").andOn("ortho_case.clinic_id", "=", "item.clinic_id"); })
+      .where({ "execution.clinic_id": input.clinicId, "execution.patient_id": input.patientId, "ortho_case.id": agreement.orthodontic_case_id })
+      .first();
+    if (!priorFinalizedFollowUp && !priorClinicalExecution) return null;
+    const down = await this.connection("orthodontic_agreement_obligations as obligation").select("balance.outstanding_amount")
+      .join("charges as charge", "charge.agreement_obligation_id", "obligation.id")
+      .join("charge_financial_balances as balance", "balance.id", "charge.id")
+      .where({ "obligation.clinic_id": input.clinicId, "obligation.agreement_id": agreement.id, "obligation.obligation_type": "DOWN_PAYMENT" }).first();
+    if (down && moneyToCents(money(down.outstanding_amount)) > 0n) return null;
+    const next = await this.connection("orthodontic_agreement_obligations as obligation").select("obligation.id", "obligation.clinic_id", "obligation.patient_id", "obligation.label", "obligation.amount")
+      .leftJoin("orthodontic_obligation_due_events as event", "event.obligation_id", "obligation.id")
+      .where({ "obligation.clinic_id": input.clinicId, "obligation.agreement_id": agreement.id, "obligation.obligation_type": "MONTHLY_INSTALLMENT", "obligation.due_type": "ATTENDANCE" })
+      .whereNull("event.id").orderBy("obligation.sequence").forUpdate("obligation").first();
+    if (!next) return null;
+    const [event] = await this.connection("orthodontic_obligation_due_events").insert({ clinic_id: input.clinicId, obligation_id: next.id, appointment_id: input.appointmentId, due_date: input.dueDate, triggered_by: input.actor, triggered_at: input.now }).onConflict(["clinic_id", "appointment_id"]).ignore().returning("*");
+    if (event) {
+      const [createdCharge] = await this.connection("charges").insert({ clinic_id: next.clinic_id, patient_id: next.patient_id, visit_id: null, service_line_id: null, doctor_id: null, service_id: null, service_name_snapshot: next.label, tooth_numbers: [], surfaces: [], source: "AGREEMENT_OBLIGATION", agreement_obligation_id: next.id, amount: next.amount, finalized_at: input.now, status: "ACTIVE" }).onConflict("agreement_obligation_id").ignore().returning("id");
+      const charge = createdCharge ?? await this.connection("charges as charge")
+        .select("charge.id", "charge.amount", "charge.status", "charge.source", "balance.effective_amount", "balance.net_paid", "balance.outstanding_amount")
+        .join("charge_financial_balances as balance", function joinBalance() { this.on("balance.id", "=", "charge.id").andOn("balance.clinic_id", "=", "charge.clinic_id"); })
+        .where({ "charge.clinic_id": input.clinicId, "charge.patient_id": input.patientId, "charge.agreement_obligation_id": next.id })
+        .first();
+      const pristineLegacyCharge = charge
+        && charge.source === "AGREEMENT_OBLIGATION"
+        && charge.status === "ACTIVE"
+        && moneyToCents(money(charge.amount)) === moneyToCents(money(next.amount))
+        && moneyToCents(money(charge.effective_amount)) === moneyToCents(money(next.amount))
+        && moneyToCents(money(charge.net_paid)) === 0n
+        && moneyToCents(money(charge.outstanding_amount)) === moneyToCents(money(next.amount));
+      if (!createdCharge && !pristineLegacyCharge) {
+        throw new AppError("Existing attendance charge requires financial review", 409, "ORTHODONTIC_LEGACY_CHARGE_REQUIRES_REVIEW");
+      }
+      await this.audit(input.clinicId, input.actor, "ORTHODONTIC_INSTALLMENT_MADE_PAYABLE", "ORTHODONTIC_AGREEMENT_OBLIGATION", next.id, { appointmentId: input.appointmentId, dueDate: input.dueDate, chargeId: charge.id, reusedExistingCharge: !createdCharge });
+    }
+    return event ?? this.connection("orthodontic_obligation_due_events").where({ clinic_id: input.clinicId, appointment_id: input.appointmentId }).first();
+  }
+  async cashierPayableAmount(clinicId: string, patientId: string, appointmentId: string) {
+    const orthodontic = await this.connection("charges as charge")
+      .join("charge_financial_balances as balance", function joinBalance() { this.on("balance.id", "=", "charge.id").andOn("balance.clinic_id", "=", "charge.clinic_id"); })
+      .join("orthodontic_agreement_obligations as obligation", function joinObligation() { this.on("obligation.id", "=", "charge.agreement_obligation_id").andOn("obligation.clinic_id", "=", "charge.clinic_id"); })
+      .join("orthodontic_financial_agreements as agreement", function joinAgreement() { this.on("agreement.id", "=", "obligation.agreement_id").andOn("agreement.clinic_id", "=", "obligation.clinic_id"); })
+      .leftJoin("orthodontic_obligation_due_events as due_event", function joinEvent() { this.on("due_event.obligation_id", "=", "obligation.id").andOn("due_event.clinic_id", "=", "obligation.clinic_id"); })
+      .where({ "charge.clinic_id": clinicId, "charge.patient_id": patientId, "charge.status": "ACTIVE", "agreement.status": "ACTIVE" })
+      .andWhere("balance.outstanding_amount", ">", 0)
+      .andWhere(function currentCarePayment() { this.where("due_event.appointment_id", appointmentId).orWhere("obligation.obligation_type", "DOWN_PAYMENT"); })
+      .sum({ total: "balance.outstanding_amount" }).first();
+    const ordinaryTreatment = await this.connection("charges as charge")
+      .join("charge_financial_balances as balance", function joinBalance() { this.on("balance.id", "=", "charge.id").andOn("balance.clinic_id", "=", "charge.clinic_id"); })
+      .join("treatment_payment_terms as term", function joinTerm() { this.on("term.id", "=", "charge.treatment_payment_term_id").andOn("term.clinic_id", "=", "charge.clinic_id"); })
+      .join("treatment_billing_units as unit", function joinUnit() { this.on("unit.id", "=", "term.billing_unit_id").andOn("unit.clinic_id", "=", "term.clinic_id"); })
+      .join("treatment_plan_items as item", function joinItem() { this.on("item.id", "=", "unit.treatment_plan_item_id").andOn("item.clinic_id", "=", "unit.clinic_id"); })
+      .join("treatment_plans as plan", function joinPlan() { this.on("plan.id", "=", "item.treatment_plan_id").andOn("plan.clinic_id", "=", "item.clinic_id"); })
+      .join("visits as visit", function joinVisit() {
+        this.on("visit.clinic_id", "=", "plan.clinic_id").andOn(function currentVisitPlan() {
+          this.on("visit.reviewed_plan_id", "=", "plan.id").orOn("visit.id", "=", "plan.source_visit_id");
+        });
+      })
+      .where({ "charge.clinic_id": clinicId, "charge.patient_id": patientId, "charge.status": "ACTIVE", "charge.source": "TREATMENT_PAYMENT_TERM", "term.status": "DUE", "unit.status": "ACTIVE", "visit.appointment_id": appointmentId, "visit.patient_id": patientId })
+      .andWhere("balance.outstanding_amount", ">", 0)
+      .sum({ total: "balance.outstanding_amount" }).first();
+    return centsToMoney(moneyToCents(money(orthodontic?.total)) + moneyToCents(money(ordinaryTreatment?.total)));
+  }
+  async lockVisit(clinicId: string, id: string) { return this.connection("visits").where({ clinic_id: clinicId, id }).forUpdate().first(); }
+  async lockPatientAccount(clinicId: string, patientId: string) { return this.connection("patients").select("id").where({ clinic_id: clinicId, id: patientId }).forUpdate().first(); }
+  async lockCashDay(clinicId: string, branchId: string, businessDate: string) {
+    await this.connection.raw("SELECT pg_advisory_xact_lock(hashtextextended(?, 0))", [`cash-day:${clinicId}:${branchId}:${businessDate}`]);
+    return this.connection("cash_days").where({ clinic_id: clinicId, branch_id: branchId, business_date: businessDate }).forUpdate().first();
+  }
+  async openCashDay(input: Row) { const [row] = await this.connection("cash_days").insert(input).returning("*"); await this.connection("cash_day_events").insert({ clinic_id: input.clinic_id, branch_id: input.branch_id, cash_day_id: row.id, event_type: "OPENED", opening_cash: input.opening_cash, actor_id: input.opened_by, occurred_at: input.opened_at }); await this.audit(input.clinic_id, input.opened_by, "CASH_DAY_OPENED", "CASH_DAY", row.id, { branchId: input.branch_id, businessDate: input.business_date, openingCash: money(input.opening_cash) }); return row; }
+  async updateCashDay(clinicId: string, id: string, fields: Row, actor: string, action: string, metadata: Row) { const [row] = await this.connection("cash_days").where({ clinic_id: clinicId, id }).update(fields).returning("*"); if (row) { const eventType = action === "CASH_DAY_CLOSED" ? "CLOSED" : action === "CASH_DAY_REOPENED" ? "REOPENED" : null; if (eventType) await this.connection("cash_day_events").insert({ clinic_id: clinicId, branch_id: row.branch_id, cash_day_id: id, event_type: eventType, opening_cash: eventType === "REOPENED" ? row.opening_cash : null, expected_cash: eventType === "CLOSED" ? fields.expected_closing_cash : null, actual_cash: eventType === "CLOSED" ? fields.actual_counted_cash : null, variance: eventType === "CLOSED" ? fields.variance : null, reason: eventType === "CLOSED" ? fields.note : fields.reopen_reason, actor_id: actor, occurred_at: eventType === "CLOSED" ? fields.closed_at : fields.reopened_at }); await this.audit(clinicId, actor, action, "CASH_DAY", id, metadata); } return row ?? null; }
+
+  async clinicTimezone(clinicId: string) { return (await this.connection("clinics").select("timezone").where({ id: clinicId }).first())?.timezone as string | undefined; }
+  async branchExists(clinicId: string, id: string) { return Boolean(await this.connection("branches").select("id").where({ clinic_id: clinicId, id, is_active: true }).first()); }
+  async patientExists(clinicId: string, id: string) { return Boolean(await this.connection("patients").select("id").where({ clinic_id: clinicId, id, status: "ACTIVE" }).first()); }
+  async doctorContext(clinicId: string, id: string) {
+    return this.connection("doctor_profiles").select("doctor_profiles.id", "employees.user_id", "doctor_profiles.status", "employees.employment_status")
+      .join("employees", function joinEmployee() { this.on("employees.id", "=", "doctor_profiles.employee_id").andOn("employees.clinic_id", "=", "doctor_profiles.clinic_id"); })
+      .where({ "doctor_profiles.clinic_id": clinicId, "doctor_profiles.id": id }).first();
+  }
+  async doctorIdForUser(clinicId: string, userId: string) {
+    return (await this.connection("doctor_profiles").select("doctor_profiles.id")
+      .join("employees", function joinEmployee() { this.on("employees.id", "=", "doctor_profiles.employee_id").andOn("employees.clinic_id", "=", "doctor_profiles.clinic_id"); })
+      .where({ "doctor_profiles.clinic_id": clinicId, "employees.user_id": userId }).first())?.id as string | undefined;
+  }
+  async orthodonticAppointment(clinicId: string, appointmentId: string) {
+    return this.connection("appointments")
+      .select("appointments.*", "patients.full_name as patient_name", "patients.file_number", "employees.full_name as doctor_name")
+      .join("patients", function joinPatient() { this.on("patients.id", "=", "appointments.patient_id").andOn("patients.clinic_id", "=", "appointments.clinic_id"); })
+      .join("doctor_profiles", function joinDoctor() { this.on("doctor_profiles.id", "=", "appointments.doctor_id").andOn("doctor_profiles.clinic_id", "=", "appointments.clinic_id"); })
+      .join("employees", function joinEmployee() { this.on("employees.id", "=", "doctor_profiles.employee_id").andOn("employees.clinic_id", "=", "doctor_profiles.clinic_id"); })
+      .where({ "appointments.clinic_id": clinicId, "appointments.id": appointmentId }).first();
+  }
+  async orthodonticFilesToday(clinicId: string, doctorId: string, start: Date, end: Date) {
+    return this.connection("appointments")
+      .select("appointments.id as appointment_id", "appointments.patient_id", "patients.full_name as patient_name", "patients.file_number", "appointments.planned_start_at", "appointments.purpose", "appointments.journey_state", "appointments.outcome", "appointments.version", "orthodontic_cases.id as case_id", "orthodontic_cases.responsible_doctor_id")
+      .select(this.connection.raw("(SELECT finalized_at FROM orthodontic_follow_up_notes notes WHERE notes.clinic_id = appointments.clinic_id AND notes.case_id = orthodontic_cases.id AND notes.status = 'FINALIZED' ORDER BY notes.finalized_at DESC LIMIT 1) AS last_follow_up_at"))
+      .join("patients", function joinPatient() { this.on("patients.id", "=", "appointments.patient_id").andOn("patients.clinic_id", "=", "appointments.clinic_id"); })
+      .leftJoin("orthodontic_cases", function joinCase() { this.on("orthodontic_cases.patient_id", "=", "appointments.patient_id").andOn("orthodontic_cases.clinic_id", "=", "appointments.clinic_id").andOnVal("orthodontic_cases.status", "=", "ACTIVE"); })
+      .where({ "appointments.clinic_id": clinicId, "appointments.doctor_id": doctorId })
+      .whereIn("appointments.purpose", ["ORTHODONTIC_EXAM", "ORTHODONTIC_FOLLOW_UP"])
+      .andWhere((query) => query.whereNull("orthodontic_cases.id").orWhere("orthodontic_cases.responsible_doctor_id", doctorId))
+      .andWhere("appointments.planned_start_at", ">=", start).andWhere("appointments.planned_start_at", "<", end)
+      .orderBy("appointments.planned_start_at");
+  }
+  async orthodonticCasesForDoctor(clinicId: string, doctorId: string, filters: { search?: string; status?: string; stage?: string }) {
+    const query = this.connection("orthodontic_cases as cases")
+      .select("cases.id as case_id", "cases.patient_id", "patients.full_name as patient_name", "patients.file_number", "patients.phone", "cases.clinical_stage", "cases.status", "cases.actual_start_date")
+      .select(this.connection.raw("(SELECT appointment.id FROM appointments appointment WHERE appointment.clinic_id=cases.clinic_id AND appointment.patient_id=cases.patient_id AND appointment.doctor_id=cases.responsible_doctor_id AND appointment.purpose='ORTHODONTIC_FOLLOW_UP' ORDER BY appointment.planned_start_at DESC, appointment.id DESC LIMIT 1) AS appointment_id"))
+      .select(this.connection.raw("(SELECT appointment.planned_start_at FROM appointments appointment WHERE appointment.clinic_id=cases.clinic_id AND appointment.patient_id=cases.patient_id AND appointment.doctor_id=cases.responsible_doctor_id AND appointment.purpose='ORTHODONTIC_FOLLOW_UP' AND appointment.outcome IS NULL AND appointment.planned_start_at >= now() ORDER BY appointment.planned_start_at, appointment.id LIMIT 1) AS next_appointment_at"))
+      .select(this.connection.raw("(SELECT note.finalized_at FROM orthodontic_follow_up_notes note WHERE note.clinic_id=cases.clinic_id AND note.case_id=cases.id AND note.status='FINALIZED' ORDER BY note.finalized_at DESC, note.id DESC LIMIT 1) AS last_follow_up_at"))
+      .join("patients", function joinPatient(){this.on("patients.id","=","cases.patient_id").andOn("patients.clinic_id","=","cases.clinic_id")})
+      .where({ "cases.clinic_id": clinicId, "cases.responsible_doctor_id": doctorId })
+      .modify((builder)=>{if(filters.status)builder.where("cases.status",filters.status);if(filters.stage)builder.whereILike("cases.clinical_stage",`%${filters.stage}%`);if(filters.search)builder.where((nested)=>nested.whereILike("patients.full_name",`%${filters.search}%`).orWhereILike("patients.file_number",`%${filters.search}%`).orWhereILike("patients.phone",`%${filters.search}%`))})
+      .orderByRaw("CASE WHEN cases.status='ACTIVE' THEN 0 ELSE 1 END")
+      .orderBy("patients.full_name").orderBy("cases.id").limit(100);
+    return query;
+  }
+  async createOrthodonticCase(input: Row) {
+    await this.connection("patients").where({ clinic_id: input.clinic_id, id: input.patient_id }).forUpdate().first();
+    const existing = await this.connection("orthodontic_cases").where({ clinic_id: input.clinic_id, patient_id: input.patient_id, status: "ACTIVE" }).first();
+    if (existing) return existing;
+    const plan = await this.connection("treatment_plans").where({ clinic_id: input.clinic_id, patient_id: input.patient_id }).whereIn("status", ["PROPOSED", "IN_PROGRESS"]).forUpdate().first();
+    const [row] = await this.connection("orthodontic_cases").insert({ ...input, treatment_plan_id: plan?.id ?? null }).returning("*");
+    await this.audit(input.clinic_id, input.created_by, "ORTHODONTIC_CASE_CREATED", "ORTHODONTIC_CASE", row.id, { patientId: input.patient_id, responsibleDoctorId: input.responsible_doctor_id, treatmentPlanId: plan?.id ?? null });
+    return row;
+  }
+  async orthodonticWorkspace(clinicId: string, appointmentId: string, limit: number, offset: number) {
+    const appointment = await this.orthodonticAppointment(clinicId, appointmentId);
+    if (!appointment) return null;
+    const orthodonticCase = await this.connection("orthodontic_cases as cases")
+      .select("cases.*", "employees.full_name as responsible_doctor_name")
+      .join("doctor_profiles", function joinDoctor() { this.on("doctor_profiles.id", "=", "cases.responsible_doctor_id").andOn("doctor_profiles.clinic_id", "=", "cases.clinic_id"); })
+      .join("employees", function joinEmployee() { this.on("employees.id", "=", "doctor_profiles.employee_id").andOn("employees.clinic_id", "=", "cases.clinic_id"); })
+      .where({ "cases.clinic_id": clinicId, "cases.patient_id": appointment.patient_id, "cases.status": "ACTIVE" }).first();
+    if (!orthodonticCase) return { appointment, orthodonticCase: null, notes: [], total: 0 };
+    const notes = await this.connection("orthodontic_follow_up_notes as notes")
+      .select("notes.*", "employees.full_name as author_doctor_name", "visits.outcome", "visits.ended_at")
+      .join("doctor_profiles", function joinDoctor() { this.on("doctor_profiles.id", "=", "notes.author_doctor_id").andOn("doctor_profiles.clinic_id", "=", "notes.clinic_id"); })
+      .join("employees", function joinEmployee() { this.on("employees.id", "=", "doctor_profiles.employee_id").andOn("employees.clinic_id", "=", "notes.clinic_id"); })
+      .join("visits", function joinVisit() { this.on("visits.id", "=", "notes.visit_id").andOn("visits.clinic_id", "=", "notes.clinic_id"); })
+      .where({ "notes.clinic_id": clinicId, "notes.case_id": orthodonticCase.id, "notes.status": "FINALIZED" })
+      .orderBy("notes.finalized_at", "desc").limit(limit).offset(offset);
+    const totalRow = await this.connection("orthodontic_follow_up_notes").where({ clinic_id: clinicId, case_id: orthodonticCase.id, status: "FINALIZED" }).count<{ count: string }>("id as count").first();
+    const hydrated = await Promise.all(notes.map(async (note) => ({ ...note, addenda: await this.connection("orthodontic_note_addenda as addenda").select("addenda.*", "employees.full_name as author_doctor_name").join("doctor_profiles", function joinDoctor() { this.on("doctor_profiles.id", "=", "addenda.author_doctor_id").andOn("doctor_profiles.clinic_id", "=", "addenda.clinic_id"); }).join("employees", function joinEmployee() { this.on("employees.id", "=", "doctor_profiles.employee_id").andOn("employees.clinic_id", "=", "addenda.clinic_id"); }).where({ "addenda.clinic_id": clinicId, "addenda.note_id": note.id }).orderBy("addenda.created_at") })));
+    return { appointment, orthodonticCase, notes: hydrated, total: Number(totalRow?.count ?? 0) };
+  }
+  async addOrthodonticAddendum(clinicId: string, noteId: string, doctorId: string, userId: string, clarification: string, reason: string) {
+    const note = await this.connection("orthodontic_follow_up_notes as notes").select("notes.id", "cases.responsible_doctor_id").join("orthodontic_cases as cases", function joinCase() { this.on("cases.id", "=", "notes.case_id").andOn("cases.clinic_id", "=", "notes.clinic_id"); }).where({ "notes.clinic_id": clinicId, "notes.id": noteId, "notes.status": "FINALIZED" }).first();
+    if (!note || note.responsible_doctor_id !== doctorId) return null;
+    const [row] = await this.connection("orthodontic_note_addenda").insert({ clinic_id: clinicId, note_id: noteId, clarification, reason, author_user_id: userId, author_doctor_id: doctorId }).returning("*");
+    await this.audit(clinicId, userId, "ORTHODONTIC_NOTE_ADDENDUM_CREATED", "ORTHODONTIC_FOLLOW_UP_NOTE", noteId, { addendumId: row.id, reason });
+    return row;
+  }
+  async medicalSafetySnapshot(clinicId: string, patientId: string) {
+    return this.connection("patient_medical_safety").select("version", "reviewed_at").where({ clinic_id: clinicId, patient_id: patientId }).first();
+  }
+  async serviceDefaultDuration(clinicId: string, serviceId: string) {
+    return (await this.connection("services").select("default_duration_minutes").where({ clinic_id: clinicId, id: serviceId, status: "ACTIVE" }).first())?.default_duration_minutes as number | null | undefined;
+  }
+  async serviceForBooking(clinicId: string, serviceId: string) { return this.connection("services").select("id", "name", "reference_price", "default_duration_minutes").where({ clinic_id: clinicId, id: serviceId, status: "ACTIVE" }).first(); }
+  async bookingDoctors(clinicId: string, branchId: string, doctorId?: string) {
+    const query = this.connection("doctor_profiles").distinct("doctor_profiles.id", "employees.full_name as name")
+      .join("employees", function joinEmployee() { this.on("employees.id", "=", "doctor_profiles.employee_id").andOn("employees.clinic_id", "=", "doctor_profiles.clinic_id"); })
+      .join("employee_branches", function joinBranch() { this.on("employee_branches.employee_id", "=", "employees.id").andOn("employee_branches.clinic_id", "=", "employees.clinic_id"); })
+      .where({ "doctor_profiles.clinic_id": clinicId, "doctor_profiles.status": "ACTIVE", "employees.employment_status": "ACTIVE", "employee_branches.branch_id": branchId });
+    if (doctorId) query.andWhere("doctor_profiles.id", doctorId);
+    return query.orderBy("employees.full_name") as Promise<Array<{ id: string; name: string }>>;
+  }
+  async ownerAppointmentSummary(clinicId: string, branchIds: string[], start: Date, end: Date, now: Date) {
+    const states = await this.connection("appointments")
+      .select(this.connection.raw("coalesce(outcome, journey_state) AS status"))
+      .count({ count: "id" })
+      .where({ clinic_id: clinicId }).whereIn("branch_id", branchIds)
+      .andWhere("planned_start_at", ">=", start).andWhere("planned_start_at", "<", end)
+      .groupByRaw("coalesce(outcome, journey_state)");
+    const [eligibleNoShow] = await this.connection("appointments").count({ count: "id" })
+      .where({ clinic_id: clinicId, journey_state: "NOT_STARTED" }).whereNull("outcome")
+      .whereIn("branch_id", branchIds).andWhere("planned_start_at", ">=", start).andWhere("planned_start_at", "<", end)
+      .andWhere("planned_start_at", "<=", new Date(now.getTime() - 30 * 60_000));
+    const [waitingTooLong] = await this.connection("appointments").countDistinct({ count: "appointments.id" })
+      .join("appointment_history", function joinHistory() { this.on("appointment_history.appointment_id", "=", "appointments.id").andOn("appointment_history.clinic_id", "=", "appointments.clinic_id"); })
+      .where({ "appointments.clinic_id": clinicId, "appointments.journey_state": "WAITING", "appointment_history.event_type": "WAITING" }).whereNull("appointments.outcome")
+      .whereIn("appointments.branch_id", branchIds).andWhere("appointments.planned_start_at", ">=", start).andWhere("appointments.planned_start_at", "<", end)
+      .andWhere("appointment_history.created_at", "<=", new Date(now.getTime() - 30 * 60_000));
+    return { states, eligibleNoShow: Number(eligibleNoShow?.count ?? 0), waitingTooLong: Number(waitingTooLong?.count ?? 0) };
+  }
+  async ownerDoctorMetrics(clinicId: string, branchIds: string[], start: Date, end: Date) {
+    const doctors = await this.connection("doctor_profiles")
+      .select("doctor_profiles.id", "doctor_profiles.specialty", "employees.full_name as name", "employee_branches.branch_id")
+      .join("employees", function joinEmployee() { this.on("employees.id", "=", "doctor_profiles.employee_id").andOn("employees.clinic_id", "=", "doctor_profiles.clinic_id"); })
+      .join("employee_branches", function joinBranch() { this.on("employee_branches.employee_id", "=", "employees.id").andOn("employee_branches.clinic_id", "=", "employees.clinic_id"); })
+      .where({ "doctor_profiles.clinic_id": clinicId, "doctor_profiles.status": "ACTIVE", "employees.employment_status": "ACTIVE" }).whereIn("employee_branches.branch_id", branchIds);
+    const metrics = await this.connection("appointments")
+      .select("doctor_id").count({ appointments_count: "id" })
+      .select(this.connection.raw("count(*) filter (where journey_state = 'WAITING' and outcome is null) AS waiting_count"))
+      .select(this.connection.raw("count(*) filter (where journey_state = 'WITH_DOCTOR' and outcome is null) AS with_doctor_count"))
+      .select(this.connection.raw("count(*) filter (where journey_state = 'COMPLETED' and outcome is null) AS completed_count"))
+      .where({ clinic_id: clinicId }).whereIn("branch_id", branchIds)
+      .andWhere("planned_start_at", ">=", start).andWhere("planned_start_at", "<", end).groupBy("doctor_id") as Row[];
+    const byDoctor = new Map(metrics.map((row) => [row.doctor_id, row]));
+    return doctors.map((doctor) => ({ id: doctor.id, name: doctor.name, specialty: doctor.specialty, branchId: doctor.branch_id, appointmentsCount: Number(byDoctor.get(doctor.id)?.appointments_count ?? 0), waitingCount: Number(byDoctor.get(doctor.id)?.waiting_count ?? 0), completedCount: Number(byDoctor.get(doctor.id)?.completed_count ?? 0), withDoctorCount: Number(byDoctor.get(doctor.id)?.with_doctor_count ?? 0), withPatient: Number(byDoctor.get(doctor.id)?.with_doctor_count ?? 0) > 0 }));
+  }
+  async ownerFollowUpAlerts(clinicId: string, today: string) {
+    const [overdue] = await this.connection("follow_up_tasks").count({ count: "id" }).where({ clinic_id: clinicId }).whereIn("status", ["OPEN", "IN_PROGRESS"]).andWhere("due_date", "<", today);
+    const [noShowRecovery] = await this.connection("follow_up_tasks").count({ count: "id" }).where({ clinic_id: clinicId, reason_type: "NO_SHOW" }).whereIn("status", ["OPEN", "IN_PROGRESS"]);
+    return { overdue: Number(overdue?.count ?? 0), noShowRecovery: Number(noShowRecovery?.count ?? 0) };
+  }
+  async ownerOperationalAlerts(clinicId: string, branchIds: string[]) {
+    const [[lowStock], [pendingFinance]] = await Promise.all([
+      this.connection("inventory_items").count({ count: "inventory_items.id" })
+        .join("inventory_balances", function joinBalance() { this.on("inventory_balances.item_id", "=", "inventory_items.id").andOn("inventory_balances.clinic_id", "=", "inventory_items.clinic_id"); })
+        .where({ "inventory_items.clinic_id": clinicId, "inventory_items.status": "ACTIVE" }).whereIn("inventory_balances.branch_id", branchIds)
+        .andWhereRaw("inventory_balances.quantity <= inventory_items.minimum_level"),
+      this.connection("finance_approval_requests").count({ count: "id" }).where({ clinic_id: clinicId }).whereIn("branch_id", branchIds).whereIn("status", ["PENDING", "APPROVED", "READY_TO_EXECUTE"]),
+    ]);
+    return { lowStock: Number(lowStock?.count ?? 0), pendingFinance: Number(pendingFinance?.count ?? 0) };
+  }
+  async ownerCallCenterPerformance(clinicId: string, start: Date, end: Date) {
+    const attempts = await this.connection("contact_attempts")
+      .select("employees.id", "employees.full_name as name")
+      .count({ attempts_count: "contact_attempts.id" })
+      .select(this.connection.raw("count(*) filter (where contact_attempts.result = 'CONTACTED') AS contacted_count"))
+      .select(this.connection.raw("count(*) filter (where contact_attempts.result = 'NO_ANSWER') AS no_answer_count"))
+      .select(this.connection.raw("count(*) filter (where contact_attempts.result = 'CALL_BACK_LATER') AS call_back_later_count"))
+      .select(this.connection.raw("count(*) filter (where contact_attempts.result = 'BOOKED') AS booked_count"))
+      .join("employees", function joinEmployee() { this.on("employees.id", "=", "contact_attempts.employee_id").andOn("employees.clinic_id", "=", "contact_attempts.clinic_id"); })
+      .where({ "contact_attempts.clinic_id": clinicId })
+      .andWhere("contact_attempts.occurred_at", ">=", start)
+      .andWhere("contact_attempts.occurred_at", "<", end)
+      .groupBy("employees.id", "employees.full_name") as Row[];
+    const completed = await this.connection("follow_up_tasks")
+      .select("employees.id")
+      .count({ completed_count: "follow_up_tasks.id" })
+      .join("employees", function joinEmployee() { this.on("employees.user_id", "=", "follow_up_tasks.completed_by").andOn("employees.clinic_id", "=", "follow_up_tasks.clinic_id"); })
+      .where({ "follow_up_tasks.clinic_id": clinicId, "follow_up_tasks.status": "COMPLETED" })
+      .andWhere("follow_up_tasks.completed_at", ">=", start)
+      .andWhere("follow_up_tasks.completed_at", "<", end)
+      .groupBy("employees.id") as Row[];
+    const completedByEmployee = new Map(completed.map((row) => [row.id, Number(row.completed_count)]));
+    return attempts.map((row) => ({
+      employeeId: row.id,
+      employeeName: row.name,
+      attempts: Number(row.attempts_count),
+      contacted: Number(row.contacted_count),
+      noAnswer: Number(row.no_answer_count),
+      callBackLater: Number(row.call_back_later_count),
+      booked: Number(row.booked_count),
+      completedFollowUps: completedByEmployee.get(row.id) ?? 0,
+    }));
+  }
+  async doctorHasBranch(clinicId: string, doctorId: string, branchId: string) {
+    return Boolean(await this.connection("doctor_profiles").select("doctor_profiles.id")
+      .join("employee_branches", function joinBranch() { this.on("employee_branches.employee_id", "=", "doctor_profiles.employee_id").andOn("employee_branches.clinic_id", "=", "doctor_profiles.clinic_id"); })
+      .join("branches", function joinActiveBranch() { this.on("branches.id", "=", "employee_branches.branch_id").andOn("branches.clinic_id", "=", "employee_branches.clinic_id"); })
+      .where({ "doctor_profiles.clinic_id": clinicId, "doctor_profiles.id": doctorId, "employee_branches.branch_id": branchId, "branches.is_active": true }).first());
+  }
+
+  async appointmentByIdempotency(clinicId: string, key: string) { const row = await this.appointmentBase().where({ "appointments.clinic_id": clinicId, "appointments.idempotency_key": key }).first(); return row ? this.mapAppointment(row) : null; }
+  async appointment(clinicId: string, id: string) { const row = await this.appointmentBase().where({ "appointments.clinic_id": clinicId, "appointments.id": id }).first(); return row ? this.mapAppointment(row) : null; }
+  async listAppointments(clinicId: string, start: Date, end: Date, filters: { doctorId?: string; patientId?: string; journeyStates?: string[] }) {
+    const query = this.appointmentBase().where("appointments.clinic_id", clinicId).andWhere("planned_start_at", ">=", start).andWhere("planned_start_at", "<", end);
+    if (filters.doctorId) query.andWhere("appointments.doctor_id", filters.doctorId);
+    if (filters.patientId) query.andWhere("appointments.patient_id", filters.patientId);
+    if (filters.journeyStates) query.whereNull("appointments.outcome").whereIn("appointments.journey_state", filters.journeyStates);
+    return (await query.orderBy("planned_start_at")).map((row) => this.mapAppointment(row));
+  }
+  async blockingAppointments(clinicId: string, doctorId: string, start: Date, end: Date, excludeId?: string) {
+    const query = this.connection("appointments").select("id", "planned_start_at", "planned_end_at")
+      .where({ clinic_id: clinicId, doctor_id: doctorId }).whereNull("outcome")
+      .andWhere("planned_start_at", "<", end).andWhere("planned_end_at", ">", start);
+    if (excludeId) query.whereNot("id", excludeId);
+    return query;
+  }
+  async createAppointment(input: Row) {
+    const [row] = await this.connection("appointments").insert(input).returning("id");
+    await this.history(input.clinic_id, row.id, "CREATED", input.created_by, { toState: "NOT_STARTED", newDoctorId: input.doctor_id, newStartAt: input.planned_start_at });
+    await this.audit(input.clinic_id, input.created_by, "APPOINTMENT_CREATED", "APPOINTMENT", row.id, { doctorId: input.doctor_id, branchId: input.branch_id });
+    return this.appointment(input.clinic_id, row.id);
+  }
+  async updateAppointment(clinicId: string, id: string, expectedVersion: number, columns: Row, event: string, actor: string, history: Row) {
+    const [row] = await this.connection("appointments").where({ clinic_id: clinicId, id, version: expectedVersion }).update({ ...columns, version: expectedVersion + 1 }).returning("id");
+    if (!row) return null;
+    await this.history(clinicId, id, event, actor, history);
+    await this.audit(clinicId, actor, `APPOINTMENT_${event}`, "APPOINTMENT", id, { fromState: history.fromState, toState: history.toState });
+    return this.appointment(clinicId, id);
+  }
+  async correctAppointmentOutcome(clinicId: string, appointment: Row, reason: string, actor: string, now: Date) {
+    const [correction] = await this.connection("appointment_outcome_corrections").insert({ clinic_id: clinicId, appointment_id: appointment.id, original_outcome: appointment.outcome, reason, corrected_by: actor, corrected_at: now }).returning("*");
+    const [updated] = await this.connection("appointments").where({ clinic_id: clinicId, id: appointment.id, version: appointment.version, outcome: appointment.outcome }).update({ outcome: null, version: Number(appointment.version) + 1 }).returning("id");
+    if (!updated) return null;
+    await this.history(clinicId, appointment.id, "OUTCOME_CORRECTED", actor, { fromState: appointment.journey_state, toState: appointment.journey_state, reason });
+    await this.audit(clinicId, actor, "APPOINTMENT_OUTCOME_CORRECTED", "APPOINTMENT", appointment.id, { correctionId: correction.id, originalOutcome: appointment.outcome });
+    return this.appointment(clinicId, appointment.id);
+  }
+  async cancelOutcomeRecoveryTasks(clinicId: string, appointmentId: string, actor: string, now: Date) {
+    const rows = await this.connection("follow_up_tasks").where({ clinic_id: clinicId, source_appointment_id: appointmentId }).whereIn("status", ["OPEN", "IN_PROGRESS"]).update({ status: "CANCELLED", completed_by: actor, completed_at: now }).returning("id");
+    for (const row of rows) await this.audit(clinicId, actor, "FOLLOW_UP_CANCELLED_AFTER_OUTCOME_CORRECTION", "FOLLOW_UP_TASK", row.id, { sourceAppointmentId: appointmentId });
+  }
+
+  async visitByAppointment(clinicId: string, appointmentId: string) { const row = await this.visitBase().where({ "visits.clinic_id": clinicId, "visits.appointment_id": appointmentId }).first(); return row ? this.hydrateVisit(row) : null; }
+  async visitById(clinicId: string, id: string) { const row = await this.visitBase().where({ "visits.clinic_id": clinicId, "visits.id": id }).first(); return row ? this.hydrateVisit(row) : null; }
+  async addVisitAddendum(clinicId: string, visitId: string, doctorId: string, actor: string, clarification: string, reason: string) {
+    const visit = await this.connection("visits").where({ clinic_id: clinicId, id: visitId, doctor_id: doctorId, status: "COMPLETED" }).first();
+    if (!visit) return null;
+    const [row] = await this.connection("clinical_visit_addenda").insert({ clinic_id: clinicId, visit_id: visitId, author_doctor_id: doctorId, clarification, reason }).returning("*");
+    await this.audit(clinicId, actor, "CLINICAL_VISIT_ADDENDUM_ADDED", "VISIT", visitId, { addendumId: row.id, authorDoctorId: doctorId, reason });
+    return row;
+  }
+
+  async scheduleReviewInvitation(input: Row) {
+    const [created] = await this.connection("review_invitation_jobs").insert(input).onConflict(["clinic_id", "visit_id", "purpose"]).ignore().returning("*");
+    const row = created ?? await this.connection("review_invitation_jobs").where({ clinic_id: input.clinic_id, visit_id: input.visit_id, purpose: input.purpose }).first();
+    if (created) await this.audit(input.clinic_id, input.created_by, "REVIEW_INVITATION_SCHEDULED", "VISIT", input.visit_id, { jobId: row.id, scheduledFor: input.scheduled_for, deliveryStatus: input.status, sourceEvent: input.source_event });
+    return row;
+  }
+  async reviewInvitationJobs(clinicId: string, branchIds: string[], patientId?: string) {
+    const query = this.connection("review_invitation_jobs as job")
+      .select("job.id", "job.patient_id as patientId", "job.appointment_id as appointmentId", "job.visit_id as visitId", "job.status", "job.scheduled_for as scheduledFor", "job.checkout_at as checkoutAt", "job.sent_at as sentAt", "job.source_event as sourceEvent", "patient.full_name as patientName", "patient.file_number as fileNumber", "branch.name as branchName")
+      .join("patients as patient", function joinPatient() { this.on("patient.id", "=", "job.patient_id").andOn("patient.clinic_id", "=", "job.clinic_id"); })
+      .join("branches as branch", function joinBranch() { this.on("branch.id", "=", "job.branch_id").andOn("branch.clinic_id", "=", "job.clinic_id"); })
+      .where("job.clinic_id", clinicId).whereIn("job.branch_id", branchIds);
+    if (patientId) query.andWhere("job.patient_id", patientId);
+    return query.orderBy("job.scheduled_for", "desc").orderBy("job.id", "desc").limit(100);
+  }
+  async startVisit(appointment: Row, actorUserId: string, now: Date, healthHistoryChanged: boolean, healthHistoryVersion: number) {
+    const [row] = await this.connection("visits").insert({ clinic_id: appointment.clinicId, branch_id: appointment.branchId, patient_id: appointment.patientId, appointment_id: appointment.id, doctor_id: appointment.doctorId, started_at: now, health_history_changed: healthHistoryChanged, health_history_version: healthHistoryVersion, health_history_reviewed_at: now, health_history_reviewed_by: actorUserId }).returning("id");
+    await this.audit(appointment.clinicId, actorUserId, "VISIT_STARTED", "VISIT", row.id, { appointmentId: appointment.id, doctorId: appointment.doctorId, healthHistoryChanged });
+    return this.visitById(appointment.clinicId, row.id);
+  }
+  async lockDoctorConsultation(clinicId: string, doctorId: string) {
+    return this.connection("doctor_profiles").select("id").where({ clinic_id: clinicId, id: doctorId }).forUpdate().first();
+  }
+  async activeDoctorConsultation(clinicId: string, doctorId: string, excludeAppointmentId: string) {
+    return this.connection("appointments")
+      .select("id", "patient_id", "journey_state")
+      .where({ clinic_id: clinicId, doctor_id: doctorId, journey_state: "WITH_DOCTOR" })
+      .whereNull("outcome")
+      .whereNot("id", excludeAppointmentId)
+      .first();
+  }
+  async saveVisitDraft(clinicId: string, visitId: string, expectedVersion: number, draft: VisitDraftInput, actor: string) {
+    const [row] = await this.connection("visits").where({ clinic_id: clinicId, id: visitId, status: "DRAFT", version: expectedVersion }).update({
+      reason: draft.reason, diagnosis: draft.diagnosis, doctor_notes: draft.doctorNotes, administrative_handoff_note: draft.administrativeHandoffNote,
+      administrative_diagnosis_summary: draft.administrativeDiagnosisSummary, payment_notes: draft.paymentNotes,
+      needs_follow_up: draft.needsFollowUp, follow_up_reason: draft.followUpReason, recommended_date: draft.recommendedDate,
+      suggested_duration_minutes: draft.suggestedDurationMinutes, preferred_doctor_id: draft.preferredDoctorId,
+      follow_up_plan_item_id: draft.followUpPlanItemId, follow_up_plan_version: draft.followUpPlanVersion,
+      follow_up_specialization: draft.followUpSpecialization, follow_up_booking_purpose: draft.followUpBookingPurpose,
+      follow_up_preferred_time_minutes: draft.followUpPreferredTimeMinutes, outcome: draft.outcome, version: expectedVersion + 1,
+    }).returning("id");
+    if (!row) return null;
+    if (draft.orthodonticNote) {
+      const visit = await this.connection("visits").select("visits.patient_id", "visits.doctor_id", "appointments.purpose")
+        .join("appointments", function joinAppointment() { this.on("appointments.id", "=", "visits.appointment_id").andOn("appointments.clinic_id", "=", "visits.clinic_id"); })
+        .where({ "visits.clinic_id": clinicId, "visits.id": visitId }).first();
+      if (!visit || visit.purpose !== "ORTHODONTIC_FOLLOW_UP") throw Object.assign(new Error("ORTHODONTIC_VISIT_REQUIRED"), { code: "ORTHODONTIC_VISIT_REQUIRED" });
+      const orthodonticCase = await this.connection("orthodontic_cases").where({ clinic_id: clinicId, patient_id: visit.patient_id, status: "ACTIVE" }).forUpdate().first();
+      if (!orthodonticCase || orthodonticCase.responsible_doctor_id !== visit.doctor_id) throw Object.assign(new Error("ORTHODONTIC_CASE_REQUIRED"), { code: "ORTHODONTIC_CASE_REQUIRED" });
+      const fields = { main_note: draft.orthodonticNote.mainNote, upper_arch_note: draft.orthodonticNote.upperArchNote, lower_arch_note: draft.orthodonticNote.lowerArchNote, patient_instructions: draft.orthodonticNote.patientInstructions, next_step_note: draft.orthodonticNote.nextStepNote };
+      const existing = await this.connection("orthodontic_follow_up_notes").where({ clinic_id: clinicId, visit_id: visitId }).first();
+      if (existing) await this.connection("orthodontic_follow_up_notes").where({ clinic_id: clinicId, id: existing.id, status: "DRAFT" }).update({ ...fields, version: Number(existing.version) + 1 });
+      else await this.connection("orthodontic_follow_up_notes").insert({ clinic_id: clinicId, case_id: orthodonticCase.id, visit_id: visitId, author_doctor_id: visit.doctor_id, ...fields });
+      await this.audit(clinicId, actor, "ORTHODONTIC_NOTE_DRAFT_SAVED", "VISIT", visitId, { changedFields: ["orthodonticNote"] });
+    }
+    const previousServiceLines = await this.connection("visit_service_lines").where({ clinic_id: clinicId, visit_id: visitId });
+    const visitContext = await this.connection("visits").select("patient_id", "doctor_id", "branch_id").where({ clinic_id: clinicId, id: visitId }).first();
+    await this.connection("visit_service_lines").where({ clinic_id: clinicId, visit_id: visitId }).delete();
+    for (const line of draft.serviceLines) {
+      const service = await this.connection("services").select("id", "name", "reference_price", "pricing_mode", "pricing_unit", "category").where({ clinic_id: clinicId, id: line.serviceId, status: "ACTIVE" }).first();
+      if (!service) throw Object.assign(new Error("SERVICE_NOT_FOUND"), { code: "SERVICE_NOT_FOUND" });
+      if (!line.treatmentPlanItemId && service.pricing_unit === "PER_TOOTH" && line.toothNumbers.length !== 1)
+        throw Object.assign(new Error("SERVICE_SINGLE_TOOTH_REQUIRED"), { code: "SERVICE_SINGLE_TOOTH_REQUIRED" });
+      if (["RESTORATIVE", "ENDODONTIC", "SURGERY", "PROSTHODONTIC", "IMPLANTOLOGY"].includes(service.category) && line.toothNumbers.length === 0) throw Object.assign(new Error("SERVICE_TEETH_REQUIRED"), { code: "SERVICE_TEETH_REQUIRED" });
+      const config = await this.connection("service_restoration_configs").where({ clinic_id: clinicId, service_id: service.id }).first();
+      let restorationSnapshot: Record<string, unknown> = {};
+      let priceSource = service.pricing_mode === "APPROVED_DEFAULT" && service.reference_price != null && moneyToCents(service.reference_price) === moneyToCents(line.actualCharge) ? "APPROVED_DEFAULT" : "MANUAL";
+      if (config) {
+        if (!line.restoration) throw Object.assign(new Error("RESTORATION_PRICING_REQUIRED"), { code: "RESTORATION_PRICING_REQUIRED" });
+        if (line.restoration.mode !== config.restoration_mode || line.restoration.materialCode !== config.material_code) throw Object.assign(new Error("RESTORATION_SCOPE_MISMATCH"), { code: "RESTORATION_SCOPE_MISMATCH" });
+        const rate = await this.connection("restoration_material_rate_versions").where({ clinic_id: clinicId, id: line.restoration.priceVersionId, material_code: config.material_code }).first();
+        if (!rate || !rate.supported_modes.includes(config.restoration_mode)) throw Object.assign(new Error("RESTORATION_PRICE_VERSION_INVALID"), { code: "RESTORATION_PRICE_VERSION_INVALID" });
+        const currentRate = await this.connection("restoration_material_rate_versions").where({ clinic_id: clinicId, material_code: config.material_code }).orderBy("revision", "desc").first();
+        const previous = previousServiceLines.find((value) => value.client_line_id === line.clientLineId);
+        if (rate.id !== currentRate?.id && previous?.catalog_price_version_id !== rate.id) throw Object.assign(new Error("RESTORATION_PRICE_VERSION_STALE"), { code: "RESTORATION_PRICE_VERSION_STALE" });
+        const computedTotal = restorationTotal(line.restoration.mode, line.restoration.authorizedUnitPrice, line.restoration.prostheticUnitCount);
+        if (moneyToCents(computedTotal) !== moneyToCents(line.actualCharge)) throw Object.assign(new Error("RESTORATION_TOTAL_MISMATCH"), { code: "RESTORATION_TOTAL_MISMATCH" });
+        priceSource = moneyToCents(rate.unit_price) === moneyToCents(line.restoration.authorizedUnitPrice) ? "APPROVED_DEFAULT" : "MANUAL";
+        restorationSnapshot = {
+          restoration_mode: config.restoration_mode,
+          restoration_material_code: config.material_code,
+          catalog_price_version_id: rate.id,
+          prosthetic_unit_count: line.restoration.prostheticUnitCount,
+          reference_unit_price: rate.unit_price,
+          authorized_unit_price: line.restoration.authorizedUnitPrice,
+          pricing_acceptance_context: JSON.stringify({ source: "ASSIGNED_DOCTOR_VISIT_DRAFT", actorUserId: actor }),
+        };
+      } else if (line.restoration) {
+        throw Object.assign(new Error("RESTORATION_SERVICE_MISMATCH"), { code: "RESTORATION_SERVICE_MISMATCH" });
+      }
+      if (line.treatmentPlanItemId) {
+        const planned = await this.connection("treatment_plan_items as item")
+          .select("item.*", "plan.patient_id", "plan.status as plan_status", "plan.version as plan_version")
+          .join("treatment_plans as plan", function () { this.on("plan.id", "=", "item.treatment_plan_id").andOn("plan.clinic_id", "=", "item.clinic_id"); })
+          .where({ "item.clinic_id": clinicId, "item.id": line.treatmentPlanItemId }).forUpdate().first();
+        if (!planned || planned.patient_id !== visitContext.patient_id || !["PROPOSED", "IN_PROGRESS"].includes(planned.plan_status)) throw Object.assign(new Error("TREATMENT_PLAN_ITEM_NOT_FOUND"), { code: "TREATMENT_PLAN_ITEM_NOT_FOUND" });
+        if (service.pricing_unit === "PER_TOOTH" && planned.pricing_unit_snapshot == null && planned.tooth_number == null)
+          throw Object.assign(new Error("HISTORICAL_TREATMENT_SCOPE_REVIEW_REQUIRED"), { code: "HISTORICAL_TREATMENT_SCOPE_REVIEW_REQUIRED" });
+        if (planned.pricing_unit_snapshot === "PER_TOOTH" && line.toothNumbers.length !== 1)
+          throw Object.assign(new Error("SERVICE_SINGLE_TOOTH_REQUIRED"), { code: "SERVICE_SINGLE_TOOTH_REQUIRED" });
+        if (planned.service_id !== service.id || planned.approval_status !== "APPROVED") throw Object.assign(new Error("TREATMENT_PLAN_ITEM_NOT_APPROVED"), { code: "TREATMENT_PLAN_ITEM_NOT_APPROVED" });
+        if (["COMPLETED", "SKIPPED"].includes(planned.execution_status)) throw Object.assign(new Error("TREATMENT_PLAN_ITEM_NOT_EXECUTABLE"), { code: "TREATMENT_PLAN_ITEM_NOT_EXECUTABLE" });
+        if (planned.tooth_number != null && (line.toothNumbers.length !== 1 || Number(line.toothNumbers[0]) !== Number(planned.tooth_number))) throw Object.assign(new Error("TREATMENT_PLAN_SCOPE_MISMATCH"), { code: "TREATMENT_PLAN_SCOPE_MISMATCH" });
+        const plannedSurfaces = [...(planned.surfaces ?? [])].sort();
+        if (plannedSurfaces.length && JSON.stringify([...line.surfaces].sort()) !== JSON.stringify(plannedSurfaces)) throw Object.assign(new Error("TREATMENT_PLAN_SCOPE_MISMATCH"), { code: "TREATMENT_PLAN_SCOPE_MISMATCH" });
+        const billingUnit = await this.connection("treatment_billing_units").where({ clinic_id: clinicId, treatment_plan_item_id: planned.id, status: "ACTIVE" }).first();
+        const activeAgreement = await this.connection("orthodontic_financial_agreements as agreement")
+          .select("version.id as version_id")
+          .join("orthodontic_agreement_versions as version", function () { this.on("version.agreement_id", "=", "agreement.id").andOn("version.version", "=", "agreement.current_version"); })
+          .where({ "agreement.clinic_id": clinicId, "agreement.patient_id": visitContext.patient_id, "agreement.status": "ACTIVE", "version.status": "ACTIVE" }).first();
+        const covered = activeAgreement ? await this.connection("orthodontic_agreement_scope_items").where({ clinic_id: clinicId, agreement_version_id: activeAgreement.version_id, service_id: service.id, billing_relationship: "INCLUDED_IN_AGREEMENT" }).first() : null;
+        if (!billingUnit && !covered) throw Object.assign(new Error("TREATMENT_BILLING_UNIT_REQUIRED"), { code: "TREATMENT_BILLING_UNIT_REQUIRED" });
+        if (billingUnit) {
+          const unpaidUpfront = await this.connection("treatment_payment_terms as term")
+            .join("charges as charge", function () { this.on("charge.treatment_payment_term_id", "=", "term.id").andOn("charge.clinic_id", "=", "term.clinic_id"); })
+            .join("charge_financial_balances as balance", function () { this.on("balance.id", "=", "charge.id").andOn("balance.clinic_id", "=", "charge.clinic_id"); })
+            .where({ "term.clinic_id": clinicId, "term.billing_unit_id": billingUnit.id, "term.trigger_type": "UPFRONT" }).andWhere("balance.outstanding_amount", ">", 0).first();
+          if (unpaidUpfront) throw Object.assign(new Error("TREATMENT_UPFRONT_PAYMENT_REQUIRED"), { code: "TREATMENT_UPFRONT_PAYMENT_REQUIRED" });
+        }
+      }
+      await this.connection("visit_service_lines").insert({ clinic_id: clinicId, visit_id: visitId, client_line_id: line.clientLineId, treatment_plan_item_id: line.treatmentPlanItemId, execution_outcome: line.executionOutcome, service_id: service.id, service_name_snapshot: service.name, reference_price: service.reference_price, actual_charge: centsToMoney(moneyToCents(line.actualCharge)), price_source: priceSource, tooth_numbers: line.toothNumbers, surfaces: line.surfaces, note: line.note, zero_charge_reason: line.zeroChargeReason, ...restorationSnapshot });
+    }
+    if (draft.treatmentPlan) {
+      const visit = await this.connection("visits").select("patient_id", "doctor_id").where({ clinic_id: clinicId, id: visitId }).first();
+      let plan = await this.connection("treatment_plans").where({ clinic_id: clinicId, patient_id: visit.patient_id }).whereIn("status", ["PROPOSED", "IN_PROGRESS"]).forUpdate().first();
+      let previousValue: Row | null = null;
+      if (!plan) {
+        [plan] = await this.connection("treatment_plans").insert({ clinic_id: clinicId, patient_id: visit.patient_id, doctor_id: visit.doctor_id, source_visit_id: visitId, notes: draft.treatmentPlan.notes, created_by: actor }).returning("*");
+        await this.audit(clinicId, actor, "TREATMENT_PLAN_CREATED", "TREATMENT_PLAN", plan.id, { sourceVisitId: visitId, itemCount: draft.treatmentPlan.items.length });
+      } else {
+        const previousItems = await this.connection("treatment_plan_items").where({ clinic_id: clinicId, treatment_plan_id: plan.id }).orderBy("sequence");
+        previousValue = { plan: { id: plan.id, status: plan.status, notes: plan.notes, version: plan.version }, items: previousItems };
+        [plan] = await this.connection("treatment_plans").where({ clinic_id: clinicId, id: plan.id, status: plan.status, version: plan.version }).update({ notes: draft.treatmentPlan.notes, version: plan.version + 1 }).returning("*");
+        if (!plan) throw Object.assign(new Error("TREATMENT_PLAN_READ_ONLY"), { code: "TREATMENT_PLAN_READ_ONLY" });
+      }
+      const [linkedCase] = await this.connection("orthodontic_cases")
+        .where({ clinic_id: clinicId, patient_id: visit.patient_id, status: "ACTIVE" })
+        .whereNull("treatment_plan_id")
+        .update({ treatment_plan_id: plan.id })
+        .returning("id");
+      if (linkedCase) {
+        await this.audit(clinicId, actor, "ORTHODONTIC_CASE_PLAN_LINKED", "ORTHODONTIC_CASE", linkedCase.id, { treatmentPlanId: plan.id, sourceVisitId: visitId });
+      }
+      const existingItems = await this.connection("treatment_plan_items").where({ clinic_id: clinicId, treatment_plan_id: plan.id }).orderBy("sequence");
+      const existingIds = new Set(existingItems.map((item) => item.id));
+      let nextSequence = existingItems.reduce((maximum, item) => Math.max(maximum, Number(item.sequence)), 0) + 1;
+      for (const item of draft.treatmentPlan.items) {
+        const service = item.serviceId ? await this.connection("services").where({ clinic_id: clinicId, id: item.serviceId, status: "ACTIVE" }).first() : null;
+        if (item.serviceId && !service) throw Object.assign(new Error("SERVICE_NOT_FOUND"), { code: "SERVICE_NOT_FOUND" });
+        const existingItem = item.id ? existingItems.find(value => value.id === item.id) : null;
+        const pricingUnit = existingItem && existingItem.service_id === item.serviceId ? existingItem.pricing_unit_snapshot : service?.pricing_unit ?? null;
+        if (pricingUnit === "PER_TOOTH" && item.toothNumber == null)
+          throw Object.assign(new Error("SERVICE_SINGLE_TOOTH_REQUIRED"), { code: "SERVICE_SINGLE_TOOTH_REQUIRED" });
+        const values = { service_id: item.serviceId, description: item.description, notes: item.notes, tooth_number: item.toothNumber, surfaces: item.surfaces, priority: item.priority, estimated_cost: item.estimatedCost, approval_status: item.approvalStatus, execution_status: item.executionStatus };
+        if (item.id) {
+          if (!existingIds.has(item.id)) throw Object.assign(new Error("TREATMENT_PLAN_ITEM_NOT_FOUND"), { code: "TREATMENT_PLAN_ITEM_NOT_FOUND" });
+          const persisted = existingItems.find((value) => value.id === item.id);
+          const hasDurableHistory = Boolean(await this.connection("treatment_billing_units").where({ clinic_id: clinicId, treatment_plan_item_id: item.id }).first()) || Boolean(await this.connection("clinical_executions").where({ clinic_id: clinicId, treatment_plan_item_id: item.id }).first());
+          if (hasDurableHistory && persisted) {
+            const stableBefore = JSON.stringify({ serviceId: persisted.service_id, description: persisted.description, notes: persisted.notes ?? null, toothNumber: persisted.tooth_number == null ? null : Number(persisted.tooth_number), surfaces: [...(persisted.surfaces ?? [])].sort(), priority: persisted.priority, estimatedCost: persisted.estimated_cost == null ? null : money(persisted.estimated_cost), approvalStatus: persisted.approval_status, executionStatus: persisted.execution_status });
+            const stableAfter = JSON.stringify({ serviceId: item.serviceId, description: item.description, notes: item.notes ?? null, toothNumber: item.toothNumber == null ? null : Number(item.toothNumber), surfaces: [...(item.surfaces ?? [])].sort(), priority: item.priority, estimatedCost: item.estimatedCost == null ? null : money(item.estimatedCost), approvalStatus: item.approvalStatus, executionStatus: item.executionStatus });
+            if (stableBefore !== stableAfter) throw Object.assign(new Error("TREATMENT_PLAN_ITEM_READ_ONLY"), { code: "TREATMENT_PLAN_ITEM_READ_ONLY" });
+          }
+          await this.connection("treatment_plan_items").where({ clinic_id: clinicId, treatment_plan_id: plan.id, id: item.id }).update({ ...values, pricing_unit_snapshot: pricingUnit });
+        } else {
+          await this.connection("treatment_plan_items").insert({ clinic_id: clinicId, treatment_plan_id: plan.id, sequence: nextSequence++, pricing_unit_snapshot: pricingUnit, ...values });
+        }
+      }
+      const currentItems = await this.connection("treatment_plan_items").where({ clinic_id: clinicId, treatment_plan_id: plan.id }).orderBy("sequence");
+      const newValue = { plan: { id: plan.id, status: plan.status, notes: plan.notes, version: plan.version }, items: currentItems };
+      await this.connection("treatment_plan_revisions").insert({ clinic_id: clinicId, treatment_plan_id: plan.id, source_visit_id: visitId, changed_by: actor, previous_value: previousValue, new_value: newValue, change_reason: previousValue ? "Clinical plan updated during visit" : "Clinical plan created during visit" });
+      if (previousValue) await this.audit(clinicId, actor, "TREATMENT_PLAN_UPDATED", "TREATMENT_PLAN", plan.id, { changedFields: ["notes", "items"], previousVersion: previousValue.plan.version, newVersion: plan.version });
+    }
+    await this.audit(clinicId, actor, "VISIT_DRAFT_UPDATED", "VISIT", visitId, { changedFields: ["clinicalDraft", "serviceLines", "treatmentPlan"] });
+    return this.visitById(clinicId, visitId);
+  }
+  async completeVisit(clinicId: string, visitId: string, expectedVersion: number, actor: string, now: Date, interruptionReason?: string) {
+    const scopedLines = await this.connection("visit_service_lines as line")
+      .join("services as service", function () { this.on("service.id", "=", "line.service_id").andOn("service.clinic_id", "=", "line.clinic_id"); })
+      .leftJoin("treatment_plan_items as item", function () { this.on("item.id", "=", "line.treatment_plan_item_id").andOn("item.clinic_id", "=", "line.clinic_id"); })
+      .where({ "line.clinic_id": clinicId, "line.visit_id": visitId })
+      .select("line.tooth_numbers", "line.treatment_plan_item_id", "service.pricing_unit", "item.tooth_number", "item.pricing_unit_snapshot");
+    for (const line of scopedLines) {
+      const perTooth = line.pricing_unit_snapshot === "PER_TOOTH" || line.pricing_unit === "PER_TOOTH";
+      if (perTooth && ((line.tooth_numbers?.length ?? 0) !== 1 || (line.treatment_plan_item_id && line.tooth_number == null)))
+        throw Object.assign(new Error("HISTORICAL_TREATMENT_SCOPE_REVIEW_REQUIRED"), { code: "HISTORICAL_TREATMENT_SCOPE_REVIEW_REQUIRED" });
+    }
+    const interrupted = Boolean(interruptionReason);
+    const [row] = await this.connection("visits").where({ clinic_id: clinicId, id: visitId, status: "DRAFT", version: expectedVersion }).update({ status: "COMPLETED", completion_type: interrupted ? "INTERRUPTED" : "NORMAL", interruption_reason: interruptionReason ?? null, interrupted_at: interrupted ? now : null, interrupted_by: interrupted ? actor : null, ended_at: now, version: expectedVersion + 1 }).returning("*");
+    if (!row) return null;
+    const appointment = await this.connection("appointments").select("purpose").where({ clinic_id: clinicId, id: row.appointment_id }).first();
+    if (appointment?.purpose === "ORTHODONTIC_FOLLOW_UP") {
+      const note = await this.connection("orthodontic_follow_up_notes").where({ clinic_id: clinicId, visit_id: visitId, status: "DRAFT" }).forUpdate().first();
+      if (!interrupted && !note?.main_note?.trim()) throw Object.assign(new Error("ORTHODONTIC_NOTE_REQUIRED"), { code: "ORTHODONTIC_NOTE_REQUIRED" });
+      if (note?.main_note?.trim()) {
+        await this.connection("orthodontic_follow_up_notes").where({ clinic_id: clinicId, id: note.id, status: "DRAFT" }).update({ status: "FINALIZED", finalized_at: now, version: Number(note.version) + 1 });
+        await this.audit(clinicId, actor, "ORTHODONTIC_NOTE_FINALIZED", "ORTHODONTIC_FOLLOW_UP_NOTE", note.id, { visitId, interrupted });
+      }
+    }
+    const lines = await this.connection("visit_service_lines").where({ clinic_id: clinicId, visit_id: visitId });
+    let activeAgreement: Row | null = null;
+    let billingRelationships = new Map<string, string>();
+    if (
+      appointment &&
+      ["ORTHODONTIC_EXAM", "ORTHODONTIC_FOLLOW_UP"].includes(
+        appointment.purpose,
+      )
+    ) {
+      activeAgreement = await this.connection("orthodontic_financial_agreements as agreement")
+        .select("agreement.id", "agreement.orthodontic_case_id", "version.id as version_id")
+        .join("orthodontic_agreement_versions as version", function () { this.on("version.agreement_id", "=", "agreement.id").andOn("version.version", "=", "agreement.current_version"); })
+        .where({ "agreement.clinic_id": clinicId, "agreement.patient_id": row.patient_id, "agreement.status": "ACTIVE", "version.status": "ACTIVE" }).first();
+      if (activeAgreement) {
+        const scope = await this.connection("orthodontic_agreement_scope_items").select("service_id", "billing_relationship").where({ clinic_id: clinicId, agreement_version_id: activeAgreement.version_id }).whereNotNull("service_id");
+        billingRelationships = new Map(scope.map((item) => [item.service_id, item.billing_relationship]));
+      }
+    }
+    const billableLines = [];
+    let recognizedTreatmentTermTotal = 0n;
+    let recognizedTreatmentTermCount = 0;
+    for (const line of lines) {
+      let relationship = activeAgreement ? billingRelationships.get(line.service_id) : "SEPARATE_BILLABLE_SERVICE";
+      const independentlyAuthorized = line.treatment_plan_item_id ? await this.connection("treatment_billing_units").where({ clinic_id: clinicId, treatment_plan_item_id: line.treatment_plan_item_id, status: "ACTIVE" }).first() : null;
+      if (!relationship && independentlyAuthorized) relationship = "SEPARATE_BILLABLE_SERVICE";
+      if (!relationship) throw Object.assign(new Error("ORTHODONTIC_SERVICE_BILLING_CLASSIFICATION_REQUIRED"), { code: "ORTHODONTIC_SERVICE_BILLING_CLASSIFICATION_REQUIRED" });
+      if (relationship === "INCLUDED_IN_AGREEMENT" && activeAgreement) {
+        await this.connection("orthodontic_agreement_covered_services").insert({ clinic_id: clinicId, agreement_version_id: activeAgreement.version_id, orthodontic_case_id: activeAgreement.orthodontic_case_id, visit_service_line_id: line.id, linked_by: actor }).onConflict("visit_service_line_id").ignore();
+      }
+      if (line.treatment_plan_item_id) {
+        const planned = await this.connection("treatment_plan_items as item")
+          .select("item.*", "plan.id as plan_id", "plan.patient_id", "plan.version as plan_version", "plan.status as plan_status", "plan.doctor_id")
+          .join("treatment_plans as plan", function () { this.on("plan.id", "=", "item.treatment_plan_id").andOn("plan.clinic_id", "=", "item.clinic_id"); })
+          .where({ "item.clinic_id": clinicId, "item.id": line.treatment_plan_item_id }).forUpdate().first();
+        if (!planned || planned.patient_id !== row.patient_id || ["COMPLETED", "SKIPPED"].includes(planned.execution_status)) throw Object.assign(new Error("TREATMENT_PLAN_ITEM_NOT_EXECUTABLE"), { code: "TREATMENT_PLAN_ITEM_NOT_EXECUTABLE" });
+        const billingUnit = await this.connection("treatment_billing_units").where({ clinic_id: clinicId, treatment_plan_item_id: planned.id, status: "ACTIVE" }).forUpdate().first();
+        if (!billingUnit && relationship !== "INCLUDED_IN_AGREEMENT") throw Object.assign(new Error("TREATMENT_BILLING_UNIT_REQUIRED"), { code: "TREATMENT_BILLING_UNIT_REQUIRED" });
+        const nextStatus = line.execution_outcome === "COMPLETE" ? "COMPLETED" : "IN_PROGRESS";
+        await this.connection("clinical_executions").insert({ id: line.client_line_id, clinic_id: clinicId, patient_id: row.patient_id, visit_id: visitId, visit_service_line_id: line.id, treatment_plan_item_id: planned.id, treatment_billing_unit_id: billingUnit?.id ?? null, plan_version: planned.plan_version, outcome: line.execution_outcome, author_user_id: actor, performed_at: now }).onConflict("id").ignore();
+        const updated = await this.connection("treatment_plan_items").where({ clinic_id: clinicId, id: planned.id, execution_status: planned.execution_status }).update({ execution_status: nextStatus, status: nextStatus === "COMPLETED" ? "COMPLETED" : "IN_PROGRESS" });
+        if (!updated) throw Object.assign(new Error("TREATMENT_PLAN_VERSION_CONFLICT"), { code: "TREATMENT_PLAN_VERSION_CONFLICT" });
+        const [updatedPlan] = await this.connection("treatment_plans").where({ clinic_id: clinicId, id: planned.plan_id, version: planned.plan_version }).update({ status: "IN_PROGRESS", version: Number(planned.plan_version) + 1 }).returning("*");
+        if (!updatedPlan) throw Object.assign(new Error("TREATMENT_PLAN_VERSION_CONFLICT"), { code: "TREATMENT_PLAN_VERSION_CONFLICT" });
+        await this.connection("treatment_plan_revisions").insert({ clinic_id: clinicId, treatment_plan_id: planned.plan_id, source_visit_id: visitId, changed_by: actor, previous_value: { itemId: planned.id, executionStatus: planned.execution_status, version: planned.plan_version }, new_value: { itemId: planned.id, executionStatus: nextStatus, version: updatedPlan.version }, change_reason: `Clinical execution ${line.execution_outcome}` });
+        await this.audit(clinicId, actor, "CLINICAL_EXECUTION_RECORDED", "CLINICAL_EXECUTION", line.client_line_id, { visitId, treatmentPlanItemId: planned.id, billingUnitId: billingUnit?.id ?? null, outcome: line.execution_outcome });
+        if (line.execution_outcome === "COMPLETE" && billingUnit) {
+          const terms = await this.connection("treatment_payment_terms").where({ clinic_id: clinicId, billing_unit_id: billingUnit.id, trigger_type: "PLAN_ITEM_COMPLETION", status: "PLANNED" }).forUpdate();
+          for (const term of terms) {
+            const [recognized] = await this.connection("treatment_payment_terms").where({ clinic_id: clinicId, id: term.id, status: "PLANNED" }).update({ status: "DUE", recognized_at: now, recognized_by_visit_id: visitId }).returning("*");
+            if (!recognized) continue;
+            await this.connection("charges").insert({ clinic_id: clinicId, patient_id: row.patient_id, visit_id: null, service_line_id: null, doctor_id: planned.doctor_id, service_id: line.service_id, service_name_snapshot: term.label, tooth_numbers: line.tooth_numbers ?? [], surfaces: line.surfaces ?? [], source: "TREATMENT_PAYMENT_TERM", treatment_payment_term_id: term.id, amount: term.amount, finalized_at: now, status: "ACTIVE" }).onConflict("treatment_payment_term_id").ignore();
+            recognizedTreatmentTermTotal += moneyToCents(term.amount);
+            recognizedTreatmentTermCount += 1;
+            await this.audit(clinicId, actor, "TREATMENT_PAYMENT_TERM_MILESTONE_RECOGNIZED", "TREATMENT_PAYMENT_TERM", term.id, { visitId, treatmentPlanItemId: planned.id });
+          }
+        }
+        continue;
+      }
+      if (relationship === "INCLUDED_IN_AGREEMENT" && activeAgreement) continue;
+      await this.connection("charges").insert({ clinic_id: clinicId, patient_id: row.patient_id, visit_id: visitId, service_line_id: line.id, doctor_id: row.doctor_id, service_id: line.service_id, service_name_snapshot: line.service_name_snapshot, tooth_numbers: line.tooth_numbers ?? [], surfaces: line.surfaces ?? [], source: "PERFORMED_SERVICE", amount: line.actual_charge, finalized_at: now }).onConflict("service_line_id").ignore();
+      billableLines.push(line);
+    }
+    const total = centsToMoney(billableLines.reduce((sum, line) => sum + moneyToCents(line.actual_charge), recognizedTreatmentTermTotal));
+    const visitSummary = lines.map((line) => line.service_name_snapshot).join("، ") || row.administrative_handoff_note || (interrupted ? "تم إيقاف الجلسة قبل الإكمال بدون خدمات مالية" : "تم إنهاء الزيارة بدون خدمات مالية");
+    await this.connection("reception_handoffs").insert({
+      clinic_id: clinicId, branch_id: row.branch_id, visit_id: visitId, appointment_id: row.appointment_id,
+      patient_id: row.patient_id, doctor_id: row.doctor_id,
+      diagnosis_summary: row.administrative_diagnosis_summary, visit_summary: visitSummary, amount_due: total,
+      payment_notes: row.payment_notes, follow_up_needed: row.needs_follow_up,
+      call_center_follow_up_needed: row.needs_follow_up, follow_up_date: row.recommended_date, preferred_doctor_id: row.preferred_doctor_id, created_by: actor,
+    }).onConflict("visit_id").ignore();
+    if (row.needs_follow_up) {
+      const appointmentContext = await this.connection("appointments as appointment")
+        .select("appointment.branch_id", "appointment.planned_start_at", "clinic.timezone")
+        .join("clinics as clinic", "clinic.id", "appointment.clinic_id")
+        .where({ "appointment.clinic_id": clinicId, "appointment.id": row.appointment_id }).first();
+      const orthodonticCase = row.follow_up_specialization === "ORTHODONTICS"
+        ? await this.activeOrthodonticCase(clinicId, row.patient_id) : null;
+      const assigned = await this.eligiblePrimaryAssignee(clinicId, appointmentContext.branch_id, row.follow_up_specialization);
+      const preferredTimeMinutes = row.follow_up_preferred_time_minutes ?? await this.appointmentLocalTimeMinutes(clinicId, row.appointment_id);
+      const continuationItem = row.follow_up_plan_item_id
+        ? await this.treatmentSessionItem(clinicId, row.patient_id, row.follow_up_plan_item_id) : null;
+      await this.connection("follow_up_tasks").insert({
+        clinic_id: clinicId, branch_id: appointmentContext.branch_id, patient_id: row.patient_id, source_visit_id: visitId,
+        preferred_doctor_id: orthodonticCase?.responsible_doctor_id ?? row.preferred_doctor_id, orthodontic_case_id: orthodonticCase?.id ?? null,
+        assigned_employee_id: assigned?.employee_id ?? null, specialization: row.follow_up_specialization,
+        booking_purpose: row.follow_up_booking_purpose, preferred_time_minutes: preferredTimeMinutes,
+        request_source: "DOCTOR_RECOMMENDATION", due_date: row.recommended_date,
+        reason: row.follow_up_reason || row.administrative_handoff_note || "متابعة موصى بها من الطبيب",
+        suggested_duration_minutes: row.suggested_duration_minutes,
+        treatment_plan_item_id: row.follow_up_plan_item_id, treatment_plan_version: continuationItem?.version ?? null,
+        administrative_note: row.administrative_handoff_note, created_by: actor,
+      }).onConflict("source_visit_id").ignore();
+      const task = await this.connection("follow_up_tasks").select("id").where({ source_visit_id: visitId }).first();
+      if (task) await this.audit(clinicId, actor, "FOLLOW_UP_CREATED", "FOLLOW_UP_TASK", task.id, { sourceVisitId: visitId });
+    }
+    await this.audit(clinicId, actor, interrupted ? "VISIT_INTERRUPTED" : "VISIT_COMPLETED", "VISIT", visitId, { appointmentId: row.appointment_id, serviceLineCount: lines.length, interruptionReason: interruptionReason ?? null });
+    if (billableLines.length > 0 || recognizedTreatmentTermCount > 0) await this.audit(clinicId, actor, "CHARGE_FINALIZED", "VISIT", visitId, { directServiceLineCount: billableLines.length, recognizedTreatmentTermCount });
+    return this.visitById(clinicId, visitId);
+  }
+
+  async receptionHandoffs(clinicId: string, branchIds: string[], status: "PENDING" | "ACKNOWLEDGED") {
+    if (branchIds.length === 0) return [];
+    return this.connection("reception_handoffs as handoff")
+      .select("handoff.*", "patients.full_name as patient_name", "patients.file_number", "employees.full_name as doctor_name")
+      .join("patients", function joinPatient() { this.on("patients.id", "=", "handoff.patient_id").andOn("patients.clinic_id", "=", "handoff.clinic_id"); })
+      .join("doctor_profiles", function joinDoctor() { this.on("doctor_profiles.id", "=", "handoff.doctor_id").andOn("doctor_profiles.clinic_id", "=", "handoff.clinic_id"); })
+      .join("employees", function joinEmployee() { this.on("employees.id", "=", "doctor_profiles.employee_id").andOn("employees.clinic_id", "=", "handoff.clinic_id"); })
+      .where({ "handoff.clinic_id": clinicId, "handoff.status": status })
+      .whereIn("handoff.branch_id", branchIds)
+      .orderBy("handoff.created_at", "desc");
+  }
+
+  async acknowledgeReceptionHandoff(clinicId: string, id: string, actor: string, now: Date) {
+    const [row] = await this.connection("reception_handoffs").where({ clinic_id: clinicId, id, status: "PENDING" }).update({ status: "ACKNOWLEDGED", acknowledged_by: actor, acknowledged_at: now }).returning("*");
+    if (row) await this.audit(clinicId, actor, "RECEPTION_HANDOFF_ACKNOWLEDGED", "RECEPTION_HANDOFF", id, { visitId: row.visit_id });
+    return row ?? null;
+  }
+
+  async patientJourney(clinicId: string, patientId: string) {
+    const patient = await this.connection("patients").select("id").where({ clinic_id: clinicId, id: patientId }).first();
+    if (!patient) return null;
+    const appointments = (await this.appointmentBase().where({ "appointments.clinic_id": clinicId, "appointments.patient_id": patientId }).orderBy("planned_start_at", "desc")).map((row) => this.mapAppointment(row));
+    const visits = await this.connection("visits").select("visits.*", "employees.full_name as doctor_name", "appointments.purpose")
+      .join("doctor_profiles", "doctor_profiles.id", "visits.doctor_id").join("employees", "employees.id", "doctor_profiles.employee_id")
+      .join("appointments", "appointments.id", "visits.appointment_id").where({ "visits.clinic_id": clinicId, "visits.patient_id": patientId }).orderBy("started_at", "desc");
+    const [account, treatmentPlans, appointmentEvents, payments, followUps, contactAttempts, appointmentDispositions] = await Promise.all([
+      this.accountSummary(clinicId, patientId),
+      this.treatmentPlans(clinicId, patientId),
+      this.connection("appointment_history")
+        .select("appointment_history.id", "appointment_history.appointment_id", "appointment_history.event_type", "appointment_history.from_state", "appointment_history.to_state", "appointment_history.reason", "appointment_history.created_at", "users.display_name as actor_name", "employees.full_name as doctor_name")
+        .join("appointments", function joinAppointment() { this.on("appointments.id", "=", "appointment_history.appointment_id").andOn("appointments.clinic_id", "=", "appointment_history.clinic_id"); })
+        .join("users", function joinActor() { this.on("users.id", "=", "appointment_history.actor_user_id").andOn("users.clinic_id", "=", "appointment_history.clinic_id"); })
+        .join("doctor_profiles", "doctor_profiles.id", "appointments.doctor_id")
+        .join("employees", "employees.id", "doctor_profiles.employee_id")
+        .where({ "appointment_history.clinic_id": clinicId, "appointments.patient_id": patientId }),
+      this.connection("payments").select("payments.id", "payments.visit_id", "payments.amount", "payments.method", "payments.status", "payments.occurred_at", "users.display_name as actor_name")
+        .join("users", function joinActor() { this.on("users.id", "=", "payments.created_by").andOn("users.clinic_id", "=", "payments.clinic_id"); })
+        .where({ "payments.clinic_id": clinicId, "payments.patient_id": patientId }),
+      this.connection("follow_up_tasks").select("id", "source_visit_id", "source_appointment_id", "linked_appointment_id", "due_date", "reason_type", "reason", "administrative_note", "status", "created_at", "completed_at")
+        .where({ clinic_id: clinicId, patient_id: patientId }),
+      this.connection("contact_attempts").select("contact_attempts.id", "contact_attempts.follow_up_task_id", "contact_attempts.appointment_id", "contact_attempts.channel", "contact_attempts.result", "contact_attempts.note", "contact_attempts.no_show_reason", "contact_attempts.rebook_result", "contact_attempts.occurred_at", "employees.full_name as employee_name")
+        .join("employees", function joinEmployee() { this.on("employees.id", "=", "contact_attempts.employee_id").andOn("employees.clinic_id", "=", "contact_attempts.clinic_id"); })
+        .where({ "contact_attempts.clinic_id": clinicId, "contact_attempts.patient_id": patientId }),
+      this.connection("audit_logs")
+        .select("audit_logs.id", "audit_logs.entity_id as appointment_id", "audit_logs.metadata", "audit_logs.created_at", "users.display_name as actor_name")
+        .join("appointments", function joinAppointment() { this.on("appointments.id", "=", "audit_logs.entity_id").andOn("appointments.clinic_id", "=", "audit_logs.clinic_id"); })
+        .join("users", function joinActor() { this.on("users.id", "=", "audit_logs.actor_user_id").andOn("users.clinic_id", "=", "audit_logs.clinic_id"); })
+        .where({ "audit_logs.clinic_id": clinicId, "audit_logs.action": "APPOINTMENT_COMMUNICATION_UPDATED", "appointments.patient_id": patientId }),
+    ]);
+    const completedVisits = await Promise.all(visits.filter((row) => row.status === "COMPLETED").map((row) => this.hydrateVisit(row)));
+    const lastCompletedVisit = completedVisits.sort((a, b) => new Date(b.endedAt).getTime() - new Date(a.endedAt).getTime())[0] ?? null;
+    const activeFollowUp = followUps.filter((task) => ["OPEN", "IN_PROGRESS"].includes(task.status)).sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime())[0] ?? null;
+    return {
+      appointments,
+      visits: await Promise.all(visits.map((row) => this.hydrateVisit(row))),
+      account,
+      treatmentPlans,
+      appointmentEvents,
+      payments,
+      followUps,
+      contactAttempts,
+      appointmentDispositions,
+      bookingContext: {
+        classification: lastCompletedVisit ? "RETURNING" : "NEW",
+        lastCompletedVisit: lastCompletedVisit ? {
+          completedAt: lastCompletedVisit.endedAt,
+          purpose: lastCompletedVisit.purpose,
+          doctorId: lastCompletedVisit.doctorId,
+          doctorName: lastCompletedVisit.doctorName,
+          serviceNames: lastCompletedVisit.serviceLines.map((line: Row) => line.serviceName).filter(Boolean),
+        } : null,
+        activeFollowUp: activeFollowUp ? {
+          dueDate: dateOnly(activeFollowUp.due_date),
+          administrativeNote: activeFollowUp.administrative_note,
+          preferredDoctorId: activeFollowUp.preferred_doctor_id,
+        } : null,
+      },
+    };
+  }
+
+  async treatmentPlans(clinicId: string, patientId: string) {
+    const plans = await this.connection("treatment_plans").select("treatment_plans.*", "employees.full_name as doctor_name")
+      .join("doctor_profiles", "doctor_profiles.id", "treatment_plans.doctor_id")
+      .join("employees", "employees.id", "doctor_profiles.employee_id")
+      .where({ "treatment_plans.clinic_id": clinicId, "treatment_plans.patient_id": patientId }).orderBy("treatment_plans.created_at", "desc");
+    return Promise.all(plans.map(async (plan) => {
+      const [items, orthodonticCase] = await Promise.all([
+        this.connection("treatment_plan_items").select("*").where({ clinic_id: clinicId, treatment_plan_id: plan.id }).orderBy("sequence"),
+        this.connection("orthodontic_cases").select("id").where({ clinic_id: clinicId, treatment_plan_id: plan.id, status: "ACTIVE" }).first(),
+      ]);
+      const activeAgreement = orthodonticCase ? await this.connection("orthodontic_financial_agreements as agreement")
+        .select("agreement.id", "version.id as version_id")
+        .join("orthodontic_agreement_versions as version", function () { this.on("version.agreement_id", "=", "agreement.id").andOn("version.version", "=", "agreement.current_version"); })
+        .where({ "agreement.clinic_id": clinicId, "agreement.orthodontic_case_id": orthodonticCase.id, "agreement.status": "ACTIVE", "version.status": "ACTIVE" }).first() : null;
+      const agreementScope = activeAgreement ? await this.connection("orthodontic_agreement_scope_items")
+        .select("service_id", "billing_relationship")
+        .where({ clinic_id: clinicId, agreement_version_id: activeAgreement.version_id }).whereNotNull("service_id") : [];
+      const billingRelationships = new Map(agreementScope.map((row) => [row.service_id, row.billing_relationship]));
+      const projectedItems = await Promise.all(items.map(async (item) => {
+        const unit = await this.connection("treatment_billing_units").where({ clinic_id: clinicId, treatment_plan_item_id: item.id }).first();
+        const terms = unit ? await this.connection("treatment_payment_terms").where({ clinic_id: clinicId, billing_unit_id: unit.id }).orderBy("sequence") : [];
+        const relationship = item.service_id ? billingRelationships.get(item.service_id) : null;
+        const financialActivationType = !orthodonticCase || (activeAgreement && relationship !== "INCLUDED_IN_AGREEMENT") ? "ORDINARY_TREATMENT" : "ORTHODONTIC_AGREEMENT";
+        return { id: item.id, serviceId: item.service_id, description: item.description, sequence: item.sequence, status: item.status, notes: item.notes, toothNumber: item.tooth_number, surfaces: item.surfaces ?? [], priority: item.priority, estimatedCost: item.estimated_cost == null ? null : money(item.estimated_cost), approvalStatus: item.approval_status, executionStatus: item.execution_status, financialActivationType, orthodonticBillingRelationship: relationship ?? null, billingUnit: unit ? { id: unit.id, agreedTotal: money(unit.agreed_total), branchId: unit.branch_id, terms: terms.map((term) => ({ id: term.id, label: term.label, amount: money(term.amount), triggerType: term.trigger_type, dueDate: term.due_date ? dateOnly(term.due_date) : null, status: term.status })) } : null };
+      }));
+      return { id: plan.id, patientId: plan.patient_id, doctorId: plan.doctor_id, doctorName: plan.doctor_name, sourceVisitId: plan.source_visit_id, status: plan.status, notes: plan.notes, version: plan.version, createdAt: plan.created_at, financialActivationType: orthodonticCase ? "ORTHODONTIC_AGREEMENT" : "ORDINARY_TREATMENT", items: projectedItems };
+    }));
+  }
+
+  async employeeIdForUser(clinicId: string, userId: string) { return (await this.connection("employees").select("id").where({ clinic_id: clinicId, user_id: userId, employment_status: "ACTIVE" }).first())?.id as string | undefined; }
+  async confirmationLeadHours(clinicId: string) { return Number((await this.connection("clinics").select("confirmation_lead_hours").where({ id: clinicId }).first())?.confirmation_lead_hours ?? 24); }
+  async contactAttempt(clinicId: string, id: string) { return this.connection("contact_attempts").where({ clinic_id: clinicId, id }).first(); }
+  async latestFollowUpContactAttempt(clinicId:string,followUpId:string){return this.connection("contact_attempts").where({clinic_id:clinicId,follow_up_task_id:followUpId}).orderBy([{column:"occurred_at",order:"desc"},{column:"id",order:"desc"}]).first();}
+  async failedContactAttempts(clinicId: string, target: { appointmentId?: string; followUpId?: string }) { const query = this.connection("contact_attempts").count({ count: "id" }).where({ clinic_id: clinicId }).whereIn("result", ["NO_ANSWER", "BUSY"]); if (target.appointmentId) query.andWhere("appointment_id", target.appointmentId); if (target.followUpId) query.andWhere("follow_up_task_id", target.followUpId); const row = await query.first(); return Number(row?.count ?? 0); }
+  async listFollowUps(clinicId: string, status?: string, assignedEmployeeId?: string, branchIds?: string[]) {
+    const query = this.connection("follow_up_tasks")
+      .select("follow_up_tasks.*", "patients.full_name as patient_name", "patients.file_number", "patients.phone", "doctor_employee.full_name as preferred_doctor_name", "assigned_employee.full_name as assigned_employee_name", "branches.name as branch_name", "linked_appointment.outcome as linked_appointment_outcome", "linked_appointment.planned_start_at as linked_appointment_start_at")
+      .select(this.connection.raw("(SELECT result FROM contact_attempts WHERE follow_up_task_id = follow_up_tasks.id ORDER BY occurred_at DESC LIMIT 1) AS last_contact_result"))
+      .select(this.connection.raw("(SELECT rebook_result FROM contact_attempts WHERE follow_up_task_id = follow_up_tasks.id ORDER BY occurred_at DESC LIMIT 1) AS last_rebook_result"))
+      .select(this.connection.raw("(SELECT occurred_at FROM contact_attempts WHERE follow_up_task_id = follow_up_tasks.id ORDER BY occurred_at DESC LIMIT 1) AS last_contact_at"))
+      .select(this.connection.raw("(SELECT staff.full_name FROM contact_attempts attempts JOIN employees staff ON staff.id = attempts.employee_id AND staff.clinic_id = attempts.clinic_id WHERE attempts.follow_up_task_id = follow_up_tasks.id ORDER BY attempts.occurred_at DESC LIMIT 1) AS last_contact_actor"))
+      .select(this.connection.raw("(SELECT count(*)::integer FROM contact_attempts WHERE follow_up_task_id = follow_up_tasks.id) AS contact_attempt_count"))
+      .select(this.connection.raw("(SELECT count(*)::integer FROM contact_attempts WHERE follow_up_task_id = follow_up_tasks.id AND result IN ('NO_ANSWER','BUSY')) AS failed_contact_attempt_count"))
+      .select(this.connection.raw("(SELECT note FROM contact_attempts WHERE follow_up_task_id = follow_up_tasks.id ORDER BY occurred_at DESC, id DESC LIMIT 1) AS last_contact_note"))
+      .select(this.connection.raw("(SELECT next_retry_at FROM contact_attempts WHERE follow_up_task_id = follow_up_tasks.id ORDER BY occurred_at DESC, id DESC LIMIT 1) AS next_retry_at"))
+      .join("patients", function joinPatient() { this.on("patients.id", "=", "follow_up_tasks.patient_id").andOn("patients.clinic_id", "=", "follow_up_tasks.clinic_id"); })
+      .leftJoin("doctor_profiles", "doctor_profiles.id", "follow_up_tasks.preferred_doctor_id")
+      .leftJoin("employees as doctor_employee", "doctor_employee.id", "doctor_profiles.employee_id")
+      .leftJoin("employees as assigned_employee", "assigned_employee.id", "follow_up_tasks.assigned_employee_id")
+      .join("branches", function joinBranch() { this.on("branches.id", "=", "follow_up_tasks.branch_id").andOn("branches.clinic_id", "=", "follow_up_tasks.clinic_id"); })
+      .leftJoin("appointments as linked_appointment", function joinLinkedAppointment() { this.on("linked_appointment.id", "=", "follow_up_tasks.linked_appointment_id").andOn("linked_appointment.clinic_id", "=", "follow_up_tasks.clinic_id"); })
+      .where("follow_up_tasks.clinic_id", clinicId);
+    if (status) query.where("follow_up_tasks.status", status);
+    if (assignedEmployeeId) query.where("follow_up_tasks.assigned_employee_id", assignedEmployeeId);
+    if (branchIds) query.whereIn("follow_up_tasks.branch_id", branchIds.length ? branchIds : ["00000000-0000-0000-0000-000000000000"]);
+    return query.orderBy([{ column: "follow_up_tasks.due_date", order: "asc" }, { column: "follow_up_tasks.created_at", order: "asc" }]);
+  }
+  async lockFollowUp(clinicId: string, id: string) { return this.connection("follow_up_tasks").where({ clinic_id: clinicId, id }).forUpdate().first(); }
+  async slotException(clinicId: string, id: string, lock = false) {
+    const query = this.connection("treatment_slot_exceptions").where({ clinic_id: clinicId, id });
+    if (lock) query.forUpdate();
+    return query.first();
+  }
+  async slotExceptionByKey(clinicId: string, key: string) {
+    return this.connection("treatment_slot_exceptions").where({ clinic_id: clinicId, idempotency_key: key }).first();
+  }
+  async activeSlotException(clinicId: string, taskId: string, startsAt: Date, duration: number) {
+    return this.connection("treatment_slot_exceptions")
+      .where({ clinic_id: clinicId, follow_up_task_id: taskId, starts_at: startsAt, proposed_duration: duration })
+      .whereIn("status", ["PENDING_APPROVAL", "APPROVED"]).first();
+  }
+  async createSlotException(input: Row) {
+    const [row] = await this.connection("treatment_slot_exceptions").insert(input).returning("*");
+    await this.audit(input.clinic_id, input.requested_by, "TREATMENT_SLOT_EXCEPTION_REQUESTED", "TREATMENT_SLOT_EXCEPTION", row.id, { followUpTaskId: input.follow_up_task_id, originalDuration: input.original_duration, proposedDuration: input.proposed_duration });
+    return row;
+  }
+  async updateSlotException(clinicId: string, id: string, fields: Row, actor: string) {
+    const [row] = await this.connection("treatment_slot_exceptions").where({ clinic_id: clinicId, id }).update({ ...fields, version: this.connection.raw("version + 1") }).returning("*");
+    await this.audit(clinicId, actor, "TREATMENT_SLOT_EXCEPTION_UPDATED", "TREATMENT_SLOT_EXCEPTION", id, { status: row.status, doctorId: row.doctor_id, method: row.decision_method, recordedOnBehalfOfDoctor: row.decision_method !== "DOCTOR_ACCOUNT", approvedDuration: row.approved_duration });
+    return row;
+  }
+  async listSlotExceptions(clinicId: string, branchIds: string[], doctorId?: string, actorId?: string) {
+    const query = this.connection("treatment_slot_exceptions as request")
+      .join("patients as patient", "patient.id", "request.patient_id")
+      .leftJoin("users as decision_actor", function () { this.on("decision_actor.id", "=", "request.decided_by").andOn("decision_actor.clinic_id", "=", "request.clinic_id"); })
+      .select("request.*", "patient.full_name as patient_name", "patient.file_number", "decision_actor.display_name as decision_actor_name")
+      .where("request.clinic_id", clinicId).whereIn("request.branch_id", branchIds);
+    if (doctorId) query.where("request.doctor_id", doctorId);
+    if (actorId) query.where("request.requested_by", actorId);
+    return query.orderBy("request.created_at", "desc").limit(100);
+  }
+  async treatmentSessionItem(clinicId: string, patientId: string, itemId: string) {
+    return this.connection("treatment_plan_items as item")
+      .join("treatment_plans as plan", function () { this.on("plan.id", "=", "item.treatment_plan_id").andOn("plan.clinic_id", "=", "item.clinic_id"); })
+      .select("item.id", "item.execution_status", "plan.id as plan_id", "plan.version", "plan.status")
+      .where({ "item.clinic_id": clinicId, "item.id": itemId, "plan.patient_id": patientId }).first();
+  }
+  async waitlistById(clinicId: string, id: string) { return this.connection("appointment_waitlist_requests").where({ clinic_id: clinicId, id }).first(); }
+  async lockWaitlist(clinicId: string, id: string) { return this.connection("appointment_waitlist_requests").where({ clinic_id: clinicId, id }).forUpdate().first(); }
+  async completeWaitlist(clinicId: string, id: string, version: number, actor: string, appointmentId: string, now: Date) {
+    const [row] = await this.connection("appointment_waitlist_requests").where({ clinic_id: clinicId, id, version }).whereIn("status", ["OPEN", "OFFERED"]).update({ status: "BOOKED", booked_appointment_id: appointmentId, closed_by: actor, closed_at: now, version: version + 1 }).returning("*");
+    if (!row) return null;
+    await this.connection("appointment_waitlist_contact_history").insert({ clinic_id: clinicId, waitlist_request_id: id, actor_user_id: actor, action: "BOOKED", safe_note: null, occurred_at: now });
+    await this.audit(clinicId, actor, "WAITLIST_BOOKED", "APPOINTMENT_WAITLIST", id, { appointmentId, fromVersion: version, toVersion: version + 1 });
+    return row;
+  }
+  async followUpById(clinicId: string, id: string) { return this.connection("follow_up_tasks").where({ clinic_id: clinicId, id }).first(); }
+  async followUpByLinkedAppointment(clinicId: string, appointmentId: string) { return this.connection("follow_up_tasks").where({ clinic_id: clinicId, linked_appointment_id: appointmentId }).first(); }
+  async activeOrthodonticCase(clinicId: string, patientId: string) { return this.connection("orthodontic_cases").where({ clinic_id: clinicId, patient_id: patientId, status: "ACTIVE" }).first(); }
+  async lockActiveOrthodonticCase(clinicId: string, patientId: string) { return this.connection("orthodontic_cases").where({ clinic_id: clinicId, patient_id: patientId, status: "ACTIVE" }).forUpdate().first(); }
+  async activeTreatmentPlan(clinicId: string, patientId: string) { return this.connection("treatment_plans").where({ clinic_id: clinicId, patient_id: patientId }).whereIn("status", ["PROPOSED", "IN_PROGRESS"]).first(); }
+  async lockActiveTreatmentPlan(clinicId: string, patientId: string) { return this.connection("treatment_plans").where({ clinic_id: clinicId, patient_id: patientId }).whereIn("status", ["PROPOSED", "IN_PROGRESS"]).forUpdate().first(); }
+  async recordCaseContextReview(clinicId: string, visitId: string, expectedVersion: number, actor: string, reviewedAt: Date, orthodonticCase: Row, treatmentPlan: Row | null) {
+    const nextVersion = expectedVersion + 1;
+    const [row] = await this.connection("visits").where({ clinic_id: clinicId, id: visitId, status: "DRAFT", version: expectedVersion }).update({
+      case_context_reviewed_at: reviewedAt,
+      case_context_reviewed_by: actor,
+      reviewed_case_id: orthodonticCase.id,
+      reviewed_case_version: orthodonticCase.version,
+      reviewed_plan_id: treatmentPlan?.id ?? null,
+      reviewed_plan_version: treatmentPlan?.version ?? null,
+      case_context_visit_version: nextVersion,
+      version: nextVersion,
+    }).returning("id");
+    if (!row) return null;
+    await this.audit(clinicId, actor, "ORTHODONTIC_CASE_CONTEXT_REVIEWED", "VISIT", visitId, { visitVersion: nextVersion, caseId: orthodonticCase.id, caseVersion: orthodonticCase.version, planId: treatmentPlan?.id ?? null, planVersion: treatmentPlan?.version ?? null });
+    return this.visitById(clinicId, visitId);
+  }
+  async appointmentLocalTimeMinutes(clinicId: string, appointmentId: string) { const row=await this.connection("appointments as appointment").select(this.connection.raw("extract(hour from appointment.planned_start_at AT TIME ZONE clinic.timezone)::integer * 60 + extract(minute from appointment.planned_start_at AT TIME ZONE clinic.timezone)::integer AS minute")).join("clinics as clinic","clinic.id","appointment.clinic_id").where({"appointment.clinic_id":clinicId,"appointment.id":appointmentId}).first();return row?.minute==null?null:Number(row.minute); }
+  private eligibleAssigneeQuery(clinicId: string, branchId: string, specialization: string) { return this.connection("call_center_specialization_assignments as assignment").select("assignment.employee_id").join("employees as employee",function joinEmployee(){this.on("employee.id","=","assignment.employee_id").andOn("employee.clinic_id","=","assignment.clinic_id");}).join("users as account",function joinUser(){this.on("account.id","=","employee.user_id").andOn("account.clinic_id","=","employee.clinic_id");}).join("employee_branches as work_branch",function joinWorkBranch(){this.on("work_branch.employee_id","=","employee.id").andOn("work_branch.clinic_id","=","employee.clinic_id");}).join("user_branches as access_branch",function joinAccessBranch(){this.on("access_branch.user_id","=","account.id").andOn("access_branch.clinic_id","=","account.clinic_id");}).join("user_roles as user_role",function joinUserRole(){this.on("user_role.user_id","=","account.id").andOn("user_role.clinic_id","=","account.clinic_id");}).join("roles as role",function joinRole(){this.on("role.id","=","user_role.role_id").andOn("role.clinic_id","=","user_role.clinic_id");}).join("role_permissions as role_permission",function joinRolePermission(){this.on("role_permission.role_id","=","role.id").andOn("role_permission.clinic_id","=","role.clinic_id");}).join("permissions as permission",function joinPermission(){this.on("permission.id","=","role_permission.permission_id");}).where({"assignment.clinic_id":clinicId,"assignment.branch_id":branchId,"assignment.specialization":specialization,"employee.employment_status":"ACTIVE","account.status":"ACTIVE","work_branch.branch_id":branchId,"access_branch.branch_id":branchId,"role.code":"CALL_CENTER","permission.code":"followups.manage","permission.is_active":true}); }
+  async eligiblePrimaryAssignee(clinicId: string, branchId: string, specialization: string) { return this.eligibleAssigneeQuery(clinicId,branchId,specialization).first(); }
+  async isEligibleAssignee(clinicId:string,branchId:string,_specialization:string,employeeId:string){return Boolean(await this.connection("employees as employee").join("users as account",function(){this.on("account.id","=","employee.user_id").andOn("account.clinic_id","=","employee.clinic_id");}).join("employee_branches as work_branch",function(){this.on("work_branch.employee_id","=","employee.id").andOn("work_branch.clinic_id","=","employee.clinic_id");}).join("user_branches as access_branch",function(){this.on("access_branch.user_id","=","account.id").andOn("access_branch.clinic_id","=","account.clinic_id");}).join("user_roles as user_role",function(){this.on("user_role.user_id","=","account.id").andOn("user_role.clinic_id","=","account.clinic_id");}).join("roles as role",function(){this.on("role.id","=","user_role.role_id").andOn("role.clinic_id","=","user_role.clinic_id");}).join("role_permissions as role_permission",function(){this.on("role_permission.role_id","=","role.id").andOn("role_permission.clinic_id","=","role.clinic_id");}).join("permissions as permission","permission.id","role_permission.permission_id").where({"employee.clinic_id":clinicId,"employee.id":employeeId,"employee.employment_status":"ACTIVE","account.status":"ACTIVE","work_branch.branch_id":branchId,"access_branch.branch_id":branchId,"role.code":"CALL_CENTER","permission.code":"followups.manage","permission.is_active":true}).first());}
+  async createReceptionFollowUp(input: Row) { const [row]=await this.connection("follow_up_tasks").insert(input).returning("*");await this.audit(input.clinic_id,input.created_by,"FOLLOW_UP_REQUESTED","FOLLOW_UP_TASK",row.id,{branchId:input.branch_id,specialization:input.specialization,assignedEmployeeId:input.assigned_employee_id});return row; }
+  async reassignFollowUp(clinicId:string,id:string,employeeId:string|null,actor:string){const [row]=await this.connection("follow_up_tasks").where({clinic_id:clinicId,id}).update({assigned_employee_id:employeeId}).returning("*");if(row)await this.audit(clinicId,actor,"FOLLOW_UP_REASSIGNED","FOLLOW_UP_TASK",id,{assignedEmployeeId:employeeId});return row??null;}
+  async reopenFollowUp(clinicId:string,id:string,actor:string,reason:string){const [row]=await this.connection("follow_up_tasks").where({clinic_id:clinicId,id,status:"COMPLETED"}).update({status:"OPEN",completed_by:null,completed_at:null}).returning("*");if(row)await this.audit(clinicId,actor,"FOLLOW_UP_REOPENED","FOLLOW_UP_TASK",id,{reason,linkedAppointmentId:row.linked_appointment_id});return row??null;}
+  async createNoShowFollowUp(input: Row) {
+    let row: Row | undefined;
+    try {
+      [row] = await this.connection("follow_up_tasks").insert(input).returning("*");
+    } catch (error) {
+      if ((error as { code?: string }).code !== "23505") throw error;
+    }
+    if (row) {
+      await this.audit(input.clinic_id, input.created_by, "FOLLOW_UP_CREATED", "FOLLOW_UP_TASK", row.id, {
+        sourceAppointmentId: input.source_appointment_id,
+        reasonType: "NO_SHOW",
+      });
+      return row;
+    }
+    return this.connection("follow_up_tasks")
+      .where({ clinic_id: input.clinic_id, source_appointment_id: input.source_appointment_id })
+      .first();
+  }
+  async createLeftBeforeSeenFollowUp(input: Row) {
+    let row: Row | undefined;
+    try { [row] = await this.connection("follow_up_tasks").insert(input).returning("*"); }
+    catch (error) { if ((error as { code?: string }).code !== "23505") throw error; }
+    if (row) { await this.audit(input.clinic_id, input.created_by, "FOLLOW_UP_CREATED", "FOLLOW_UP_TASK", row.id, { sourceAppointmentId: input.source_appointment_id, reasonType: "LEFT_BEFORE_SEEN" }); return row; }
+    return this.connection("follow_up_tasks").where({ clinic_id: input.clinic_id, source_appointment_id: input.source_appointment_id }).first();
+  }
+  async appointmentArrivalAt(clinicId: string, appointmentId: string) { return (await this.connection("appointment_history").select("created_at").where({ clinic_id: clinicId, appointment_id: appointmentId, event_type: "CHECKED_IN" }).orderBy("created_at", "asc").first())?.created_at as Date | undefined; }
+  async communication(clinicId: string, appointmentId: string) { return this.connection("appointment_communications").where({ clinic_id: clinicId, appointment_id: appointmentId }).first(); }
+  async setCommunication(input: Row) { const [row] = await this.connection("appointment_communications").insert(input).onConflict("appointment_id").merge({ status: input.status, note: input.note, updated_by: input.updated_by, updated_at: input.updated_at }).returning("*"); await this.audit(input.clinic_id, input.updated_by, "APPOINTMENT_COMMUNICATION_UPDATED", "APPOINTMENT", input.appointment_id, { status: input.status }); return row; }
+  async createContactAttempt(input: Row, actorUserId: string) {
+    const [created] = await this.connection("contact_attempts").insert(input).onConflict("id").ignore().returning("*");
+    if (!created) return this.connection("contact_attempts").where({ clinic_id: input.clinic_id, patient_id: input.patient_id, id: input.id }).first();
+    const row = created;
+    if (input.follow_up_task_id) await this.connection("follow_up_tasks").where({ clinic_id: input.clinic_id, id: input.follow_up_task_id, status: "OPEN" }).update({ status: "IN_PROGRESS" });
+    await this.audit(input.clinic_id, actorUserId, "CONTACT_ATTEMPT_RECORDED", input.follow_up_task_id ? "FOLLOW_UP_TASK" : "PATIENT", input.follow_up_task_id ?? input.patient_id, { channel: input.channel, result: input.result, appointmentId: input.appointment_id ?? null });
+    return row;
+  }
+  async completeFollowUp(clinicId: string, id: string, actor: string, linkedAppointmentId: string | null, now: Date) {
+    const [row] = await this.connection("follow_up_tasks").where({ clinic_id: clinicId, id }).whereIn("status", ["OPEN", "IN_PROGRESS"]).update({ status: "COMPLETED", linked_appointment_id: linkedAppointmentId, completed_by: actor, completed_at: now }).returning("*");
+    if (row) await this.audit(clinicId, actor, "FOLLOW_UP_COMPLETED", "FOLLOW_UP_TASK", id, { linkedAppointmentId });
+    return row ?? null;
+  }
+
+  async expenseCategories(clinicId: string) { return this.connection("expense_categories").select("id", "name", "status").where({ clinic_id: clinicId, status: "ACTIVE" }).orderBy("name"); }
+  async expenseCategory(clinicId: string, id: string) { return this.connection("expense_categories").select("id", "name").where({ clinic_id: clinicId, id, status: "ACTIVE" }).first(); }
+
+  async accountSummary(clinicId: string, patientId: string) {
+    const balance = await this.connection("patient_financial_balances").select("effective_charges as charges", "net_paid as payments", "outstanding_amount as remaining").where({ clinic_id: clinicId, patient_id: patientId }).first();
+    return { charges: money(balance?.charges), payments: money(balance?.payments), remaining: money(balance?.remaining) };
+  }
+  async expenseByKey(clinicId: string, key: string) { return this.connection("expenses").where({ clinic_id: clinicId, idempotency_key: key }).first(); }
+  async cashMovementByKey(clinicId: string, key: string) { return this.connection("cash_movements").where({ clinic_id: clinicId, idempotency_key: key }).first(); }
+  async createExpense(input: Row) { const [row] = await this.connection("expenses").insert(input).returning("*"); await this.audit(input.clinic_id, input.created_by, "EXPENSE_POSTED", "EXPENSE", row.id, { amount: money(row.amount), method: row.method, branchId: row.branch_id }); return row; }
+  nextFinanceReference(clinicId: string, type: Extract<FinanceReferenceType, "EXP" | "CSH">) { return nextFinanceReference(this.connection, clinicId, type); }
+  async createCashMovement(input: Row) { const [row] = await this.connection("cash_movements").insert(input).returning("*"); await this.audit(input.clinic_id, input.created_by, "CASH_MOVEMENT_POSTED", "CASH_MOVEMENT", row.id, { amount: money(row.amount), direction: row.direction, branchId: row.branch_id }); return row; }
+  async financeRecord(clinicId: string, table: "payments" | "expenses" | "cash_movements", id: string) { return this.connection(table).where({ clinic_id: clinicId, id }).first(); }
+  async reverseFinance(input: { clinicId: string; actor: string; table: "payments" | "expenses" | "cash_movements"; reversalTable: "payment_reversals" | "expense_reversals" | "cash_movement_reversals"; foreignKey: string; id: string; reason: string; action: string }) {
+    const [row] = await this.connection(input.table).where({ clinic_id: input.clinicId, id: input.id, status: "POSTED" }).update({ status: "REVERSED" }).returning("*");
+    if (!row) return null;
+    await this.connection(input.reversalTable).insert({ clinic_id: input.clinicId, [input.foreignKey]: input.id, reason: input.reason, reversed_by: input.actor });
+    await this.audit(input.clinicId, input.actor, input.action, input.table.slice(0, -1).toUpperCase(), input.id, { amount: money(row.amount), branchId: row.branch_id });
+    return row;
+  }
+  async financeList(clinicId: string, table: "payments" | "expenses" | "cash_movements", start: Date, end: Date, branchId?: string, search?: string) {
+    const query = this.connection(table).select(`${table}.*`, "users.display_name as actor_name").join("users", "users.id", `${table}.created_by`).where(`${table}.clinic_id`, clinicId).andWhere("occurred_at", ">=", start).andWhere("occurred_at", "<", end);
+    if (branchId) query.andWhere(`${table}.branch_id`, branchId);
+    if (table === "payments") {
+      query.select("patients.full_name as patient_name", "patients.file_number")
+        .select(this.connection.raw(`COALESCE((
+          SELECT jsonb_agg(jsonb_build_object(
+            'chargeId', allocation.charge_id,
+            'serviceName', charge.service_name_snapshot,
+            'amount', allocation.amount,
+            'refunded', COALESCE((SELECT sum(refund_allocation.amount) FROM refund_allocations refund_allocation JOIN refunds refund ON refund.id = refund_allocation.refund_id AND refund.status = 'POSTED' WHERE refund_allocation.payment_allocation_id = allocation.id), 0)
+          ) ORDER BY charge.finalized_at)
+          FROM payment_allocations allocation
+          JOIN charges charge ON charge.id = allocation.charge_id AND charge.clinic_id = allocation.clinic_id
+          WHERE allocation.clinic_id = payments.clinic_id AND allocation.payment_id = payments.id
+        ), '[]'::jsonb) AS allocations`))
+        .select(this.connection.raw(`COALESCE((
+          SELECT jsonb_agg(jsonb_build_object('reference', refund.reference_number, 'amount', refund.amount, 'reason', refund.reason, 'occurredAt', refund.occurred_at) ORDER BY refund.occurred_at)
+          FROM refunds refund WHERE refund.clinic_id = payments.clinic_id AND refund.payment_id = payments.id AND refund.status = 'POSTED'
+        ), '[]'::jsonb) AS refunds`))
+        .select(this.connection.raw(`(
+          SELECT jsonb_build_object('reason', reversal.reason, 'occurredAt', reversal.reversed_at, 'actorName', actor.display_name)
+          FROM payment_reversals reversal JOIN users actor ON actor.id = reversal.reversed_by
+          WHERE reversal.clinic_id = payments.clinic_id AND reversal.payment_id = payments.id
+        ) AS reversal`))
+        .join("patients", "patients.id", "payments.patient_id");
+      if (search) query.andWhere((builder) => builder.whereILike("patients.full_name", `%${search}%`).orWhereILike("patients.file_number", `%${search}%`).orWhereILike("payments.reference_number", `%${search}%`).orWhereILike("payments.external_reference", `%${search}%`));
+    }
+    if (table === "expenses") query.select("expense_categories.name as category_name").join("expense_categories", "expense_categories.id", "expenses.category_id");
+    return query.orderBy("occurred_at", "desc");
+  }
+  async dailySummary(clinicId: string, branchId: string, start: Date, end: Date, businessDate: string) {
+    const queries = [
+      this.connection("charges as charge").leftJoin("visits as visit", "visit.id", "charge.visit_id").leftJoin("treatment_payment_terms as treatment_term", "treatment_term.id", "charge.treatment_payment_term_id").leftJoin("treatment_billing_units as treatment_unit", "treatment_unit.id", "treatment_term.billing_unit_id").where({ "charge.clinic_id": clinicId, "charge.status": "ACTIVE" }).andWhereRaw("coalesce(visit.branch_id, treatment_unit.branch_id) = ?", [branchId]).andWhere("charge.finalized_at", ">=", start).andWhere("charge.finalized_at", "<", end).sum({ total: "charge.amount" }).first(),
+      this.connection("payments").select("method").sum({ total: "amount" }).where({ clinic_id: clinicId, branch_id: branchId }).andWhere("occurred_at", ">=", start).andWhere("occurred_at", "<", end).groupBy("method"),
+      this.connection("payment_reversals as reversal").select("payment.method").sum({ total: "payment.amount" }).join("payments as payment", function joinPayment() { this.on("payment.id", "=", "reversal.payment_id").andOn("payment.clinic_id", "=", "reversal.clinic_id"); }).where({ "reversal.clinic_id": clinicId, "payment.branch_id": branchId }).andWhere("reversal.reversed_at", ">=", start).andWhere("reversal.reversed_at", "<", end).groupBy("payment.method"),
+      this.connection("patient_credits").select("method").sum({ total: "amount" }).where({ clinic_id: clinicId, branch_id: branchId, status: "POSTED" }).andWhere("occurred_at", ">=", start).andWhere("occurred_at", "<", end).groupBy("method"),
+      this.connection("patient_credit_applications").sum({ total: "amount" }).where({ clinic_id: clinicId, branch_id: branchId }).andWhere("occurred_at", ">=", start).andWhere("occurred_at", "<", end).first(),
+      this.connection("expenses").select("method").sum({ total: "amount" }).where({ clinic_id: clinicId, branch_id: branchId }).andWhere("occurred_at", ">=", start).andWhere("occurred_at", "<", end).groupBy("method"),
+      this.connection("expense_reversals as reversal").select("expense.method").sum({ total: "expense.amount" }).join("expenses as expense", function joinExpense() { this.on("expense.id", "=", "reversal.expense_id").andOn("expense.clinic_id", "=", "reversal.clinic_id"); }).where({ "reversal.clinic_id": clinicId, "expense.branch_id": branchId }).andWhere("reversal.reversed_at", ">=", start).andWhere("reversal.reversed_at", "<", end).groupBy("expense.method"),
+      this.connection("cash_movements").select("direction").sum({ total: "amount" }).where({ clinic_id: clinicId, branch_id: branchId }).andWhere("occurred_at", ">=", start).andWhere("occurred_at", "<", end).groupBy("direction"),
+      this.connection("cash_movement_reversals as reversal").select("movement.direction").sum({ total: "movement.amount" }).join("cash_movements as movement", function joinMovement() { this.on("movement.id", "=", "reversal.cash_movement_id").andOn("movement.clinic_id", "=", "reversal.clinic_id"); }).where({ "reversal.clinic_id": clinicId, "movement.branch_id": branchId }).andWhere("reversal.reversed_at", ">=", start).andWhere("reversal.reversed_at", "<", end).groupBy("movement.direction"),
+      this.connection("refunds").select("method").sum({ total: "amount" }).where({ clinic_id: clinicId, branch_id: branchId, status: "POSTED" }).andWhere("occurred_at", ">=", start).andWhere("occurred_at", "<", end).groupBy("method"),
+      this.connection("patient_credit_refunds").select("method").sum({ total: "amount" }).where({ clinic_id: clinicId, branch_id: branchId }).andWhere("occurred_at", ">=", start).andWhere("occurred_at", "<", end).groupBy("method"),
+      this.connection("cash_days").where({ clinic_id: clinicId, branch_id: branchId, business_date: businessDate }).first(),
+    ];
+    const values: any[] = [];
+    if ("isTransaction" in this.connection && this.connection.isTransaction) {
+      for (const query of queries) values.push(await query);
+    } else {
+      values.push(...await Promise.all(queries));
+    }
+    const [charges, payments, paymentReversals, credits, creditApplications, expenses, expenseReversals, movements, movementReversals, refunds, creditRefunds, day] = values;
+    const by = (rows: Row[], key: string, value: string) => money(rows.find((row) => row[key] === value)?.total);
+    const paymentTotal = payments.reduce((sum: bigint, row: Row) => sum + BigInt(money(row.total).replace(".", "")), 0n);
+    const creditTotal = credits.reduce((sum: bigint, row: Row) => sum + BigInt(money(row.total).replace(".", "")), 0n);
+    const expenseTotal = expenses.reduce((sum: bigint, row: Row) => sum + BigInt(money(row.total).replace(".", "")), 0n);
+    const opening = BigInt(money(day?.opening_cash).replace(".", ""));
+    const cashRefunds = BigInt(by(refunds, "method", "CASH").replace(".", "")) + BigInt(by(creditRefunds, "method", "CASH").replace(".", ""));
+    const expected = opening + BigInt(by(payments, "method", "CASH").replace(".", "")) + BigInt(by(credits, "method", "CASH").replace(".", "")) + BigInt(by(movements, "direction", "IN").replace(".", "")) + BigInt(by(expenseReversals, "method", "CASH").replace(".", "")) + BigInt(by(movementReversals, "direction", "OUT").replace(".", "")) - BigInt(by(expenses, "method", "CASH").replace(".", "")) - cashRefunds - BigInt(by(paymentReversals, "method", "CASH").replace(".", "")) - BigInt(by(movements, "direction", "OUT").replace(".", "")) - BigInt(by(movementReversals, "direction", "IN").replace(".", ""));
+    const fmt = (cents: bigint) => `${cents < 0n ? "-" : ""}${String(cents < 0n ? -cents : cents).padStart(3, "0").slice(0, -2)}.${String(cents < 0n ? -cents : cents).padStart(2, "0").slice(-2)}`;
+    const refundTotal = refunds.reduce((sum: bigint, row: Row) => sum + BigInt(money(row.total).replace(".", "")), 0n);
+    const creditRefundTotal = creditRefunds.reduce((sum: bigint, row: Row) => sum + BigInt(money(row.total).replace(".", "")), 0n);
+    return { businessDate, charges: money(charges?.total), payments: fmt(paymentTotal), prepayments: fmt(creditTotal), moneyReceived: fmt(paymentTotal + creditTotal), creditApplied: money(creditApplications?.total), refunds: fmt(refundTotal), creditRefunds: fmt(creditRefundTotal), paymentMethods: { CASH: by(payments, "method", "CASH"), CARD: by(payments, "method", "CARD"), INSTAPAY: by(payments, "method", "INSTAPAY"), BANK_TRANSFER: by(payments, "method", "BANK_TRANSFER"), ELECTRONIC_WALLET: by(payments, "method", "ELECTRONIC_WALLET") }, prepaymentMethods: { CASH: by(credits, "method", "CASH"), CARD: by(credits, "method", "CARD"), INSTAPAY: by(credits, "method", "INSTAPAY"), BANK_TRANSFER: by(credits, "method", "BANK_TRANSFER"), ELECTRONIC_WALLET: by(credits, "method", "ELECTRONIC_WALLET") }, expenses: fmt(expenseTotal), cashExpenses: by(expenses, "method", "CASH"), cashPrepayments: by(credits, "method", "CASH"), cashRefunds: fmt(cashRefunds), cashPaymentReversals: by(paymentReversals, "method", "CASH"), cashMovementIn: by(movements, "direction", "IN"), cashMovementOut: by(movements, "direction", "OUT"), openingCash: money(day?.opening_cash), expectedPhysicalCash: fmt(expected), cashDay: day ? { status: day.status, actualCountedCash: day.actual_counted_cash ? money(day.actual_counted_cash) : null, variance: day.variance ? money(day.variance) : null, version: day.version } : null };
+  }
+  async latestFinancialTransactions(clinicId: string, branchIds: string[], limit = 5) {
+    if (!branchIds.length) return [];
+    const c = this.connection;
+    const patientColumns = (type: string, table: string, occurredAt = "occurred_at", persistedStatus = false, hasMethod = true) => [
+      c.raw("?::text as type", [type]), `${table}.id`, `${table}.reference_number as reference`, `${table}.amount`, hasMethod ? `${table}.method` : c.raw("null::text as method"),
+      persistedStatus ? `${table}.status` : c.raw("'POSTED'::text as status"), `${table}.${occurredAt} as occurredAt`, `${table}.branch_id as branchId`,
+      "patient.id as patientId", "patient.full_name as patientName", "patient.file_number as fileNumber", c.raw("null::text as payee"), c.raw("null::text as reason"),
+    ];
+    const patientEvent = (tableName: string, alias: string, type: string, persistedStatus = false, hasMethod = true) =>
+      c(`${tableName} as ${alias}`).select(patientColumns(type, alias, "occurred_at", persistedStatus, hasMethod))
+        .join("patients as patient", function joinPatient() { this.on("patient.id", "=", `${alias}.patient_id`).andOn("patient.clinic_id", "=", `${alias}.clinic_id`); })
+        .where(`${alias}.clinic_id`, clinicId).whereIn(`${alias}.branch_id`, branchIds);
+    const payments = patientEvent("payments", "payment", "PAYMENT", true);
+    const credits = patientEvent("patient_credits", "credit", "PREPAYMENT", true);
+    const applications = patientEvent("patient_credit_applications", "application", "CREDIT_APPLICATION", false, false);
+    const refunds = patientEvent("refunds", "refund", "REFUND", true);
+    const creditRefunds = patientEvent("patient_credit_refunds", "creditRefund", "CREDIT_REFUND");
+    const reversals = c("payment_reversals as reversal")
+      .select(c.raw("'PAYMENT_REVERSAL'::text as type"), "reversal.id", "reversal.reference_number as reference", "payment.amount", "payment.method", c.raw("'POSTED'::text as status"), "reversal.reversed_at as occurredAt", "payment.branch_id as branchId", "patient.id as patientId", "patient.full_name as patientName", "patient.file_number as fileNumber", c.raw("null::text as payee"), "reversal.reason")
+      .join("payments as payment", function joinPayment() { this.on("payment.id", "=", "reversal.payment_id").andOn("payment.clinic_id", "=", "reversal.clinic_id"); })
+      .join("patients as patient", function joinPatient() { this.on("patient.id", "=", "payment.patient_id").andOn("patient.clinic_id", "=", "payment.clinic_id"); })
+      .where("reversal.clinic_id", clinicId).whereIn("payment.branch_id", branchIds);
+    const expenses = c("expenses as expense")
+      .select(c.raw("'EXPENSE'::text as type"), "expense.id", "expense.reference_number as reference", "expense.amount", "expense.method", "expense.status", "expense.occurred_at as occurredAt", "expense.branch_id as branchId", c.raw("null::uuid as \"patientId\""), c.raw("null::text as \"patientName\""), c.raw("null::text as \"fileNumber\""), "expense.paid_to as payee", "expense.description as reason")
+      .where("expense.clinic_id", clinicId).whereIn("expense.branch_id", branchIds);
+    const cash = c("cash_movements as movement")
+      .select(c.raw("'CASH_MOVEMENT'::text as type"), "movement.id", "movement.reference_number as reference", "movement.amount", c.raw("'CASH'::text as method"), "movement.status", "movement.occurred_at as occurredAt", "movement.branch_id as branchId", c.raw("null::uuid as \"patientId\""), c.raw("null::text as \"patientName\""), c.raw("null::text as \"fileNumber\""), c.raw("null::text as payee"), "movement.reason")
+      .where("movement.clinic_id", clinicId).whereIn("movement.branch_id", branchIds);
+    const transactions = c.unionAll([payments, credits, applications, refunds, creditRefunds, reversals, expenses, cash], true);
+    return c.from(transactions.as("transactions")).select("*").orderBy("occurredAt", "desc").orderBy("id", "desc").limit(limit);
+  }
+  async audit(clinicId: string, actor: string, action: string, type: string, id: string, metadata: Row) { await this.connection("audit_logs").insert({ clinic_id: clinicId, actor_user_id: actor, action, entity_type: type, entity_id: id, metadata: JSON.stringify(metadata) }); }
+  private async history(clinicId: string, appointmentId: string, eventType: string, actor: string, input: Row) { await this.connection("appointment_history").insert({ clinic_id: clinicId, appointment_id: appointmentId, event_type: eventType, from_state: input.fromState, to_state: input.toState, old_doctor_id: input.oldDoctorId, new_doctor_id: input.newDoctorId, old_start_at: input.oldStartAt, new_start_at: input.newStartAt, reason: input.reason, actor_user_id: actor }); }
+  private appointmentBase() {
+    return this.connection("appointments")
+      .select(
+        "appointments.*", "patients.full_name as patient_name", "patients.file_number", "patients.phone",
+        "employees.full_name as doctor_name", "doctor_profiles.specialty as doctor_specialty", "branches.name as branch_name",
+        "appointment_communications.status as communication_status", "appointment_communications.note as communication_note",
+        "follow_up_tasks.status as no_show_follow_up_status",
+        "no_show_users.display_name as no_show_by_name",
+        this.connection.raw("(SELECT started_at FROM visits WHERE visits.clinic_id = appointments.clinic_id AND visits.appointment_id = appointments.id LIMIT 1) AS visit_started_at"),
+        this.connection.raw("(SELECT ended_at FROM visits WHERE visits.clinic_id = appointments.clinic_id AND visits.appointment_id = appointments.id LIMIT 1) AS visit_ended_at"),
+        this.connection.raw("(SELECT result FROM contact_attempts WHERE appointment_id = appointments.id OR follow_up_task_id = follow_up_tasks.id ORDER BY occurred_at DESC LIMIT 1) AS last_contact_result"),
+        this.connection.raw("(SELECT occurred_at FROM contact_attempts WHERE appointment_id = appointments.id OR follow_up_task_id = follow_up_tasks.id ORDER BY occurred_at DESC LIMIT 1) AS last_contact_at"),
+        this.connection.raw("(SELECT count(*)::integer FROM contact_attempts WHERE appointment_id = appointments.id AND result IN ('NO_ANSWER','BUSY')) AS failed_contact_attempt_count"),
+        this.connection.raw("(SELECT count(*)::integer FROM contact_attempts WHERE appointment_id = appointments.id) AS contact_attempt_count"),
+        this.connection.raw("(SELECT note FROM contact_attempts WHERE appointment_id = appointments.id ORDER BY occurred_at DESC, id DESC LIMIT 1) AS last_contact_note"),
+        this.connection.raw("(SELECT next_retry_at FROM contact_attempts WHERE appointment_id = appointments.id ORDER BY occurred_at DESC, id DESC LIMIT 1) AS next_retry_at"),
+        this.connection.raw("(SELECT staff.full_name FROM contact_attempts attempt JOIN employees staff ON staff.id=attempt.employee_id AND staff.clinic_id=attempt.clinic_id WHERE attempt.appointment_id=appointments.id ORDER BY attempt.occurred_at DESC, attempt.id DESC LIMIT 1) AS last_contact_actor"),
+        this.connection.raw("(SELECT no_show_reason FROM contact_attempts WHERE follow_up_task_id = follow_up_tasks.id ORDER BY occurred_at DESC LIMIT 1) AS no_show_reason"),
+        this.connection.raw("(SELECT rebook_result FROM contact_attempts WHERE follow_up_task_id = follow_up_tasks.id ORDER BY occurred_at DESC LIMIT 1) AS rebook_result"),
+        this.connection.raw("EXISTS (SELECT 1 FROM visits prior_visit WHERE prior_visit.clinic_id = appointments.clinic_id AND prior_visit.patient_id = appointments.patient_id AND prior_visit.status = 'COMPLETED' AND prior_visit.ended_at < appointments.planned_start_at) AS is_returning_patient"),
+        this.connection.raw(`(SELECT jsonb_build_object(
+          'id', exam.id, 'outcomeStatus', exam.outcome_status, 'feeAmount', exam.fee_amount,
+          'chargeId', charge.id, 'paid', COALESCE(balance.net_paid, 0),
+          'remaining', COALESCE(balance.outstanding_amount, 0)
+        ) FROM patient_initial_examinations exam
+        LEFT JOIN charges charge ON charge.initial_examination_id = exam.id AND charge.clinic_id = exam.clinic_id
+        LEFT JOIN charge_financial_balances balance ON balance.id = charge.id AND balance.clinic_id = charge.clinic_id
+        WHERE exam.clinic_id = appointments.clinic_id AND exam.patient_id = appointments.patient_id
+          AND exam.outcome_status IN ('PENDING','COMPLETED')
+        ORDER BY exam.created_at DESC LIMIT 1) AS initial_examination`),
+      )
+      .join("patients", function joinPatient() { this.on("patients.id", "=", "appointments.patient_id").andOn("patients.clinic_id", "=", "appointments.clinic_id"); })
+      .join("doctor_profiles", function joinDoctor() { this.on("doctor_profiles.id", "=", "appointments.doctor_id").andOn("doctor_profiles.clinic_id", "=", "appointments.clinic_id"); })
+      .join("employees", "employees.id", "doctor_profiles.employee_id")
+      .join("branches", function joinBranch() { this.on("branches.id", "=", "appointments.branch_id").andOn("branches.clinic_id", "=", "appointments.clinic_id"); })
+      .leftJoin("appointment_communications", "appointment_communications.appointment_id", "appointments.id")
+      .leftJoin("follow_up_tasks", "follow_up_tasks.source_appointment_id", "appointments.id")
+      .leftJoin("users as no_show_users", function joinNoShowActor() { this.on("no_show_users.id", "=", "appointments.no_show_by").andOn("no_show_users.clinic_id", "=", "appointments.clinic_id"); });
+  }
+  private mapAppointment(row: Row) { const exam=row.initial_examination; return { id: row.id, clinicId: row.clinic_id, branchId: row.branch_id, branchName: row.branch_name, patientId: row.patient_id, patientName: row.patient_name, fileNumber: row.file_number, phone: row.phone, doctorId: row.doctor_id, doctorName: row.doctor_name, doctorSpecialty: row.doctor_specialty, plannedStartAt: row.planned_start_at, plannedEndAt: row.planned_end_at, durationMinutes: row.planned_duration_minutes, source: row.source, purpose: row.purpose, journeyState: row.journey_state, outcome: row.outcome, version: row.version, patientClassification: row.is_returning_patient ? "RETURNING" : "NEW", visitStartedAt: row.visit_started_at ?? null, visitEndedAt: row.visit_ended_at ?? null, initialExamination: exam ? { id: exam.id, outcomeStatus: exam.outcomeStatus, feeAmount: money(exam.feeAmount), chargeId: exam.chargeId, paid: money(exam.paid), remaining: money(exam.remaining) } : null, cancelledAt: row.cancelled_at, cancellationReason: row.cancellation_reason, noShowAt: row.no_show_at, noShowByName: row.no_show_by_name ?? null, noShowFollowUpStatus: row.no_show_follow_up_status ?? null, lastContactResult: row.last_contact_result ?? null, lastContactAt: row.last_contact_at ?? null, lastContactActor: row.last_contact_actor ?? null, lastContactNote: row.last_contact_note ?? null, nextRetryAt: row.next_retry_at ?? null, contactAttemptCount: Number(row.contact_attempt_count ?? 0), failedContactAttemptCount: Number(row.failed_contact_attempt_count ?? 0), noShowReason: row.no_show_reason ?? null, rebookResult: row.rebook_result ?? null, communicationStatus: row.communication_status ?? "NOT_CONTACTED", communicationNote: row.communication_note ?? null, quotedServiceId: row.quoted_service_id ?? null, quotedServiceName: row.quoted_service_name ?? null, quotedAmount: row.quoted_amount == null ? null : money(row.quoted_amount), quotedAt: row.quoted_at ?? null, quoteSource: row.quote_source ?? null, leftAt: row.left_at ?? null, leftReason: row.left_reason ?? null, leftNote: row.left_note ?? null, waitingDurationMinutes: row.waiting_duration_minutes == null ? null : Number(row.waiting_duration_minutes) }; }
+  private visitBase() { return this.connection("visits").select("visits.*", "employees.full_name as doctor_name", "appointments.purpose").join("doctor_profiles", "doctor_profiles.id", "visits.doctor_id").join("employees", "employees.id", "doctor_profiles.employee_id").join("appointments", "appointments.id", "visits.appointment_id"); }
+  private async hydrateVisit(row: Row) {
+    const lines = await this.connection("visit_service_lines").where({ clinic_id: row.clinic_id, visit_id: row.id }).orderBy("created_at");
+    let plan = await this.connection("treatment_plans").where({ clinic_id: row.clinic_id, patient_id: row.patient_id }).whereIn("status", ["PROPOSED", "IN_PROGRESS"]).first();
+    if (!plan) plan = await this.connection("treatment_plans").where({ clinic_id: row.clinic_id, source_visit_id: row.id }).first();
+    const planItems = plan ? await this.connection("treatment_plan_items").where({ clinic_id: row.clinic_id, treatment_plan_id: plan.id }).orderBy("sequence") : [];
+    const projectedPlanItems = await Promise.all(planItems.map(async (item) => {
+      const billingUnit = await this.connection("treatment_billing_units").where({ clinic_id: row.clinic_id, treatment_plan_item_id: item.id, status: "ACTIVE" }).first();
+      const terms = billingUnit ? await this.connection("treatment_payment_terms").where({ clinic_id: row.clinic_id, billing_unit_id: billingUnit.id }).orderBy("sequence") : [];
+      const executions = await this.connection("clinical_executions as execution").select("execution.id", "execution.visit_id as visitId", "execution.outcome", "execution.performed_at as performedAt", "user.display_name as authorName")
+        .join("users as user", function () { this.on("user.id", "=", "execution.author_user_id").andOn("user.clinic_id", "=", "execution.clinic_id"); })
+        .where({ "execution.clinic_id": row.clinic_id, "execution.treatment_plan_item_id": item.id }).orderBy("execution.performed_at");
+      return { id: item.id, serviceId: item.service_id, description: item.description, sequence: item.sequence, status: item.status, notes: item.notes, toothNumber: item.tooth_number, surfaces: item.surfaces ?? [], priority: item.priority, estimatedCost: item.estimated_cost == null ? null : money(item.estimated_cost), approvalStatus: item.approval_status, executionStatus: item.execution_status, billingUnit: billingUnit ? { id: billingUnit.id, agreedTotal: money(billingUnit.agreed_total), branchId: billingUnit.branch_id, terms: terms.map((term) => ({ id: term.id, label: term.label, amount: money(term.amount), triggerType: term.trigger_type, dueDate: term.due_date ? dateOnly(term.due_date) : null, status: term.status })) } : null, executions };
+    }));
+    const orthodonticNote = await this.connection("orthodontic_follow_up_notes").where({ clinic_id: row.clinic_id, visit_id: row.id }).first();
+    const initialExamination = await this.initialExaminationState(row.clinic_id, row.appointment_id);
+    const addenda = await this.connection("clinical_visit_addenda as addendum").select("addendum.id", "addendum.clarification", "addendum.reason", "addendum.created_at as createdAt", "employee.full_name as authorDoctorName").join("doctor_profiles as doctor", function joinDoctor(){this.on("doctor.id","=","addendum.author_doctor_id").andOn("doctor.clinic_id","=","addendum.clinic_id");}).join("employees as employee", function joinEmployee(){this.on("employee.id","=","doctor.employee_id").andOn("employee.clinic_id","=","doctor.clinic_id");}).where({"addendum.clinic_id":row.clinic_id,"addendum.visit_id":row.id}).orderBy("addendum.created_at").orderBy("addendum.id");
+    return { followUpPlanItemId: row.follow_up_plan_item_id, followUpPlanVersion: row.follow_up_plan_version, id: row.id, appointmentId: row.appointment_id, patientId: row.patient_id, doctorId: row.doctor_id, doctorName: row.doctor_name, purpose: row.purpose, branchId: row.branch_id, initialExamination, healthHistoryChanged: row.health_history_changed, healthHistoryVersion: row.health_history_version, healthHistoryReviewedAt: row.health_history_reviewed_at, caseContextReviewedAt: row.case_context_reviewed_at, caseContextReviewedBy: row.case_context_reviewed_by, reviewedCaseId: row.reviewed_case_id, reviewedCaseVersion: row.reviewed_case_version, reviewedPlanId: row.reviewed_plan_id, reviewedPlanVersion: row.reviewed_plan_version, caseContextVisitVersion: row.case_context_visit_version, reason: row.reason, diagnosis: row.diagnosis, doctorNotes: row.doctor_notes, administrativeHandoffNote: row.administrative_handoff_note, administrativeDiagnosisSummary: row.administrative_diagnosis_summary, paymentNotes: row.payment_notes, needsFollowUp: row.needs_follow_up, followUpReason: row.follow_up_reason, recommendedDate: row.recommended_date ? dateOnly(row.recommended_date) : null, suggestedDurationMinutes: row.suggested_duration_minutes, preferredDoctorId: row.preferred_doctor_id, followUpSpecialization: row.follow_up_specialization, followUpBookingPurpose: row.follow_up_booking_purpose, followUpPreferredTimeMinutes: row.follow_up_preferred_time_minutes, outcome: row.outcome, status: row.status, completionType: row.completion_type, interruptionReason: row.interruption_reason, interruptedAt: row.interrupted_at, version: row.version, startedAt: row.started_at, endedAt: row.ended_at, addenda, serviceLines: lines.map((line) => ({ id: line.id, clientLineId: line.client_line_id, treatmentPlanItemId: line.treatment_plan_item_id, executionOutcome: line.execution_outcome, serviceId: line.service_id, serviceName: line.service_name_snapshot, referencePrice: line.reference_price == null ? null : money(line.reference_price), actualCharge: money(line.actual_charge), priceSource: line.price_source, toothNumbers: line.tooth_numbers ?? [], surfaces: line.surfaces ?? [], note: line.note, zeroChargeReason: line.zero_charge_reason, restoration: line.restoration_mode ? { mode: line.restoration_mode, materialCode: line.restoration_material_code, priceVersionId: line.catalog_price_version_id, prostheticUnitCount: Number(line.prosthetic_unit_count), referenceUnitPrice: money(line.reference_unit_price), authorizedUnitPrice: money(line.authorized_unit_price), acceptanceContext: line.pricing_acceptance_context } : null })), treatmentPlan: plan ? { id: plan.id, notes: plan.notes, status: plan.status, version: plan.version, items: projectedPlanItems } : null, orthodonticNote: orthodonticNote ? { id: orthodonticNote.id, mainNote: orthodonticNote.main_note, upperArchNote: orthodonticNote.upper_arch_note, lowerArchNote: orthodonticNote.lower_arch_note, patientInstructions: orthodonticNote.patient_instructions, nextStepNote: orthodonticNote.next_step_note, status: orthodonticNote.status, version: orthodonticNote.version, finalizedAt: orthodonticNote.finalized_at } : null };
+  }
+}

@@ -1,0 +1,2 @@
+import type{JourneyService}from'../journey/application/journey.service';import{createApplicationClock}from'../../shared/time/application-clock';import{WaitlistService}from'./application/waitlist.service';import{KnexWaitlistRepository}from'./infrastructure/knex-waitlist.repository';
+export const createWaitlistModule=(journey:JourneyService)=>new WaitlistService(new KnexWaitlistRepository(),journey,createApplicationClock())

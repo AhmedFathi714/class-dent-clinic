@@ -2,10 +2,18 @@ import { useEffect } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { confirmAction } from '../lib/confirmAction'
 
+let activeDirtyScopes = 0
+
+export function hasUnsavedChanges(): boolean {
+  return activeDirtyScopes > 0
+}
+
 export function useUnsavedChanges(dirty: boolean) {
   const navigate = useNavigate()
 
   useEffect(() => {
+    if (!dirty) return
+    activeDirtyScopes += 1
     function beforeUnload(event: BeforeUnloadEvent) {
       if (!dirty) return
       event.preventDefault()
@@ -33,6 +41,7 @@ export function useUnsavedChanges(dirty: boolean) {
     window.addEventListener('beforeunload', beforeUnload)
     document.addEventListener('click', interceptLink, true)
     return () => {
+      activeDirtyScopes -= 1
       window.removeEventListener('beforeunload', beforeUnload)
       document.removeEventListener('click', interceptLink, true)
     }

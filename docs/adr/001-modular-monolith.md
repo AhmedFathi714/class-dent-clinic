@@ -115,9 +115,11 @@ The first version does not require these capabilities.
 
 We will use a Modular Monolith architecture.
 
-The backend will run as one Node.js / Express application with PostgreSQL.
+The backend runs as one Node.js / Express / TypeScript REST application with PostgreSQL and Knex using SQL-first migrations. The frontend uses React / TypeScript / Vite. The design is multi-clinic ready, with branch-aware operations.
 
 The application will be organized into independent business modules.
+
+Within each module, Controller handles HTTP concerns; Service / Use Case owns business rules and Transaction boundaries; Repository owns database access. External technology belongs behind an adapter when that separation provides present value. Backend permissions are authoritative. Do not introduce microservices, Kafka, CQRS, Event Sourcing, Redis, or distributed locks without a measured need.
 
 Example:
 

@@ -1,5 +1,7 @@
 # Live Reception Operations — Frontend Iteration
 
+> **Superseded implementation brief.** Doctor side drawer وActivity Feed وCheckout الذي ينفّذ writes مستقلة و`CONFIRMED` ضمن V1 أدناه ليست قرارات حالية. المرجع الحالي: [Reception contract](../product/reception.md) و[Appointment contract](../product/appointments.md).
+
 ## Scope
 
 Reception frontend only, using local mock data and React state. No APIs, backend, or other role modules are included.

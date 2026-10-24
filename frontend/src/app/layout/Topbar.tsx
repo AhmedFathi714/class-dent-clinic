@@ -1,21 +1,30 @@
 import { useEffect, useRef, useState } from 'react'
-import { KeyRound, Bell, ChevronDown, Menu, Search } from 'lucide-react'
-import { NavLink } from 'react-router-dom'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { ArrowLeft, KeyRound, Bell, ChevronDown, Menu } from 'lucide-react'
+import { NavLink, useNavigate } from 'react-router-dom'
 import { ROLE_LABELS } from '../../features/auth/model/permissions'
 import { BrandMark } from '../../shared/components/BrandMark'
 import { useAuth } from '../../features/auth/hooks/useAuth'
+import { notificationApi } from '../../features/notifications/api/notificationApi'
+import { notificationDestination } from '../../features/notifications/model/notificationDestination'
 
 interface TopbarProps {
   onMenuClick: () => void
 }
 
 export function Topbar({ onMenuClick }: TopbarProps) {
-  const { currentUser } = useAuth()
+  const { currentUser, accessToken, can } = useAuth()
+  const navigate = useNavigate()
   const [accountOpen, setAccountOpen] = useState(false)
+  const [notificationsOpen, setNotificationsOpen] = useState(false)
+  const queryClient = useQueryClient()
+  const notifications = useQuery({ queryKey:['notifications'], queryFn:()=>notificationApi.list(accessToken!), enabled:Boolean(accessToken&&can('notifications.view')), refetchInterval:60_000 })
   const accountMenuRef = useRef<HTMLDivElement>(null)
+  const notificationsRef = useRef<HTMLDivElement>(null)
   useEffect(() => {
     function closeAccountMenu(event: MouseEvent) {
       if (!accountMenuRef.current?.contains(event.target as Node)) setAccountOpen(false)
+      if (!notificationsRef.current?.contains(event.target as Node)) setNotificationsOpen(false)
     }
     function closeOnEscape(event: KeyboardEvent) {
       if (event.key === 'Escape') setAccountOpen(false)
@@ -30,6 +39,7 @@ export function Topbar({ onMenuClick }: TopbarProps) {
   if (!currentUser) return null
   const primaryRole = currentUser.roles[0]
   const activeBranch = currentUser.branches[0]
+  const unreadCount = notifications.data?.filter((item) => !item.readAt).length ?? 0
 
   return (
     <header className="sticky top-0 z-30 flex h-[72px] items-center border-b border-black/[0.06] bg-cream-100/90 px-4 backdrop-blur-xl sm:px-6 lg:px-8">
@@ -50,13 +60,13 @@ export function Topbar({ onMenuClick }: TopbarProps) {
         </div>
 
         <div className="flex items-center gap-2 sm:gap-3">
-          <button type="button" aria-label="البحث" className="focus-ring hidden size-10 place-items-center rounded-xl border border-black/[0.07] bg-cream-50 text-ink-700 hover:bg-white sm:grid">
-            <Search className="size-[18px]" />
-          </button>
-          <button type="button" aria-label="الإشعارات" className="focus-ring relative grid size-10 place-items-center rounded-xl border border-black/[0.07] bg-cream-50 text-ink-700 hover:bg-white">
+          <div ref={notificationsRef} className="relative">
+          <button type="button" aria-label="الإشعارات" aria-expanded={notificationsOpen} onClick={()=>setNotificationsOpen(open=>!open)} className="focus-ring relative grid size-10 place-items-center rounded-xl border border-black/[0.07] bg-cream-50 text-ink-700 hover:bg-white">
             <Bell className="size-[18px]" />
-            <span className="absolute left-2.5 top-2.5 size-1.5 rounded-full bg-danger ring-2 ring-cream-50" />
+            {unreadCount>0&&<span className="number-ltr absolute -left-1 -top-1 grid min-h-5 min-w-5 place-items-center rounded-full bg-danger px-1 text-center text-[10px] font-bold text-white ring-2 ring-cream-100">{unreadCount>9?'9+':unreadCount}</span>}
           </button>
+          {notificationsOpen&&<div className="absolute left-0 top-12 z-50 max-h-[min(28rem,calc(100dvh-5.5rem))] w-[min(22rem,calc(100vw-2rem))] overflow-y-auto rounded-2xl border border-black/[0.08] bg-cream-50 p-2 shadow-float"><div className="flex items-center justify-between gap-3 px-3 py-2"><p className="text-sm font-bold">الإشعارات</p>{notifications.data?.some(item=>!item.readAt)&&<button type="button" className="text-xs font-bold text-gold-600" onClick={async()=>{if(accessToken){await notificationApi.markAllRead(accessToken);await queryClient.invalidateQueries({queryKey:['notifications']})}}}>تحديد الكل كمقروء</button>}</div>{notifications.isLoading?<p className="p-4 text-xs text-ink-500">جاري التحميل…</p>:notifications.isError?<div className="p-4 text-center"><p className="text-xs font-bold text-danger">تعذر تحميل الإشعارات.</p><button type="button" className="mt-2 text-xs font-bold text-gold-600" onClick={()=>void notifications.refetch()}>إعادة المحاولة</button></div>:notifications.data?.length?notifications.data.map(item=>{const destination=notificationDestination(item.id,can);return <button key={item.id} type="button" onClick={async()=>{if(!item.readAt&&accessToken){await notificationApi.markRead(accessToken,item.id,item.signature);await queryClient.invalidateQueries({queryKey:['notifications']})}if(destination){setNotificationsOpen(false);navigate(destination)}}} className={`block w-full rounded-xl p-3 text-right hover:bg-black/[0.035] ${item.readAt?'opacity-70':''}`}><span className="text-xs font-bold text-gold-500">{item.type==='SYSTEM_NOTIFICATION'?'تنبيه نظام':'إعلان الإدارة'}</span><p className="mt-1 text-sm font-bold">{item.title}</p><p className="mt-1 text-xs leading-5 text-ink-500">{item.body}</p><span className="mt-2 flex items-center justify-between gap-2"><time className="number-ltr block text-right text-[10px] text-ink-400">{new Date(item.createdAt).toLocaleString('ar-EG',{timeZone:'Africa/Cairo',dateStyle:'medium',timeStyle:'short'})}</time>{destination&&<span className="flex items-center gap-1 text-[11px] font-bold text-gold-600">فتح التفاصيل <ArrowLeft className="size-3"/></span>}</span></button>}):<p className="p-4 text-xs text-ink-500">لا توجد إشعارات.</p>}</div>}
+          </div>
           <div className="mx-1 hidden h-7 w-px bg-black/[0.08] sm:block" />
           <div ref={accountMenuRef} className="relative">
             <button type="button" aria-haspopup="menu" aria-expanded={accountOpen} onClick={() => setAccountOpen((open) => !open)} className="focus-ring flex items-center gap-2.5 rounded-xl px-1.5 py-1 hover:bg-black/[0.035]">

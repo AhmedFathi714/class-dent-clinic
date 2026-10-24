@@ -1,17 +1,81 @@
 import express from "express";
 import authRouter from "./modules/auth/auth.routes";
 import healthRouter from "./modules/health/health.routes";
+import { authModule } from "./modules/auth/auth.routes";
+import { createPatientModule } from "./modules/patients/patient.factory";
+import { createPatientRouter } from "./modules/patients/patient.routes";
+import { createEmployeeModule } from "./modules/employees/employee.factory";
+import { createEmployeeRouter } from "./modules/employees/employee.routes";
+import { createDoctorModule } from "./modules/doctors/doctor.factory";
+import { createDoctorRouter } from "./modules/doctors/doctor.routes";
+import { createServiceModule } from "./modules/services/service.factory";
+import { createServiceRouter } from "./modules/services/service.routes";
+import { createScheduleModule } from "./modules/schedules/schedule.factory";
+import { createScheduleRouter } from "./modules/schedules/schedule.routes";
+import { createJourneyModule } from "./modules/journey/journey.factory";
+import { createJourneyRouter } from "./modules/journey/journey.routes";
+import { createNotificationModule } from "./modules/notifications/notification.factory";
+import { createNotificationRouter } from "./modules/notifications/notification.routes";
+import { createInventoryModule } from "./modules/inventory/inventory.factory";
+import { createInventoryRouter } from "./modules/inventory/inventory.routes";
+import { createSupplierModule } from "./modules/suppliers/supplier.factory";
+import { createSupplierRouter } from "./modules/suppliers/supplier.routes";
+import { createCompensationRouter } from "./modules/compensation/compensation.routes";
+import { createReportRouter } from "./modules/reports/report.routes";
+import { createSettingsRouter } from "./modules/settings/settings.routes";
+import { createAgreementModule, createFinanceModule } from "./modules/finance/finance.factory";
+import { createFinanceRouter } from "./modules/finance/finance.routes";
+import { createAgreementRouter } from './modules/finance/agreements/agreement.routes'
 import { notFoundMiddleware } from "./shared/middleware/not-found.middleware";
 import { errorMiddleware } from "./shared/middleware/error.middleware";
+import { createDocumentModule } from "./modules/documents/document.factory";
+import { createDocumentRouter } from "./modules/documents/document.routes";
+import { createPaymentGatewayRouter } from "./modules/payment-gateway/payment-gateway.routes";
+import { DisabledPaymentGateway } from "./modules/payment-gateway/infrastructure/disabled-payment-gateway";
+import { createOperationsModule } from "./modules/operations/operations.factory";
+import { createOperationsRouter } from "./modules/operations/operations.routes";
+import { createCommunicationModule } from "./modules/communications/communication.factory";
+import { createCommunicationRouter } from "./modules/communications/communication.routes";
+import { createWaitlistModule } from "./modules/waitlist/waitlist.factory";
+import { createWaitlistRouter } from "./modules/waitlist/waitlist.routes";
+import { createLaboratoryRouter } from "./modules/laboratory/laboratory.routes";
+import { createPatientLinkModule } from "./modules/patient-links/patient-link.factory";
+import { createPatientLinkRouter } from "./modules/patient-links/patient-link.routes";
+import { createTreatmentBillingRouter } from "./modules/finance/treatment-billing/treatment-billing.routes";
+import { createClinicAccessMiddleware } from "./shared/middleware/clinic-access.middleware";
 
 const app = express();
+const journeyModule = createJourneyModule();
 
 if (process.env.TRUST_PROXY === "true") app.set("trust proxy", 1);
 
 app.use(express.json());
 
 app.use("/api/health", healthRouter);
+app.use("/api", createClinicAccessMiddleware());
 app.use("/api/auth", authRouter);
+app.use("/api/finance", createFinanceRouter(authModule.authService, createFinanceModule()));
+app.use('/api/orthodontic-agreements', createAgreementRouter(authModule.authService, createAgreementModule()));
+app.use('/api/treatment-billing', createTreatmentBillingRouter(authModule.authService));
+app.use('/api/documents', createDocumentRouter(authModule.authService, createDocumentModule()));
+app.use('/api/payment-gateway', createPaymentGatewayRouter(authModule.authService, new DisabledPaymentGateway()));
+app.use("/api", createJourneyRouter(authModule.authService, journeyModule));
+app.use("/api/operations", createOperationsRouter(authModule.authService, createOperationsModule()));
+app.use("/api/communications", createCommunicationRouter(authModule.authService, createCommunicationModule()));
+app.use("/api/waitlist", createWaitlistRouter(authModule.authService, createWaitlistModule(journeyModule)));
+app.use("/api/laboratory", createLaboratoryRouter());
+app.use("/api/patient-links", createPatientLinkRouter(authModule.authService, authModule.rateLimiter, createPatientLinkModule()));
+app.use("/api/notifications", createNotificationRouter(authModule.authService, createNotificationModule()));
+app.use("/api/inventory", createInventoryRouter(authModule.authService, createInventoryModule()));
+app.use("/api/suppliers", createSupplierRouter(authModule.authService, createSupplierModule()));
+app.use("/api/compensation", createCompensationRouter(authModule.authService));
+app.use("/api/reports", createReportRouter(authModule.authService));
+app.use("/api/settings", createSettingsRouter(authModule.authService));
+app.use("/api/patients", createPatientRouter(authModule.authService, createPatientModule()));
+app.use("/api/employees", createEmployeeRouter(authModule.authService, createEmployeeModule()));
+app.use("/api/doctors/:doctorId/schedule", createScheduleRouter(authModule.authService, createScheduleModule()));
+app.use("/api/doctors", createDoctorRouter(authModule.authService, createDoctorModule()));
+app.use("/api/services", createServiceRouter(authModule.authService, createServiceModule()));
 
 app.use(notFoundMiddleware);
 

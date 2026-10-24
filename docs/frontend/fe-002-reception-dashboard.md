@@ -1,5 +1,7 @@
 # FE-002 — Reception Dashboard
 
+> **Superseded implementation brief.** تصميم daily-accounting dashboard والقائمة القديمة ليسا اتجاه Reception الحالي. المرجع الحالي: [Reception contract](../product/reception.md). تظل التفاصيل المالية المستقبلية خاضعة لمراجعة Finance مستقلة.
+
 ## Status
 
 Frontend complete with realistic mock data. API integration is intentionally deferred.

@@ -4,7 +4,7 @@
 
 Class Dent Clinic Management System is an internal clinic operations platform designed to manage the main workflows of a dental clinic.
 
-The clinic currently operates from one branch, but the architecture should allow additional branches to be added later.
+The clinic currently operates from one branch, but the architecture should allow additional branches to be added later. For approved business rules, use the canonical [Patient](../product/patients.md), [Reception](../product/reception.md), [Appointment](../product/appointments.md), [Doctors](../product/doctors.md), and [Services](../product/services.md) contracts. This document describes broad module scope, not implementation status.
 
 ## Main Users
 
@@ -18,11 +18,12 @@ The clinic currently operates from one branch, but the architecture should allow
 
 # 1. Finance & Daily Cash Management
 
-Finance is the first development priority.
+Finance is a later implementation dependency after Clinical Visit / Doctor Handoff in the current sequence. It requires a dedicated safety review before code; the capabilities below are planned, not implemented.
 
 ## Finance V1
 
 Reception will be able to record patient payments and clinic expenses.
+Partial patient payments are in scope for V1 payment handling only when `amount > 0` and `amount <= current amount due`. Overpayment and advance credit are not V1. A Catalog default price must not become an automatic Patient charge; see [Services](../product/services.md).
 
 ### Patient Payment
 
@@ -98,7 +99,7 @@ Important financial records should not be permanently deleted without an audit t
 
 Each patient should have a unique clinic file number.
 
-The patient profile may contain:
+The combined patient experience may eventually show linked data from other domains:
 
 - Basic information
 - Phone number
@@ -114,7 +115,7 @@ The patient profile may contain:
 - Payments
 - Activity timeline
 
-The system should distinguish between:
+Patient Core itself stores administrative identity only. Appointments, clinical records, X-rays, invoices, and payments remain owned by their own domains. The system should distinguish between:
 
 - Appointment
 - Visit
@@ -134,7 +135,7 @@ The system should support:
 - Services
 - Weekly schedules
 - Doctor availability
-- Appointment slots
+- Appointment time availability without a mandatory 15-minute grid
 
 Doctors should have access to the patients and clinical information relevant to their work.
 
@@ -153,15 +154,15 @@ The Reception workflow should support:
 - Walk-in patients
 - Rescheduling
 
-Typical appointment flow:
+Appointment booking/outcome and Clinic Journey are separate. The approved V1 journey is:
 
 ```text
-Booked
-→ Confirmed
-→ Arrived
-→ Waiting
-→ With Doctor
-→ Finished
+NOT_STARTED
+→ ARRIVED
+→ WAITING
+→ WITH_DOCTOR
+→ READY_FOR_CHECKOUT
+→ COMPLETED
 ```
 
 ---
@@ -200,20 +201,19 @@ A follow-up request may contain:
 
 ---
 
-# 6. Finance V2
+# 6. Future Finance Extensions
 
-Finance V2 will connect financial records with treatment plans and patient visits.
+Later Finance extensions may connect financial records with treatment plans and patient visits.
 
 Possible features include:
 
 - Patient invoices
 - Treatment prices
-- Partial payments
 - Remaining balances
 - Patient financial history
 - Treatment payment history
 
-A future optional feature may support prepaid patient balances or advance payments.
+A future optional feature may support prepaid patient balances or advance payments; these are explicitly not part of V1.
 
 This feature should only be implemented after the clinic confirms the exact business rules.
 
@@ -352,7 +352,6 @@ Reports may include:
 
 - Patients
 - Appointments
-- Attendance
 - No-shows
 - Cancellations
 - Doctor performance
@@ -399,3 +398,4 @@ The following are not part of the initial release unless explicitly added later:
 - Advanced AI functionality
 - Advanced DICOM imaging system
 - Automatic purchasing
+- Employee GPS/location tracking, attendance shifts, overtime, and payroll attendance

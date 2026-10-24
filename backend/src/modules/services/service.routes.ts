@@ -1,0 +1,5 @@
+import { Router } from "express";
+import { requireAuth, requirePermission, type RequestAuthenticator } from "../../shared/middleware/auth.middleware";
+import type { ServiceCatalogService } from "./application/service-catalog.service";
+import { ServiceController } from "./service.controller";
+export function createServiceRouter(auth: RequestAuthenticator, service: ServiceCatalogService) { const router = Router(); const c = new ServiceController(service); router.use(requireAuth(auth)); router.get("/", requirePermission("services.view"), c.list); router.post("/", requirePermission("services.manage"), c.create); router.get("/restoration-rates", requirePermission("services.manage"), c.restorationRates); router.post("/restoration-rates/:materialCode", requirePermission("services.manage"), c.createRestorationRate); router.get("/:id", requirePermission("services.view"), c.get); router.patch("/:id", requirePermission("services.manage"), c.update); router.post("/:id/deactivate", requirePermission("services.manage"), c.deactivate); router.post("/:id/reactivate", requirePermission("services.manage"), c.reactivate); return router; }

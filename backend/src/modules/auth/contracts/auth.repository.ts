@@ -5,7 +5,6 @@ import type {
   AccountReferenceData,
   AdminUserSummary,
   AuthUserRecord,
-  CreateInvitedUserInput,
   OneTimeTokenRecord,
   RefreshSessionRecord,
   UserStatus,
@@ -36,7 +35,6 @@ export interface AuthRepository {
   roleIdsBelongToClinic(clinicId: string, roleIds: string[]): Promise<boolean>;
   branchIdsBelongToClinic(clinicId: string, branchIds: string[]): Promise<boolean>;
   userIdentityExists(clinicId: string, username: string, email: string): Promise<boolean>;
-  createInvitedUser(input: CreateInvitedUserInput): Promise<AdminUserSummary>;
   createInvitation(record: OneTimeTokenRecord & { createdByUserId: string }): Promise<void>;
   acceptInvitation(tokenHash: string, passwordHash: string, now: Date): Promise<string | null>;
 
@@ -45,5 +43,5 @@ export interface AuthRepository {
   changeOwnPassword(userId: string, passwordHash: string, now: Date): Promise<void>;
   setUserStatus(userId: string, clinicId: string, status: UserStatus, now: Date): Promise<AccountMutationResult<AdminUserSummary> | null>;
   setUserRoles(userId: string, clinicId: string, roleIds: string[]): Promise<AccountMutationResult<AdminUserSummary> | null>;
-  setUserBranches(userId: string, clinicId: string, branchIds: string[]): Promise<AdminUserSummary | null>;
+  setUserBranches(userId: string, clinicId: string, branchIds: string[]): Promise<AccountMutationResult<AdminUserSummary> | null>;
 }

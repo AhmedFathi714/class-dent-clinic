@@ -36,19 +36,6 @@ export class AccountAdminController {
     } catch (error) { next(error); }
   };
 
-  createUser = async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
-    try {
-      const user = await this.service.createUser(this.actor(req), {
-        username: req.body?.username,
-        email: req.body?.email,
-        displayName: req.body?.displayName,
-        phone: req.body?.phone,
-        roleIds: req.body?.roleIds,
-        branchIds: req.body?.branchIds,
-      });
-      res.status(201).json({ success: true, data: user });
-    } catch (error) { next(error); }
-  };
 
   resendInvitation = async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
     try {

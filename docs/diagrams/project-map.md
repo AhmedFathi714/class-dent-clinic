@@ -1,6 +1,6 @@
 # Project Map
 
-This document describes the main system modules and their dependencies.
+This document describes the main system modules and their dependencies. Approved domain rules live in `docs/product/`; arrows below express dependencies, not automatic state transitions or implementation status.
 
 ## Main System Map
 
@@ -30,9 +30,10 @@ flowchart TD
     DOCTORS --> APPOINTMENTS
 
     APPOINTMENTS --> RECEPTION
-    RECEPTION --> VISITS
+    APPOINTMENTS --> VISITS
     VISITS --> TREATMENT
-    TREATMENT --> FINANCE
+    VISITS --> FINANCE
+    RECEPTION --> FINANCE
 
     PATIENTS --> CALLCENTER
     DOCTORS --> CALLCENTER
@@ -69,9 +70,12 @@ flowchart LR
     CHECKIN --> DOCTOR
     DOCTOR --> DIAGNOSIS
     DIAGNOSIS --> TREATMENT
-    TREATMENT --> PAYMENT
-    TREATMENT --> FOLLOWUP
-    FOLLOWUP --> BOOKING
+    DOCTOR --> RECEPTION
+    RECEPTION --> FOLLOWUP
+    FOLLOWUP -->|Patient agrees to a time| BOOKING
+
+    %% Payment is Finance-owned and never drives the Clinic Journey.
+    RECEPTION -. contextual payment when required .-> PAYMENT
 ```
 
 ## Finance Flow
@@ -79,31 +83,24 @@ flowchart LR
 ```mermaid
 flowchart TD
 
-    TRANSACTION[Financial Transaction]
-
-    IN[Money In]
-    OUT[Money Out]
-
-    PATIENT_PAYMENT[Patient Payment]
-    OWNER_DEPOSIT[Owner Deposit]
-    OTHER_IN[Other Money In]
-
+    PAYMENT[Patient Payment]
     EXPENSE[Clinic Expense]
-    SUPPLIER_PAYMENT[Supplier Payment]
-    REFUND[Patient Refund]
-    WITHDRAWAL[Cash Withdrawal]
+    CASH_IN[Cash Movement IN]
+    CASH_OUT[Cash Movement OUT]
+    CASHBOX[Physical Cashbox]
+    LEDGER[Finance-owned records]
 
-    TRANSACTION --> IN
-    TRANSACTION --> OUT
+    PAYMENT --> LEDGER
+    EXPENSE --> LEDGER
+    CASH_IN --> LEDGER
+    CASH_OUT --> LEDGER
 
-    IN --> PATIENT_PAYMENT
-    IN --> OWNER_DEPOSIT
-    IN --> OTHER_IN
+    PAYMENT -. cash method only .-> CASHBOX
+    EXPENSE -. cash method only .-> CASHBOX
+    CASH_IN --> CASHBOX
+    CASH_OUT --> CASHBOX
 
-    OUT --> EXPENSE
-    OUT --> SUPPLIER_PAYMENT
-    OUT --> REFUND
-    OUT --> WITHDRAWAL
+    %% Payment is not automatically Revenue; Cash Movement is not automatically Revenue or Expense.
 ```
 
 ## Supplier and Inventory Flow
@@ -134,26 +131,19 @@ flowchart LR
 ```mermaid
 flowchart TD
 
-    A[Project Foundation]
-    B[Finance V1]
-    C[Patients]
-    D[Doctors & Schedules]
-    E[Appointments & Reception]
-    F[Clinical Visits]
-    G[Finance V2]
-    H[Inventory & Suppliers]
-    I[Owner & Reports]
-    J[Call Center]
-    K[Website]
+    A[Foundation / Auth / RBAC / Branch]
+    B[Patient Core]
+    C[Doctors]
+    D[Services Catalog]
+    E[Doctor Schedule / Availability]
+    F[Appointment Engine]
+    G[Booking UI]
+    H[Reception Operations]
+    I[Clinical Visit / Doctor Handoff]
+    J[Finance]
+    K[Follow-up / Call Center]
+    L[Inventory]
+    M[Reporting]
 
-    A --> B
-    B --> C
-    C --> D
-    D --> E
-    E --> F
-    F --> G
-    G --> H
-    H --> I
-    I --> J
-    J --> K
+    A --> B --> C --> D --> E --> F --> G --> H --> I --> J --> K --> L --> M
 ```
