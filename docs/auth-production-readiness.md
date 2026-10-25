@@ -18,6 +18,7 @@ Use fake clinic data only. Never copy production patient or employee data into t
 | RECEPTION | `reception` | Reception navigation only; admin API returns 403 |
 | DOCTOR | `doctor` | Doctor permissions only |
 | CALL_CENTER | `callcenter` | Call-center permissions only |
+| CONFIRMATION_AGENT | provisioned through User Management | Appointment confirmation and patient-requested cancellation only |
 | INVITED | `invited` | Login denied until invitation acceptance |
 | DISABLED | `disabled` | Login denied and existing sessions revoked |
 | LOCKED | `locked` | Login denied until reset/reactivation |
@@ -34,7 +35,7 @@ Passwords come from staging environment variables; do not publish them in test e
 6. Open two browser profiles, rotate refresh credentials, and confirm an old refresh credential is rejected.
 7. Cancel logout in SweetAlert and confirm no API request occurs; confirm logout and verify both access and refresh fail.
 8. From User Management, open an employee's active sessions and terminate one device; verify that session is rejected while another session remains active.
-9. Attempt to disable the last active Owner and remove its Owner role; both operations must return 409 and preserve access.
+9. Verify two independent Owner accounts receive the same `OWNER` permissions and keep separate sessions/audit identities. Attempt to disable or remove the role from the last active Owner; both operations must return 409 and preserve access. There is no separate `ADMIN` role.
 10. Change roles and branches, confirm the UI updates, the backend enforces the new access, and audit rows are created.
 11. Edit an employee form and navigate through the sidebar; cancel and confirm the unsaved-changes warning paths.
 12. Exceed rate limits for login, forgot/reset, refresh, and change password; verify 429 and `Retry-After`.

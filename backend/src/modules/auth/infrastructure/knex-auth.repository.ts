@@ -200,7 +200,7 @@ export class KnexAuthRepository implements AuthRepository {
       .where({ id: sessionId, user_id: userId })
       .whereNull("revoked_at")
       .whereExists(db("users").select(db.raw("1")).whereRaw("users.id = auth_sessions.user_id").andWhere("users.clinic_id", clinicId))
-      .update({ revoked_at: revokedAt, revoked_reason: "ADMIN_TERMINATED" });
+      .update({ revoked_at: revokedAt, revoked_reason: "OWNER_TERMINATED" });
     return count === 1;
   }
 

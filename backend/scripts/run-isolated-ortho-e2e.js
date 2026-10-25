@@ -123,7 +123,7 @@ async function main() {
     const browserEnvironment = { ...environment, ORTHO_E2E_FIXTURE: JSON.stringify(fixture) }
     frontend = start('npm', ['exec', '--', 'vite', '--host', '127.0.0.1', '--port', String(webPort)], { cwd: frontendRoot, env: { ...browserEnvironment, VITE_API_PROXY_TARGET: `http://127.0.0.1:${apiPort}`, VITE_ENVIRONMENT_LABEL: 'ORTHO-E2E-001 — قاعدة اختبار معزولة' } })
     backend = start('npm', ['exec', '--', 'tsx', 'src/server.ts'], { cwd: backendRoot, env: browserEnvironment })
-    await Promise.all([waitFor(`http://127.0.0.1:${apiPort}/api/health`), waitFor(`http://127.0.0.1:${webPort}/login`)])
+    await Promise.all([waitFor(`http://127.0.0.1:${apiPort}/api/health/ready`), waitFor(`http://127.0.0.1:${webPort}/login`)])
     await run('npm', ['exec', '--', 'playwright', 'test', '--config=playwright.ortho-e2e.config.ts', '--grep', fiberScenario ? 'Fiber Post multi-tooth' : suppliesScenario ? 'daily supplies request' : 'ORTHO-E2E-001 runs'], { cwd: frontendRoot, env: browserEnvironment })
     if (fiberScenario) {
       const result = JSON.parse(fs.readFileSync(resultPath, 'utf8'))

@@ -358,6 +358,17 @@ export class KnexJourneyRepository {
       .where({ "doctor_profiles.clinic_id": clinicId, "doctor_profiles.id": doctorId, "employee_branches.branch_id": branchId, "branches.is_active": true }).first());
   }
 
+  async lockBookableDoctor(clinicId: string, doctorId: string, branchId: string) {
+    const doctor = await this.connection("doctor_profiles").select("id", "employee_id", "status")
+      .where({ clinic_id: clinicId, id: doctorId }).forUpdate().first();
+    if (!doctor || doctor.status !== "ACTIVE") return false;
+    return Boolean(await this.connection("employees")
+      .join("employee_branches", function joinBranch() { this.on("employee_branches.employee_id", "=", "employees.id").andOn("employee_branches.clinic_id", "=", "employees.clinic_id"); })
+      .join("branches", function joinActiveBranch() { this.on("branches.id", "=", "employee_branches.branch_id").andOn("branches.clinic_id", "=", "employee_branches.clinic_id"); })
+      .where({ "employees.clinic_id": clinicId, "employees.id": doctor.employee_id, "employees.employment_status": "ACTIVE", "employee_branches.branch_id": branchId, "branches.is_active": true })
+      .first("employees.id"));
+  }
+
   async appointmentByIdempotency(clinicId: string, key: string) { const row = await this.appointmentBase().where({ "appointments.clinic_id": clinicId, "appointments.idempotency_key": key }).first(); return row ? this.mapAppointment(row) : null; }
   async appointment(clinicId: string, id: string) { const row = await this.appointmentBase().where({ "appointments.clinic_id": clinicId, "appointments.id": id }).first(); return row ? this.mapAppointment(row) : null; }
   async listAppointments(clinicId: string, start: Date, end: Date, filters: { doctorId?: string; patientId?: string; journeyStates?: string[] }) {

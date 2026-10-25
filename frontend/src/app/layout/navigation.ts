@@ -77,7 +77,7 @@ export const NAVIGATION_ITEMS: NavigationItem[] = [
   },
   { label: 'شغل اليوم', path: '/call-center', icon: Headphones, allPermissions: ['followups.manage', 'appointments.create'], roles: ['CALL_CENTER'], section: 'workspace' },
   { label: 'الحجوزات', path: '/call-center/appointments', icon: CalendarDays, permissions: ['appointments.view'], roles: ['CALL_CENTER'], section: 'workspace' },
-  { label: 'التأكيدات', path: '/call-center/confirmations', icon: CalendarCheck2, permissions: ['appointments.communication.manage'], roles: ['CALL_CENTER'], section: 'workspace' },
+  { label: 'التأكيدات', path: '/call-center/confirmations', icon: CalendarCheck2, permissions: ['appointments.communication.manage'], roles: ['CALL_CENTER', 'CONFIRMATION_AGENT'], section: 'workspace' },
   { label: 'المتابعات', path: '/call-center/followups', icon: ContactRound, permissions: ['followups.manage'], roles: ['CALL_CENTER'], section: 'workspace' },
   { label: 'انتظار موعد', path: '/call-center/waitlist', icon: CalendarSearch, permissions: ['waitlist.view'], roles: ['CALL_CENTER'], section: 'workspace' },
   { label: 'جدول الأطباء', path: '/call-center/schedule', icon: CalendarRange, permissions: ['doctor_schedules.view'], roles: ['CALL_CENTER'], section: 'workspace' },

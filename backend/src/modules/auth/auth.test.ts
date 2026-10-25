@@ -49,12 +49,14 @@ class MemoryAuthRepository implements AuthRepository {
   async getAuthContext(userId: string) {
     const user = this.users.get(userId);
     if (!user) return null;
+    const assignedRoleIds = this.roleIds.get(userId) ?? [];
+    const roles = assignedRoleIds.map((id) => id === "role-owner" ? "OWNER" : id === "role-confirmation" ? "CONFIRMATION_AGENT" : "RECEPTION");
     return {
       user: { id: user.id, username: user.username, email: user.email, name: user.name, initials: user.initials, status: user.status },
       clinic: { id: user.clinicId, name: "Class Dent" },
       branches: [{ id: "branch-1", name: "الشيخ زايد" }],
-      roles: [user.username === "owner" ? "OWNER" : user.username === "admin" ? "ADMIN" : "RECEPTION"],
-      permissions: ["owner", "admin"].includes(user.username) ? ["users.manage", "appointments.view"] : ["appointments.view"],
+      roles,
+      permissions: assignedRoleIds.includes("role-owner") ? ["users.manage", "appointments.view"] : ["appointments.view"],
       isActive: user.status === "ACTIVE",
     };
   }
@@ -126,11 +128,11 @@ class MemoryAuthRepository implements AuthRepository {
     const session = this.sessions.get(sessionId);
     if (!user || user.clinicId !== clinicId || !session || session.userId !== userId || session.revokedAt) return false;
     session.revokedAt = revokedAt;
-    session.revokedReason = "ADMIN_TERMINATED";
+    session.revokedReason = "OWNER_TERMINATED";
     return true;
   }
-  async getAccountReferenceData(_clinicId: string) { return { roles: [{ id: "role-owner", code: "OWNER", name: "Owner" }, { id: "role-reception", code: "RECEPTION", name: "Reception" }], branches: [{ id: "branch-1", name: "الشيخ زايد" }] }; }
-  async roleIdsBelongToClinic(_clinicId: string, roleIds: string[]) { return roleIds.every((id) => ["role-owner", "role-reception"].includes(id)); }
+  async getAccountReferenceData(_clinicId: string) { return { roles: [{ id: "role-owner", code: "OWNER", name: "Owner" }, { id: "role-reception", code: "RECEPTION", name: "Reception" }, { id: "role-confirmation", code: "CONFIRMATION_AGENT", name: "Confirmation Agent" }], branches: [{ id: "branch-1", name: "الشيخ زايد" }] }; }
+  async roleIdsBelongToClinic(_clinicId: string, roleIds: string[]) { return roleIds.every((id) => ["role-owner", "role-reception", "role-confirmation"].includes(id)); }
   async branchIdsBelongToClinic(_clinicId: string, branchIds: string[]) { return branchIds.every((id) => id === "branch-1"); }
   async userIdentityExists(clinicId: string, username: string, email: string) {
     return [...this.users.values()].some((user) => (user.clinicId === clinicId && user.username === username) || user.email === email);
@@ -200,7 +202,7 @@ class MemoryAuthRepository implements AuthRepository {
   private activeOwnerCount() { return [...this.users.values()].filter((item) => item.status === "ACTIVE" && this.roleIds.get(item.id)?.includes("role-owner")).length; }
 
   private summary(user: AuthUserRecord): AdminUserSummary {
-    const roles = (this.roleIds.get(user.id) ?? []).map((id) => ({ id, code: id === "role-owner" ? "OWNER" : "RECEPTION" }));
+    const roles = (this.roleIds.get(user.id) ?? []).map((id) => ({ id, code: id === "role-owner" ? "OWNER" : id === "role-confirmation" ? "CONFIRMATION_AGENT" : "RECEPTION" }));
     const branches = (this.branchIds.get(user.id) ?? []).map((id) => ({ id, name: "الشيخ زايد" }));
     return { id: user.id, username: user.username, email: user.email, name: user.name, status: user.status, roles, branches };
   }
@@ -484,21 +486,28 @@ describe("complete auth lifecycle", () => {
     expect(reactivated.body.data.status).toBe("ACTIVE");
   });
 
-  it("protects the last active Owner from disable and role removal", async () => {
-    repository.users.set("admin-1", user("admin-1", "admin"));
-    repository.roleIds.set("admin-1", ["role-reception"]);
-    repository.branchIds.set("admin-1", ["branch-1"]);
-    const admin = await login("admin");
+  it("keeps two Owners equal and protects the final active Owner", async () => {
+    repository.users.set("owner-2", user("owner-2", "secondowner"));
+    repository.roleIds.set("owner-2", ["role-owner"]);
+    repository.branchIds.set("owner-2", ["branch-1"]);
+    const firstOwner = await login("owner");
+    const secondOwner = await login("secondowner");
+    expect(firstOwner.body.data.roles).toEqual(["OWNER"]);
+    expect(secondOwner.body.data.roles).toEqual(["OWNER"]);
+    expect(secondOwner.body.data.permissions).toEqual(firstOwner.body.data.permissions);
+    expect(secondOwner.body.data.accessToken).not.toBe(firstOwner.body.data.accessToken);
+
     await request(app).patch("/api/auth/users/owner-1/status")
-      .set("Authorization", `Bearer ${admin.body.data.accessToken}`)
+      .set("Authorization", `Bearer ${secondOwner.body.data.accessToken}`)
       .send({ enabled: false })
-      .expect(409);
-    await request(app).put("/api/auth/users/owner-1/roles")
-      .set("Authorization", `Bearer ${admin.body.data.accessToken}`)
+      .expect(200);
+    await request(app).put("/api/auth/users/owner-2/roles")
+      .set("Authorization", `Bearer ${secondOwner.body.data.accessToken}`)
       .send({ roleIds: ["role-reception"] })
       .expect(409);
-    expect(repository.users.get("owner-1")?.status).toBe("ACTIVE");
-    expect(repository.roleIds.get("owner-1")).toContain("role-owner");
+    expect(repository.users.get("owner-1")?.status).toBe("DISABLED");
+    expect(repository.roleIds.get("owner-2")).toContain("role-owner");
+    expect(audit.events.find((event) => event.action === "ACCOUNT_DISABLED")).toMatchObject({ actorUserId: "owner-2", targetUserId: "owner-1" });
   });
 
   it("allows authorized role and branch changes and records secret-free audit events", async () => {

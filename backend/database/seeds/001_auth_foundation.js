@@ -13,6 +13,7 @@ const permissions = [
   "appointments.create",
   "appointments.reschedule",
   "appointments.cancel",
+  "appointments.outcome.correct",
   "appointments.check_in",
   "finance.payment.create",
   "finance.expense.create",
@@ -115,6 +116,7 @@ const receptionPermissions = [
   "appointments.create",
   "appointments.reschedule",
   "appointments.cancel",
+  "appointments.outcome.correct",
   "appointments.check_in",
   "finance.payment.create",
   "finance.expense.create",
@@ -192,12 +194,21 @@ const callCenterPermissions = [
   "doctor_schedules.view",
   "notifications.view",
 ];
+const confirmationAgentPermissions = [
+  "appointments.view",
+  "appointments.cancel",
+  "appointments.communication.view",
+  "appointments.communication.manage",
+  "contact_attempts.create",
+  "notifications.view",
+];
 
 const roleDefinitions = [
   { code: "OWNER", name: "المالك / الإدارة" },
   { code: "RECEPTION", name: "الاستقبال" },
   { code: "DOCTOR", name: "طبيب" },
   { code: "CALL_CENTER", name: "خدمة العملاء" },
+  { code: "CONFIRMATION_AGENT", name: "مسؤول تأكيد المواعيد" },
 ];
 
 /** @param {import('knex').Knex} knex */
@@ -318,6 +329,15 @@ exports.seed = async function seed(knex) {
     {
       id: randomUUID(),
       clinic_id: clinic.id,
+      username: "confirmation",
+      email: "confirmation@classdent.local",
+      display_name: "وكيل تأكيد تجريبي",
+      password_hash: teamPasswordHash,
+      status: "ACTIVE",
+    },
+    {
+      id: randomUUID(),
+      clinic_id: clinic.id,
       username: "invited",
       email: "invited@classdent.local",
       display_name: "موظف مدعو",
@@ -390,6 +410,7 @@ exports.seed = async function seed(knex) {
     reception: "RECEPTION",
     doctor: "DOCTOR",
     callcenter: "CALL_CENTER",
+    confirmation: "CONFIRMATION_AGENT",
     invited: "RECEPTION",
     disabled: "RECEPTION",
     locked: "RECEPTION",
@@ -438,6 +459,12 @@ exports.seed = async function seed(knex) {
   await knex("employees")
     .where({ clinic_id: clinic.id, user_id: userId.callcenter })
     .update({ full_name: "منى عادل", job_title: "Call Center" });
+  await knex("employees")
+    .where({ clinic_id: clinic.id, user_id: userId.confirmation })
+    .update({
+      full_name: "وكيل تأكيد تجريبي",
+      job_title: "Confirmation Agent",
+    });
   for (const username of ["dr.salma", "dr.belal", "dr.safi"]) {
     const source = users.find((user) => user.username === username);
     await knex("employees")
@@ -620,6 +647,11 @@ exports.seed = async function seed(knex) {
     ...callCenterPermissions.map((code) => ({
       clinic_id: clinic.id,
       role_id: roleId.CALL_CENTER,
+      permission_id: permissionId[code],
+    })),
+    ...confirmationAgentPermissions.map((code) => ({
+      clinic_id: clinic.id,
+      role_id: roleId.CONFIRMATION_AGENT,
       permission_id: permissionId[code],
     })),
   ]);

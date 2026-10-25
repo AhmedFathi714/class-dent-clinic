@@ -6,5 +6,5 @@ export const notFoundMiddleware = (
   _res: Response,
   next: NextFunction,
 ) => {
-  next(new AppError(`Route ${req.path} not found`, 404, "ROUTE_NOT_FOUND"));
+  next(new AppError("Route not found", 404, "ROUTE_NOT_FOUND"));
 };

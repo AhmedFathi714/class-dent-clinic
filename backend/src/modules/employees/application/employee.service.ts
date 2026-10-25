@@ -154,25 +154,33 @@ export class EmployeeService {
   private async changeEmploymentStatus(context: AuthContext, employeeId: string, active: boolean) {
     this.assertUuid(employeeId);
     return this.unitOfWork.execute(async ({ employees, audit }) => {
-      if (!active && await employees.hasFutureDoctorAppointments(context.clinic.id, employeeId, new Date())) {
-        throw new AppError("Doctor has future appointments", 409, "EMPLOYEE_FUTURE_APPOINTMENTS");
-      }
       const result = active
         ? await employees.reactivate(context.clinic.id, employeeId, context.user.id)
         : await employees.deactivate(context.clinic.id, employeeId, context.user.id, new Date());
       if (!result) throw new AppError("Employee was not found", 404, "EMPLOYEE_NOT_FOUND");
       if ("blockedReason" in result) {
         if (result.blockedReason === "LAST_ACTIVE_OWNER") throw new AppError("The last active Owner cannot be deactivated", 409, "EMPLOYEE_LAST_OWNER_PROTECTED");
+        if (result.blockedReason === "FUTURE_APPOINTMENTS") throw new AppError("Doctor has future appointments", 409, "EMPLOYEE_FUTURE_APPOINTMENTS");
         if (result.blockedReason === "ALREADY_INACTIVE") throw new AppError("Employee is already inactive", 409, "EMPLOYEE_ALREADY_INACTIVE");
         if (result.blockedReason === "ALREADY_ACTIVE") throw new AppError("Employee is already active", 409, "EMPLOYEE_ALREADY_ACTIVE");
         throw new AppError("Employee status conflict", 409, "EMPLOYEE_VERSION_CONFLICT");
       }
-      await audit.record({
-        clinicId: context.clinic.id,
-        actorUserId: context.user.id,
-        employeeId,
-        action: active ? "EMPLOYEE_REACTIVATED" : "EMPLOYEE_DEACTIVATED",
-      });
+      if (result.changed !== false) {
+        if (active || result.employeeChanged) {
+          await audit.record({
+            clinicId: context.clinic.id,
+            actorUserId: context.user.id,
+            employeeId,
+            action: active ? "EMPLOYEE_REACTIVATED" : "EMPLOYEE_DEACTIVATED",
+          });
+        }
+        if (!active && result.doctorChanged && result.doctorProfileId) {
+          await audit.recordDoctorArchived(context.clinic.id, context.user.id, result.doctorProfileId);
+        }
+        if (!active && result.accountChanged && result.userId) {
+          await audit.recordAccountDisabled(context.clinic.id, context.user.id, result.userId);
+        }
+      }
       return result.value;
     });
   }

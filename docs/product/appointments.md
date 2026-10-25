@@ -27,6 +27,8 @@ Follow-up routing يخص الـtask وليس Patient كله. يوجد تخصصا
 | الانتقال أو الإجراء | الملكية المعتمدة |
 | --- | --- |
 | Create / Reschedule / Cancel Appointment | Reception، Call Center، Owner |
+| Confirm Appointment / record communication attempts | Confirmation Agent، Call Center، Owner داخل الفروع المصرح بها |
+| Cancel after explicit patient request | Confirmation Agent بعد تسجيل `CANCEL_REQUESTED` وسبب الإلغاء، أو Reception، Call Center، Owner |
 | Check-in، ثم `ARRIVED` → `WAITING` | Reception، Owner |
 | Mark `NO_SHOW` | Reception، Call Center، Owner |
 | `WAITING` → `WITH_DOCTOR` | Doctor المعيّن فقط، مع `visits.start` وClinic/Branch context صحيح وطلب غير stale؛ Owner فقط بمسار استثنائي يُصمم لاحقًا |
@@ -34,7 +36,9 @@ Follow-up routing يخص الـtask وليس Patient كله. يوجد تخصصا
 | `WITH_DOCTOR` → `AWAITING_PAYMENT` → `READY_TO_RETURN_TO_DOCTOR` → `WITH_DOCTOR` | Doctor المعيّن يرسل؛ Reception تسجل/تتحقق من السداد؛ نفس Doctor يستكمل نفس Visit |
 | `READY_FOR_CHECKOUT` → `COMPLETED` | Reception، Owner |
 
-Backend permissions هي المرجع النهائي. أمثلة محتملة: `appointments.create`، `appointments.reschedule`، `appointments.cancel`، `appointments.check_in`، `appointments.mark_waiting`، `appointments.mark_no_show`، `visits.start`، `visits.complete`، `checkout.complete`. تُراجع الأسماء مع RBAC الحالي عند التنفيذ؛ لا تُبنَ القواعد على `if (role === "RECEPTION")` ولا على إخفاء أزرار Frontend.
+Backend permissions هي المرجع النهائي. أمثلة حالية: `appointments.create`، `appointments.reschedule`، `appointments.cancel`، `appointments.outcome.correct`، `appointments.check_in`، `appointments.mark_waiting`، `appointments.mark_no_show`، `visits.start`، `visits.complete`، `checkout.complete`. تصحيح outcome تاريخية منفصل عن صلاحية الإلغاء العادي؛ ولا تُبنَ القواعد على إخفاء أزرار Frontend.
+
+`CONFIRMATION_AGENT` Role مستقلة ومحدودة بقائمة التأكيدات في الفروع المصرح بها، وبيانات الاتصال الدنيا الموجودة في Appointment projection، وتسجيل المحاولات والنتائج والتأكيد. لا تنشئ أو تعيد جدولة Appointment، ولا تنفذ Check-in، ولا ترى Patient clinical/financial profile. الإلغاء يتطلب طلب المريض المسجل `CANCEL_REQUESTED` وسببًا إلزاميًا وAudit. لا توجد `ADMIN` Role؛ حسابات المالكين المستقلة تستخدم `OWNER` بنفس الصلاحيات وAudit identity منفصلة، مع منع تعطيل آخر Owner نشط.
 
 Cancel يحتاج actor وtimestamp وسببًا إلزاميًا. لا يتاح الوقت إلا بعد نجاح الإلغاء. `NO_SHOW` غير تلقائي؛ بعد مهلة 30 دقيقة يمكن لمستخدم مصرح له وضعه، وأي تصحيح لاحق يجب أن يكون audited. تعديل الموعد يحتفظ بالتاريخ، ولا يُستبدل موعد قديم بصمت.
 

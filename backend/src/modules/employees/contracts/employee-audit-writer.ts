@@ -15,4 +15,6 @@ export interface EmployeeAuditEvent {
 export interface EmployeeAuditWriter {
   record(event: EmployeeAuditEvent): Promise<void>;
   recordAccountCreated(clinicId: string, actorUserId: string, userId: string): Promise<void>;
+  recordAccountDisabled(clinicId: string, actorUserId: string, userId: string): Promise<void>;
+  recordDoctorArchived(clinicId: string, actorUserId: string, doctorProfileId: string): Promise<void>;
 }

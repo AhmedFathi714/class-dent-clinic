@@ -91,12 +91,12 @@ async function main() {
     frontend = start('npm', ['exec', '--', 'vite', '--host', '127.0.0.1', '--port', String(webPort)], { cwd: frontendRoot, env: { ...fixtureEnvironment, VITE_API_PROXY_TARGET: `http://127.0.0.1:${apiPort}` } })
     const initialNow = '2026-10-15T09:00:00.000Z'
     backend = start('npm', ['exec', '--', 'tsx', 'src/server.ts'], { cwd: backendRoot, env: { ...fixtureEnvironment, TEST_NOW_ISO: initialNow } })
-    await Promise.all([waitFor(`http://127.0.0.1:${apiPort}/api/health`), waitFor(`http://127.0.0.1:${webPort}/login`)])
+    await Promise.all([waitFor(`http://127.0.0.1:${apiPort}/api/health/ready`), waitFor(`http://127.0.0.1:${webPort}/login`)])
     await runPlaywright({ ...fixtureEnvironment, FULLSTACK_PHASE: 'INITIAL', FULLSTACK_NOW_ISO: initialNow })
     await stop(backend); backend = undefined
     const dueDateNow = '2026-11-30T09:00:00.000Z'
     backend = start('npm', ['exec', '--', 'tsx', 'src/server.ts'], { cwd: backendRoot, env: { ...fixtureEnvironment, TEST_NOW_ISO: dueDateNow } })
-    await waitFor(`http://127.0.0.1:${apiPort}/api/health`)
+    await waitFor(`http://127.0.0.1:${apiPort}/api/health/ready`)
     await runPlaywright({ ...fixtureEnvironment, FULLSTACK_PHASE: 'DUE_DATE', FULLSTACK_NOW_ISO: dueDateNow })
     const [agreement] = await db('orthodontic_financial_agreements').where({ patient_id: fixture.patient05 })
     const obligationCount = Number((await db('orthodontic_agreement_obligations').where({ agreement_id: agreement.id }).count({ count: '*' }).first()).count)

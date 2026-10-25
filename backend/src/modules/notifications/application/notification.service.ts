@@ -5,7 +5,7 @@ import { KnexNotificationRepository } from "../infrastructure/knex-notification.
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const TARGETS = ["ALL", "ROLE", "BRANCH", "USER"] as const;
-const ROLES = ["OWNER", "RECEPTION", "CALL_CENTER", "DOCTOR"] as const;
+const ROLES = ["OWNER", "RECEPTION", "CALL_CENTER", "CONFIRMATION_AGENT", "DOCTOR"] as const;
 
 export class NotificationService {
   constructor(private readonly repository: KnexNotificationRepository, private readonly now = () => new Date()) {}

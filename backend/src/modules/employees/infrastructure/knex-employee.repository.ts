@@ -161,8 +161,14 @@ export class KnexEmployeeRepository implements EmployeeRepository {
   async deactivate(clinicId: string, employeeId: string, actorUserId: string, now: Date): Promise<EmployeeMutationResult | null> {
     const employee = await this.connection<EmployeeRow>("employees").where({ clinic_id: clinicId, id: employeeId }).forUpdate().first();
     if (!employee) return null;
-    if (employee.employment_status === "INACTIVE") return { blockedReason: "ALREADY_INACTIVE" };
+    const doctor = await this.connection("doctor_profiles").where({ clinic_id: clinicId, employee_id: employeeId }).forUpdate().first();
+    if (doctor && await this.hasFutureDoctorAppointments(clinicId, employeeId, now)) return { blockedReason: "FUTURE_APPOINTMENTS" };
+
+    let accountChanged = false;
     if (employee.user_id) {
+      const account = await this.connection("users").select("status").where({ id: employee.user_id, clinic_id: clinicId }).first();
+      const activeSession = await this.connection("auth_sessions").select("id").where({ user_id: employee.user_id }).whereNull("revoked_at").first();
+      accountChanged = account?.status !== "DISABLED" || Boolean(activeSession);
       const accountResult = await setAccountStatus(
         this.connection as Knex.Transaction,
         employee.user_id,
@@ -175,12 +181,27 @@ export class KnexEmployeeRepository implements EmployeeRepository {
         return { blockedReason: accountResult.blockedReason === "LAST_ACTIVE_OWNER" ? "LAST_ACTIVE_OWNER" : "VERSION_CONFLICT" };
       }
     }
-    const [updated] = await this.connection<EmployeeRow>("employees").where({ id: employeeId }).update({
-      employment_status: "INACTIVE",
-      updated_by: actorUserId,
-      version: employee.version + 1,
-    }).returning("*");
-    return { value: await this.hydrate(updated) };
+    const employeeChanged = employee.employment_status !== "INACTIVE";
+    const [updated] = employeeChanged
+      ? await this.connection<EmployeeRow>("employees").where({ clinic_id: clinicId, id: employeeId }).update({
+          employment_status: "INACTIVE",
+          updated_by: actorUserId,
+          version: employee.version + 1,
+        }).returning("*")
+      : [employee];
+    const doctorChanged = Boolean(doctor && doctor.status !== "INACTIVE");
+    if (doctorChanged) {
+      await this.connection("doctor_profiles").where({ clinic_id: clinicId, id: doctor.id }).update({ status: "INACTIVE" });
+    }
+    return {
+      value: await this.hydrate(updated),
+      changed: employeeChanged || doctorChanged || accountChanged,
+      employeeChanged,
+      doctorProfileId: doctor?.id,
+      doctorChanged,
+      userId: employee.user_id ?? undefined,
+      accountChanged,
+    };
   }
 
   async hasFutureDoctorAppointments(clinicId: string, employeeId: string, now: Date): Promise<boolean> {

@@ -5,6 +5,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { db } from "../../shared/database/knex";
 import { errorMiddleware } from "../../shared/middleware/error.middleware";
 import { notFoundMiddleware } from "../../shared/middleware/not-found.middleware";
+import { runWithRequestContext } from "../../shared/observability/request-context";
 import type { RequestAuthenticator } from "../../shared/middleware/auth.middleware";
 import { AccountAdminService } from "../auth/application/account-admin.service";
 import type { AuthContext } from "../auth/auth.types";
@@ -12,10 +13,13 @@ import type { EmailSender } from "../auth/contracts/email-sender";
 import type { OneTimeTokenService } from "../auth/contracts/one-time-token-service";
 import type { SecurityAuditEvent, SecurityAuditWriter } from "../auth/contracts/security-audit-writer";
 import { KnexAuthRepository } from "../auth/infrastructure/knex-auth.repository";
+import { KnexAccountProvisioner } from "../auth/infrastructure/knex-account-provisioner";
 import { EmployeeService } from "./application/employee.service";
 import { createEmployeeRouter } from "./employee.routes";
 import { KnexEmployeeRepository } from "./infrastructure/knex-employee.repository";
 import { KnexEmployeeUnitOfWork } from "./infrastructure/knex-employee-unit-of-work";
+import { PostgresEmployeeAuditWriter } from "./infrastructure/postgres-employee-audit-writer";
+import { KnexJourneyRepository } from "../journey/infrastructure/knex-journey.repository";
 
 const runDatabaseTests = process.env.RUN_DB_INTEGRATION === "true";
 const { assertSafeTestDatabase } = require("../../../scripts/test-database-guard") as { assertSafeTestDatabase: () => string };
@@ -97,6 +101,8 @@ describe.skipIf(!runDatabaseTests)("Employee PostgreSQL integration", () => {
       { id: ownerRole, clinic_id: clinicA, code: "OWNER", name: "Owner" },
       { id: receptionRole, clinic_id: clinicA, code: "RECEPTION", name: "Reception" },
     ]);
+    const canonicalPermissionIds = await db("permissions").where({ is_active: true }).pluck("id");
+    await db("role_permissions").insert(canonicalPermissionIds.map((permissionId) => ({ clinic_id: clinicA, role_id: ownerRole, permission_id: permissionId })));
     await db("users").insert({
       id: actorUserId,
       clinic_id: clinicA,
@@ -135,6 +141,7 @@ describe.skipIf(!runDatabaseTests)("Employee PostgreSQL integration", () => {
     await db("user_roles").where({ clinic_id: clinicA }).delete();
     await db("user_branches").where({ clinic_id: clinicA }).delete();
     await db("users").where({ clinic_id: clinicA }).delete();
+    await db("role_permissions").where({ clinic_id: clinicA }).delete();
     await db("roles").where({ clinic_id: clinicA }).delete();
     await db("branches").whereIn("clinic_id", [clinicA, clinicB]).delete();
     await db("clinics").whereIn("id", [clinicA, clinicB]).delete();
@@ -211,6 +218,8 @@ describe.skipIf(!runDatabaseTests)("Employee PostgreSQL integration", () => {
   it("keeps reads clinic scoped and never projects secrets or compensation", async () => {
     await expect(service.get({ ...ownerContext(), clinic: { id: clinicB, name: "Other" } }, createdEmployeeId))
       .rejects.toMatchObject({ statusCode: 404 });
+    await expect(service.deactivate({ ...ownerContext(), clinic: { id: clinicB, name: "Other" }, branches: [{ id: branchB, name: "Branch B" }] }, createdEmployeeId))
+      .rejects.toMatchObject({ statusCode: 404 });
     const employee = await service.get(ownerContext(), createdEmployeeId);
     expect(employee.account).toMatchObject({ id: createdUserId, username: "employee.101" });
     expect(JSON.stringify(employee)).not.toMatch(/password|token|salary/i);
@@ -253,9 +262,92 @@ describe.skipIf(!runDatabaseTests)("Employee PostgreSQL integration", () => {
     const doctorId = randomUUID(); const patientId = randomUUID(); const appointmentId = randomUUID();
     await db("doctor_profiles").insert({ id: doctorId, clinic_id: clinicA, employee_id: createdEmployeeId, status: "ACTIVE" });
     await db("patients").insert({ id: patientId, clinic_id: clinicA, file_number: `EMP-${patientId.slice(0,6)}`, full_name: "Employee Safety Fixture", phone: "01000000002", normalized_phone: "201000000002", status: "ACTIVE", created_by: actorUserId });
-    await db("appointments").insert({ id: appointmentId, clinic_id: clinicA, branch_id: branchA, patient_id: patientId, doctor_id: doctorId, planned_start_at: new Date("2030-01-01T10:00:00.000Z"), planned_end_at: new Date("2030-01-01T10:30:00.000Z"), planned_duration_minutes: 30, source: "RECEPTION", purpose: "CONSULTATION", idempotency_key: `employee-safety-${appointmentId}`, created_by: actorUserId });
+    await db("appointments").insert({ id: appointmentId, clinic_id: clinicA, branch_id: branchA, patient_id: patientId, doctor_id: doctorId, planned_start_at: new Date("2030-01-01T10:00:00.000Z"), planned_end_at: new Date("2030-01-01T10:30:00.000Z"), planned_duration_minutes: 30, source: "RECEPTION", purpose: "DENTAL_EXAM", idempotency_key: `employee-safety-${appointmentId}`, created_by: actorUserId });
     await expect(service.deactivate(ownerContext(), createdEmployeeId)).rejects.toMatchObject({ statusCode: 409, code: "EMPLOYEE_FUTURE_APPOINTMENTS" });
     await db("appointments").where({ id: appointmentId }).delete(); await db("patients").where({ id: patientId }).delete(); await db("doctor_profiles").where({ id: doctorId }).delete();
+  });
+
+  it("rolls back all archival state when its transactional audit cannot be written", async () => {
+    const doctorId = randomUUID();
+    const sessionId = randomUUID();
+    await db("users").where({ id: createdUserId }).update({ status: "ACTIVE" });
+    await db("doctor_profiles").insert({ id: doctorId, clinic_id: clinicA, employee_id: createdEmployeeId, status: "ACTIVE" });
+    await db("auth_sessions").insert({ id: sessionId, user_id: createdUserId, expires_at: new Date(Date.now() + 60_000), last_active_at: new Date() });
+    const failingService = new EmployeeService(repository, {
+      execute: (work) => db.transaction((trx) => {
+        class FailingDoctorAudit extends PostgresEmployeeAuditWriter {
+          async recordDoctorArchived(): Promise<void> { throw new Error("synthetic audit outage"); }
+        }
+        return work({ employees: new KnexEmployeeRepository(trx), accounts: new KnexAccountProvisioner(trx), audit: new FailingDoctorAudit(trx) });
+      }),
+    }, tokens, email, securityAudit);
+
+    await expect(failingService.deactivate(ownerContext(), createdEmployeeId)).rejects.toThrow("synthetic audit outage");
+    expect((await db("employees").select("employment_status").where({ id: createdEmployeeId }).first()).employment_status).toBe("ACTIVE");
+    expect((await db("users").select("status").where({ id: createdUserId }).first()).status).toBe("ACTIVE");
+    expect((await db("doctor_profiles").select("status").where({ id: doctorId }).first()).status).toBe("ACTIVE");
+    expect(await db("auth_sessions").where({ id: sessionId }).whereNull("revoked_at").first()).toBeTruthy();
+
+    await db("auth_sessions").where({ id: sessionId }).delete();
+    await db("doctor_profiles").where({ id: doctorId }).delete();
+    await db("users").where({ id: createdUserId }).update({ status: "DISABLED" });
+  });
+
+  it("archives a doctor atomically, preserves history, leaves unrelated doctors unchanged, and is idempotent", async () => {
+    const doctorId = randomUUID();
+    const other = await service.createWithAccount(ownerContext(), {
+      ...validInput("archive-other"),
+      fullName: "Unrelated Synthetic Doctor",
+      username: "doctor.archive.other",
+      email: "doctor.archive.other@example.invalid",
+    });
+    const otherDoctorId = randomUUID();
+    const patientId = randomUUID();
+    const historicalAppointmentId = randomUUID();
+    await db("doctor_profiles").insert([
+      { id: doctorId, clinic_id: clinicA, employee_id: createdEmployeeId, status: "ACTIVE" },
+      { id: otherDoctorId, clinic_id: clinicA, employee_id: other.employee.id, status: "ACTIVE" },
+    ]);
+    await db("patients").insert({ id: patientId, clinic_id: clinicA, file_number: `ARCH-${patientId.slice(0, 6)}`, full_name: "Archival History Fixture", phone: "01000000003", normalized_phone: "201000000003", status: "ACTIVE", created_by: actorUserId });
+    await db("appointments").insert({
+      id: historicalAppointmentId,
+      clinic_id: clinicA,
+      branch_id: branchA,
+      patient_id: patientId,
+      doctor_id: doctorId,
+      planned_start_at: new Date("2020-01-01T10:00:00.000Z"),
+      planned_end_at: new Date("2020-01-01T10:30:00.000Z"),
+      planned_duration_minutes: 30,
+      source: "RECEPTION",
+      purpose: "DENTAL_EXAM",
+      journey_state: "COMPLETED",
+      idempotency_key: `archive-history-${historicalAppointmentId}`,
+      created_by: actorUserId,
+    });
+    await db("auth_sessions").insert({ id: randomUUID(), user_id: createdUserId, expires_at: new Date(Date.now() + 60_000), last_active_at: new Date() });
+
+    const archivalRequestId = randomUUID();
+    const archived = await runWithRequestContext({ requestId: archivalRequestId }, () => service.deactivate(ownerContext(), createdEmployeeId));
+    expect(archived.employmentStatus).toBe("INACTIVE");
+    expect((await db("doctor_profiles").select("status").where({ id: doctorId }).first()).status).toBe("INACTIVE");
+    expect((await db("doctor_profiles").select("status").where({ id: otherDoctorId }).first()).status).toBe("ACTIVE");
+    expect(await new KnexJourneyRepository(db).lockBookableDoctor(clinicA, doctorId, branchA)).toBe(false);
+    expect(await new KnexJourneyRepository(db).lockBookableDoctor(clinicA, otherDoctorId, branchA)).toBe(true);
+    expect(await db("appointments").where({ id: historicalAppointmentId }).first()).toBeTruthy();
+    expect(await db("auth_sessions").where({ user_id: createdUserId }).whereNull("revoked_at").first()).toBeUndefined();
+    const doctorAudit = await db("audit_logs").where({ entity_id: doctorId, action: "DOCTOR_DEACTIVATED" }).first();
+    expect(doctorAudit).toBeTruthy();
+    expect(doctorAudit.metadata).toMatchObject({ requestId: archivalRequestId });
+    expect(await db("security_audit_events").where({ target_user_id: createdUserId, action: "ACCOUNT_DISABLED" }).first()).toBeTruthy();
+
+    const auditCount = Number((await db("audit_logs").whereIn("entity_id", [createdEmployeeId, doctorId]).count<{ count: string }[]>({ count: "id" }).first())?.count ?? 0);
+    const repeated = await service.deactivate(ownerContext(), createdEmployeeId);
+    expect(repeated.employmentStatus).toBe("INACTIVE");
+    expect(Number((await db("audit_logs").whereIn("entity_id", [createdEmployeeId, doctorId]).count<{ count: string }[]>({ count: "id" }).first())?.count ?? 0)).toBe(auditCount);
+
+    await db("appointments").where({ id: historicalAppointmentId }).delete();
+    await db("patients").where({ id: patientId }).delete();
+    await db("doctor_profiles").whereIn("id", [doctorId, otherDoctorId]).delete();
   });
 
   it("prevents Auth branch changes from exceeding employee work branches", async () => {
@@ -291,5 +383,44 @@ describe.skipIf(!runDatabaseTests)("Employee PostgreSQL integration", () => {
     expect(serialized).not.toContain("01099998888");
     expect(serialized).not.toContain("موظف اختبار محدث");
     expect(rows.map((row) => row.action)).toEqual(expect.arrayContaining(["EMPLOYEE_CREATED", "EMPLOYEE_UPDATED", "EMPLOYEE_DEACTIVATED", "EMPLOYEE_REACTIVATED"]));
+  });
+
+  it("serializes concurrent Owner archival and always preserves one active Owner", async () => {
+    const second = await service.createWithAccount(ownerContext(), {
+      ...validInput("second-owner"),
+      fullName: "Second Owner Fixture",
+      username: "owner.second.fixture",
+      email: "owner.second.fixture@example.invalid",
+      roleIds: [ownerRole],
+    });
+    await db("users").where({ id: second.account.id }).update({ status: "ACTIVE", password_hash: "synthetic-test-hash" });
+    const secondContext: AuthContext = {
+      ...ownerContext(),
+      user: { ...ownerContext().user, id: second.account.id, username: "owner.second.fixture", email: "owner.second.fixture@example.invalid", name: "Second Owner Fixture" },
+    };
+    const authRepository = new KnexAuthRepository();
+    const [firstOwnerAuth, secondOwnerAuth, canonicalPermissions] = await Promise.all([
+      authRepository.getAuthContext(actorUserId),
+      authRepository.getAuthContext(second.account.id),
+      db("permissions").where({ is_active: true }).orderBy("code").pluck("code"),
+    ]);
+    expect(firstOwnerAuth?.permissions).toEqual(canonicalPermissions);
+    expect(secondOwnerAuth?.permissions).toEqual(canonicalPermissions);
+    expect(secondOwnerAuth?.permissions).toEqual(firstOwnerAuth?.permissions);
+
+    const outcomes = await Promise.allSettled([
+      service.deactivate(secondContext, actorEmployeeId),
+      service.deactivate(ownerContext(), second.employee.id),
+    ]);
+    expect(outcomes.filter((result) => result.status === "fulfilled")).toHaveLength(1);
+    expect(outcomes.filter((result) => result.status === "rejected")).toHaveLength(1);
+    expect(outcomes.find((result) => result.status === "rejected")).toMatchObject({ reason: { code: "EMPLOYEE_LAST_OWNER_PROTECTED" } });
+    const activeOwners = await db("users as account")
+      .join("user_roles", "user_roles.user_id", "account.id")
+      .join("roles", "roles.id", "user_roles.role_id")
+      .where({ "account.clinic_id": clinicA, "account.status": "ACTIVE", "roles.code": "OWNER" })
+      .countDistinct<{ count: string }[]>("account.id as count")
+      .first();
+    expect(Number(activeOwners?.count)).toBe(1);
   });
 });

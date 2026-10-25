@@ -4,7 +4,47 @@ import type { AuthContext } from "../../auth/auth.types";
 import { JourneyService } from "./journey.service";
 
 describe("JourneyService contact separation", () => {
-  it("keeps the idempotent contact attempt when appointment disposition fails", async () => {
+  it("requires a Confirmation Agent contact attempt to reference an appointment before any write", async () => {
+    const context = contextWith(["contact_attempts.create"], ["CONFIRMATION_AGENT"]);
+    const repository: any = {
+      employeeIdForUser: vi.fn(),
+      transaction: vi.fn(),
+      createContactAttempt: vi.fn(),
+    };
+    const service = new JourneyService(repository as never, {} as never);
+
+    await expect(service.recordPatientContactAttempt(context, randomUUID(), {
+      attemptId: randomUUID(),
+      channel: "CALL",
+      result: "CONTACTED",
+    })).rejects.toMatchObject({ code: "JOURNEY_INVALID_INPUT", details: { field: "appointmentId" } });
+
+    expect(repository.employeeIdForUser).not.toHaveBeenCalled();
+    expect(repository.transaction).not.toHaveBeenCalled();
+    expect(repository.createContactAttempt).not.toHaveBeenCalled();
+  });
+
+  it("preserves an authorized Call Center patient-level contact workflow for a multi-role user", async () => {
+    const context = contextWith(["contact_attempts.create"], ["CALL_CENTER", "CONFIRMATION_AGENT"]);
+    const patientId = randomUUID();
+    const attemptId = randomUUID();
+    const repository: any = {
+      employeeIdForUser: vi.fn().mockResolvedValue(randomUUID()),
+      transaction: async (work: (repo: typeof repository) => Promise<unknown>) => work(repository),
+      contactAttempt: vi.fn().mockResolvedValue(undefined),
+      patientExists: vi.fn().mockResolvedValue(true),
+      createContactAttempt: vi.fn(async (input: Record<string, unknown>) => input),
+    };
+    const service = new JourneyService(repository as never, {} as never);
+
+    await expect(service.recordPatientContactAttempt(context, patientId, {
+      attemptId,
+      channel: "CALL",
+      result: "CONTACTED",
+    })).resolves.toMatchObject({ id: attemptId, patient_id: patientId, appointment_id: null });
+  });
+
+  it("rolls back the contact attempt when appointment disposition fails", async () => {
     const clinicId = randomUUID();
     const branchId = randomUUID();
     const patientId = randomUUID();
@@ -13,7 +53,16 @@ describe("JourneyService contact separation", () => {
     const attempts = new Map<string, Record<string, unknown>>();
     const repository: any = {
       employeeIdForUser: vi.fn().mockResolvedValue(randomUUID()),
-      transaction: async (work: (repo: typeof repository) => Promise<unknown>) => work(repository),
+      transaction: async (work: (repo: typeof repository) => Promise<unknown>) => {
+        const snapshot = new Map(attempts);
+        try {
+          return await work(repository);
+        } catch (error) {
+          attempts.clear();
+          for (const [key, value] of snapshot) attempts.set(key, value);
+          throw error;
+        }
+      },
       patientExists: vi.fn().mockResolvedValue(true),
       lockAppointment: vi.fn().mockResolvedValue({ patient_id: patientId, branch_id: branchId }),
       contactAttempt: vi.fn(async (_clinicId: string, id: string) => attempts.get(id)),
@@ -36,11 +85,11 @@ describe("JourneyService contact separation", () => {
     };
     const input = { attemptId, appointmentId, channel: "CALL", result: "CONTACTED", appointmentDisposition: "CONFIRMED" };
 
-    await expect(service.recordPatientContactAttempt(context, patientId, input)).rejects.toMatchObject({ code: "CONTACT_ATTEMPT_SAVED_DISPOSITION_FAILED" });
-    await expect(service.recordPatientContactAttempt(context, patientId, input)).rejects.toMatchObject({ code: "CONTACT_ATTEMPT_SAVED_DISPOSITION_FAILED" });
+    await expect(service.recordPatientContactAttempt(context, patientId, input)).rejects.toThrow("simulated projection failure");
+    await expect(service.recordPatientContactAttempt(context, patientId, input)).rejects.toThrow("simulated projection failure");
 
-    expect(attempts).toHaveLength(1);
-    expect(repository.createContactAttempt).toHaveBeenCalledTimes(1);
+    expect(attempts).toHaveLength(0);
+    expect(repository.createContactAttempt).toHaveBeenCalledTimes(2);
   });
 });
 

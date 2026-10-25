@@ -306,6 +306,14 @@ async function verifyFreshDatabase() {
     await verificationDb("employee_branches").where({ employee_id: backfilledEmployee.id }).delete();
     await verificationDb("employees").where({ id: backfilledEmployee.id }).delete();
     await verificationDb("user_branches").where({ user_id: backfillUserId }).delete();
+    const backfillRoleIds = await verificationDb("roles")
+      .where({ clinic_id: backfillClinicId })
+      .pluck("id");
+    if (backfillRoleIds.length) {
+      await verificationDb("role_permissions").whereIn("role_id", backfillRoleIds).delete();
+      await verificationDb("user_roles").whereIn("role_id", backfillRoleIds).delete();
+      await verificationDb("roles").whereIn("id", backfillRoleIds).delete();
+    }
     await verificationDb("users").where({ id: backfillUserId }).delete();
     await verificationDb("expense_categories").where({ clinic_id: backfillClinicId }).delete();
     await verificationDb("services").where({ clinic_id: backfillClinicId }).delete();
@@ -375,6 +383,34 @@ async function verifyFreshDatabase() {
       throw new Error("Development seed did not produce the approved initial Doctor schedules");
     }
 
+    const [{ orphanRoles }] = await verificationDb.raw(`
+      SELECT count(*)::int AS "orphanRoles"
+      FROM roles AS role
+      LEFT JOIN role_permissions AS grant_row ON grant_row.role_id = role.id
+      WHERE grant_row.role_id IS NULL
+    `).then((result) => result.rows);
+    const [{ orphanPermissions }] = await verificationDb.raw(`
+      SELECT count(*)::int AS "orphanPermissions"
+      FROM permissions AS permission
+      LEFT JOIN role_permissions AS grant_row ON grant_row.permission_id = permission.id
+      WHERE permission.is_active = true AND grant_row.permission_id IS NULL
+    `).then((result) => result.rows);
+    const [{ ownerGrantGaps }] = await verificationDb.raw(`
+      SELECT count(*)::int AS "ownerGrantGaps"
+      FROM roles AS owner_role
+      CROSS JOIN permissions AS permission
+      LEFT JOIN role_permissions AS grant_row
+        ON grant_row.role_id = owner_role.id
+       AND grant_row.permission_id = permission.id
+      WHERE owner_role.code = 'OWNER'
+        AND owner_role.is_active = true
+        AND permission.is_active = true
+        AND grant_row.role_id IS NULL
+    `).then((result) => result.rows);
+    if (orphanRoles !== 0 || orphanPermissions !== 0 || ownerGrantGaps !== 0) {
+      throw new Error(`Seed authorization catalog is incomplete: orphan roles=${orphanRoles}, orphan permissions=${orphanPermissions}, Owner grant gaps=${ownerGrantGaps}`);
+    }
+
     const rows = await verificationDb("information_schema.tables")
       .select("table_name")
       .where({ table_schema: "public" })
@@ -414,7 +450,7 @@ async function verifyFreshDatabase() {
       await runDatabaseTests(databaseName);
     }
 
-    console.log(`Fresh database verification passed: ${requiredTables.length} required tables, ${migrationRows.length} migrations through ${migrationRows.at(-1).name}, Employee backfill, and seed.`);
+    console.log(`Fresh database verification passed: ${requiredTables.length} required tables, ${migrationRows.length} migrations through ${migrationRows.at(-1).name}, Employee backfill, repeatable seed, and complete role/permission grants.`);
   } finally {
     if (currentDb) await currentDb.destroy();
     if (verificationDb) await verificationDb.destroy();

@@ -6,7 +6,7 @@ describe("errorMiddleware", () => {
   it("returns a safe 413 response for body-parser payload limits", async () => {
     const json = vi.fn();
     const status = vi.fn(() => ({ json })) as unknown as Response["status"];
-    const response = { status } as unknown as Response;
+    const response = { status, locals: {} } as unknown as Response;
 
     errorMiddleware(
       { type: "entity.too.large", status: 413 },
@@ -21,6 +21,7 @@ describe("errorMiddleware", () => {
       error: {
         code: "REQUEST_PAYLOAD_TOO_LARGE",
         message: "Request payload exceeds the configured limit",
+        category: "HUMAN_INPUT_ERROR",
       },
     });
   });

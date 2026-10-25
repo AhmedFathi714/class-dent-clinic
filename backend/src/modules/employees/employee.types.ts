@@ -59,5 +59,13 @@ export interface EmployeeProvisioningInput {
 }
 
 export type EmployeeMutationResult =
-  | { value: Employee }
-  | { blockedReason: "LAST_ACTIVE_OWNER" | "VERSION_CONFLICT" | "ALREADY_ACTIVE" | "ALREADY_INACTIVE" };
+  | {
+      value: Employee;
+      changed?: boolean;
+      employeeChanged?: boolean;
+      doctorProfileId?: string;
+      doctorChanged?: boolean;
+      userId?: string;
+      accountChanged?: boolean;
+    }
+  | { blockedReason: "LAST_ACTIVE_OWNER" | "VERSION_CONFLICT" | "ALREADY_ACTIVE" | "ALREADY_INACTIVE" | "FUTURE_APPOINTMENTS" };

@@ -1,4 +1,4 @@
-export const ROLES = ['OWNER', 'RECEPTION', 'CALL_CENTER', 'DOCTOR'] as const
+export const ROLES = ['OWNER', 'RECEPTION', 'CALL_CENTER', 'CONFIRMATION_AGENT', 'DOCTOR'] as const
 
 export type UserRole = (typeof ROLES)[number]
 export type UserStatus = 'INVITED' | 'ACTIVE' | 'LOCKED' | 'DISABLED'
@@ -15,6 +15,7 @@ export const PERMISSIONS = [
   'appointments.create',
   'appointments.reschedule',
   'appointments.cancel',
+  'appointments.outcome.correct',
   'appointments.check_in',
   'appointments.mark_waiting',
   'appointments.mark_no_show',

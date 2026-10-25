@@ -53,17 +53,105 @@ test('General Dentistry stays connected from Call Center booking through reports
   expect(patient.fileNumber).toBeNull()
   expect(patient).toMatchObject({ fullName: 'مريض أسنان عام صناعي معزول', phone: '01009999123' })
 
-  const availability = await api(request, callCenter, 'get', `/api/appointments/nearest-availability?fromDate=${fixture.businessDate}&doctorId=${fixture.doctor.id}&branchId=${fixture.branch.id}&purpose=DENTAL_EXAM&lookahead=30`)
-  const slot = availability.slots[0]
-  expect(slot).toBeTruthy()
-  const startsLocal = new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Cairo', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).formatToParts(new Date(slot.start)).reduce((parts: Record<string,string>, part) => ({ ...parts, [part.type]: part.value }), {})
-  const local = `${startsLocal.year}-${startsLocal.month}-${startsLocal.day}T${startsLocal.hour}:${startsLocal.minute}`
-  const bookingInput = { branchId: fixture.branch.id, patientId: patient.id, doctorId: fixture.doctor.id, startsLocal: local, source: 'CALL_CENTER', purpose: 'DENTAL_EXAM', patientAgreed: true, idempotencyKey: 'isolated-general-first-exam-booking' }
-  const [booked, duplicateBooking] = await Promise.all([
-    api(request, callCenter, 'post', '/api/appointments', bookingInput),
-    api(request, callCenter, 'post', '/api/appointments', bookingInput),
-  ])
+  await browserLogin(page, 'callcenter', teamPassword)
+  await page.goto('/call-center/booking')
+  await page.getByPlaceholder('رقم الهاتف، الاسم أو رقم الملف').fill(patient.phone)
+  await page.getByRole('button', { name: new RegExp(patient.fullName) }).click()
+  await page.getByLabel('تفضيل الطبيب').selectOption(fixture.doctor.id)
+  const nearestAvailability = page.locator('section').filter({
+    has: page.getByRole('heading', { name: 'أقرب المواعيد المتاحة' }),
+  })
+  const firstAvailableSlot = nearestAvailability.locator('button').first()
+  await expect(firstAvailableSlot).toBeVisible()
+  await firstAvailableSlot.click()
+  const bookingRequest = page.waitForRequest((candidate) =>
+    candidate.method() === 'POST' && candidate.url().endsWith('/api/appointments'),
+  )
+  const bookingResponse = page.waitForResponse((candidate) =>
+    candidate.request().method() === 'POST' && candidate.url().endsWith('/api/appointments'),
+  )
+  await page.getByRole('button', { name: 'تأكيد الحجز' }).click()
+  const submittedBooking = await bookingRequest
+  const submittedResponse = await bookingResponse
+  expect(submittedResponse.ok(), await submittedResponse.text()).toBeTruthy()
+  const bookingInput = submittedBooking.postDataJSON()
+  const booked = (await submittedResponse.json()).data
+  const duplicateBooking = await api(request, callCenter, 'post', '/api/appointments', bookingInput)
   expect(duplicateBooking.id).toBe(booked.id)
+
+  const availability = await api(request, callCenter, 'get', `/api/appointments/nearest-availability?fromDate=${fixture.businessDate}&doctorId=${fixture.doctor.id}&branchId=${fixture.branch.id}&purpose=DENTAL_EXAM&lookahead=30`)
+  const slot = { start: booked.plannedStartAt, end: booked.plannedEndAt }
+  const cancellationRegistration = await api(request, callCenter, 'post', '/api/patients', { fullName: 'مريض طلب إلغاء صناعي معزول', phone: '01009999126' })
+  const cancellationSlot = availability.slots.find((candidate: any) => candidate.start !== booked.plannedStartAt)
+  expect(cancellationSlot).toBeTruthy()
+  const cancellationStartsLocal = new Date(cancellationSlot.start).toLocaleString('sv-SE', { timeZone: 'Africa/Cairo' }).replace(' ', 'T').slice(0, 16)
+  const cancellationBooking = await api(request, callCenter, 'post', '/api/appointments', {
+    ...bookingInput,
+    patientId: cancellationRegistration.patient.id,
+    startsLocal: cancellationStartsLocal,
+    idempotencyKey: 'confirmation-agent-cancellation-browser',
+  })
+
+  await browserLogin(page, 'confirmation', teamPassword)
+  await expect(page).toHaveURL(/\/call-center\/confirmations/)
+  const confirmationRow = page.locator('article').filter({ hasText: patient.fullName })
+  await expect(confirmationRow).toBeVisible()
+  await expect(confirmationRow.getByRole('link', { name: patient.fullName })).toHaveCount(0)
+  await expect(confirmationRow).not.toContainText('150')
+  await confirmationRow.getByRole('button', { name: 'سجل نتيجة التواصل' }).click()
+  const contactDialog = page.getByRole('dialog')
+  await contactDialog.getByLabel('نتيجة محاولة التواصل').selectOption('CONTACTED')
+  await contactDialog.getByLabel('قرار الموعد').selectOption('CONFIRMED')
+  const confirmedResponse = page.waitForResponse((response) =>
+    response.request().method() === 'POST' && response.url().endsWith(`/api/patients/${patient.id}/contact-attempts`),
+  )
+  await contactDialog.getByRole('button', { name: 'حفظ المحاولة' }).click()
+  expect((await confirmedResponse).ok()).toBeTruthy()
+  await expect(contactDialog).toHaveCount(0)
+  await expect(confirmationRow).toHaveCount(0)
+
+  const confirmationToken = await login(request, 'confirmation', teamPassword)
+  const confirmationIdentity = await api(request, confirmationToken, 'get', '/api/auth/me')
+  expect(confirmationIdentity.roles).toEqual(['CONFIRMATION_AGENT'])
+  const confirmationAppointments = await api(request, confirmationToken, 'get', `/api/appointments?date=${fixture.businessDate}`)
+  expect(confirmationAppointments.items.find((item: any) => item.id === booked.id)).toMatchObject({
+    communicationStatus: 'CONFIRMED_BY_PATIENT',
+    confirmationQueueBucket: 'NONE',
+  })
+  const deniedCreate = await request.post('/api/appointments', {
+    headers: { Authorization: `Bearer ${confirmationToken}` },
+    data: { ...bookingInput, idempotencyKey: 'confirmation-agent-must-not-create' },
+  })
+  expect(deniedCreate.status()).toBe(403)
+
+  await page.reload()
+  const cancellationRow = page.locator('article').filter({ hasText: cancellationRegistration.patient.fullName })
+  await expect(cancellationRow).toBeVisible()
+  await cancellationRow.getByRole('button', { name: 'سجل نتيجة التواصل' }).click()
+  const cancellationContactDialog = page.getByRole('dialog')
+  await cancellationContactDialog.getByLabel('نتيجة محاولة التواصل').selectOption('CONTACTED')
+  await cancellationContactDialog.getByLabel('قرار الموعد').selectOption('CANCEL_REQUESTED')
+  await cancellationContactDialog.getByLabel(/ملاحظة/).fill('طلب المريض الإلغاء في اختبار معزول')
+  await clickAndCapture(
+    page,
+    (response) => response.request().method() === 'POST' && response.url().endsWith(`/api/patients/${cancellationRegistration.patient.id}/contact-attempts`),
+    () => cancellationContactDialog.getByRole('button', { name: 'حفظ المحاولة' }).click(),
+  )
+  await cancellationRow.getByRole('button', { name: 'المزيد' }).click()
+  await cancellationRow.getByRole('button', { name: 'إلغاء الموعد' }).click()
+  await page.getByLabel('سبب الإلغاء').fill('طلب المريض الإلغاء صراحةً')
+  const cancelledByAgent = await clickAndCapture(
+    page,
+    (response) => response.request().method() === 'POST' && response.url().endsWith(`/api/appointments/${cancellationBooking.id}/cancel`),
+    () => page.getByRole('button', { name: 'تأكيد الإلغاء' }).click(),
+  )
+  expect(cancelledByAgent).toMatchObject({ id: cancellationBooking.id, outcome: 'CANCELLED' })
+  await expect(cancellationRow).toHaveCount(0)
+  const deniedCorrection = await request.post(`/api/appointments/${cancellationBooking.id}/correct-outcome`, {
+    headers: { Authorization: `Bearer ${confirmationToken}` },
+    data: { expectedVersion: cancelledByAgent.version, reason: 'Agent cannot restore cancellation' },
+  })
+  expect(deniedCorrection.status()).toBe(403)
 
   const invalidSchedule = await request.post('/api/appointments', { headers: { Authorization: `Bearer ${callCenter}` }, data: { ...bookingInput, startsLocal: `${fixture.businessDate}T23:59`, idempotencyKey: 'isolated-invalid-schedule' } })
   expect(invalidSchedule.status()).toBe(409)
@@ -103,7 +191,7 @@ test('General Dentistry stays connected from Call Center booking through reports
   await api(request, reception, 'post', `/api/appointments/${booked.id}/waiting`, { expectedVersion: arrived.version })
   const occupancyRegistration = await api(request, callCenter, 'post', '/api/patients', { fullName: 'مريض انتظار متزامن صناعي', phone: '01009999125' })
   const occupancyPatient = occupancyRegistration.patient
-  const occupancySlot = availability.slots.find((candidate: any) => new Date(candidate.start).getTime() >= new Date(slot.end).getTime())
+  const occupancySlot = availability.slots.find((candidate: any) => candidate.start !== cancellationSlot.start && new Date(candidate.start).getTime() >= new Date(slot.end).getTime())
   expect(occupancySlot).toBeTruthy()
   const occupancyBooking = await api(request, callCenter, 'post', '/api/appointments', { ...bookingInput, patientId: occupancyPatient.id, startsLocal: (() => { const parts = new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Cairo', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).formatToParts(new Date(occupancySlot.start)); const value = Object.fromEntries(parts.map((part) => [part.type, part.value])); return `${value.year}-${value.month}-${value.day}T${value.hour}:${value.minute}` })(), idempotencyKey: 'isolated-general-second-waiting' })
   const occupancyIntake = await api(request, reception, 'post', `/api/patients/${occupancyPatient.id}/health-intakes`, { appointmentId: occupancyBooking.id, complaint: 'بيانات صناعية لاختبار إشغال الطبيب', changeStatus: 'FIRST_VISIT', questionnaire: {} })
@@ -247,6 +335,13 @@ test('General Dentistry stays connected from Call Center booking through reports
   expect(Number(daily.paymentMethods.CARD ?? 0)).toBeGreaterThanOrEqual(1371)
   const report = await api(request, owner, 'get', `/api/reports/overview?from=${fixture.businessDate}&to=${fixture.businessDate}`)
   expect(Number(report.financeEvents.moneyReceived)).toBeGreaterThanOrEqual(1371)
+  expect(Number(report.callCenter.attempts.CONTACTED ?? 0)).toBeGreaterThanOrEqual(1)
+  expect(report.callCenter.employees.some((employee: any) => employee.employeeName === 'وكيل تأكيد تجريبي' && Number(employee.confirmed) >= 1)).toBe(true)
+  await browserLogin(page, 'owner', ownerPassword)
+  await page.goto(`/reports?from=${fixture.businessDate}&to=${fixture.businessDate}`)
+  await expect(page.getByRole('heading', { name: 'التقارير' })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'فلوس استُلمت خلال الفترة — عرض التفاصيل' })).toBeVisible()
+  await expect(page.getByText(`${Number(report.financeEvents.moneyReceived).toFixed(2)} ج.م`, { exact: true })).toBeVisible()
 
   const paymentAllocation = account.payments[0].allocations.find((row: any) => row.chargeId === charge.id)
   expect(paymentAllocation).toBeTruthy()

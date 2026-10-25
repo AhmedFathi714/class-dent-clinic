@@ -4,7 +4,7 @@
 
 Approved mandatory V1 requirement. This document overlays the existing 16 implementation prompts and four independent QA gates; it does not create a separate project or change their product priority.
 
-Prompt 00 is specification and source audit only. No collector, vendor account, production agent, telemetry SDK, alert, subscription, database migration, or deployment is authorized by this document. Prompt 01 must not start until Owner review.
+Prompt 00 and the OBS-001 architecture were approved. Prompt 01 implements the vendor-neutral application foundation only; no collector, vendor account, production agent, paid telemetry SDK, alert subscription, database migration, or deployment is authorized by this document.
 
 ## Outcomes
 
@@ -36,13 +36,10 @@ Technical telemetry is diagnostic and may be sampled or expire. It is never the 
 
 ### Missing or insufficient capability
 
-- No Request ID / Correlation ID middleware, response header, AsyncLocal request context, or correlation across logs and business audit.
-- No HTTP access log, duration histogram, request/failure counter, route-template normalization, or outcome classification.
-- Production logger use is currently limited mainly to startup and unexpected errors. Expected failures and successful operations have no technical trace contract.
-- Unexpected error logs have method and raw `req.path`, but no request/release/route-template context. Redaction cannot protect arbitrary future objects if a developer logs a request body or rich domain object.
-- No metrics registry/export endpoint, OpenTelemetry SDK/Collector, Prometheus-compatible metrics, traces, or dashboards.
-- No Knex pool metrics, database error counter, SQLSTATE classification, transaction timing, or slow-query detector. Raw SQL/bindings must not be logged when this is added.
-- Readiness checks database connectivity only; a failure is not logged or counted, and there is no dependency-specific status or alert.
+- Prompt 01 now provides UUID request correlation, `AsyncLocalStorage`, safe response propagation, structured completion logs and the four bounded outcomes.
+- Prompt 01 now provides an in-process Prometheus-compatible metrics registry and protected internal scrape route. It has no external collector or vendor dependency.
+- Knex pool gauges, safe operation-class timing, database error class and configurable slow-query metrics are present; SQL text, bindings and rows are excluded.
+- Readiness publishes release identity and updates a database availability metric. External alerting remains Prompt 15 scope.
 - No Sentry/equivalent error tracking, release artifact binding, frontend error monitoring, source maps, or regression alert.
 - No host CPU/RAM/disk monitoring, PostgreSQL capacity/connection/replication monitoring, or disk-exhaustion alert.
 - No external uptime monitor able to detect that both the application and its own host are down.
@@ -52,7 +49,7 @@ Technical telemetry is diagnostic and may be sampled or expire. It is never the 
 - Business audit writers are distributed across modules. Coverage is broad, but same-transaction atomicity and metadata safety are not centrally enforced for every command.
 - `audit.view` is not a generic Owner activity viewer; current product documentation explicitly limits the exposed projection.
 - No documented SLOs, alert thresholds, escalation owner, acknowledgement target, incident severity model, retention policy, or incident runbook.
-- The current large untracked worktree remains non-reproducible from Git. Monitoring cannot prove release identity until Prompt 00 source recovery is complete.
+- Prompt 00 established the reproducible Git baseline at `154222398ec51c2bf3bbb35ca242e98c48e71ecc`; Prompt 01 changes remain uncommitted pending review.
 
 ## Canonical event classification
 
@@ -286,6 +283,6 @@ Current pricing references: [Grafana Cloud pricing](https://grafana.com/pricing/
 - Deploying monitoring before source reproducibility prevents reliable release attribution and incident rollback.
 - A generic raw audit viewer can expose cross-branch financial or clinical metadata even when the underlying feature permission is denied.
 
-## Prompt 00 decision
+## Current decision
 
-**SPECIFIED — PENDING OWNER REVIEW. Prompt 01 has not started.**
+**PROMPT 00 VERIFIED. Prompt 01 vendor-neutral foundation implemented locally and pending independent review. No external monitoring or deployment has started.**

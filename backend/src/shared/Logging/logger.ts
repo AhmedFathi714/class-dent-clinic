@@ -1,5 +1,7 @@
 import "dotenv/config";
 import pino from "pino";
+import { applicationVersion } from "../observability/release";
+import { currentRequestContext } from "../observability/request-context";
 
 const nodeEnv = process.env.NODE_ENV ?? "development";
 
@@ -21,6 +23,17 @@ export const logger = pino({
   level: getLogLevel(),
 
   timestamp: pino.stdTimeFunctions.isoTime,
+
+  base: {
+    service: "class-dent-api",
+    environment: process.env.CLASS_DENT_ENVIRONMENT ?? nodeEnv,
+    release: applicationVersion,
+  },
+
+  mixin() {
+    const context = currentRequestContext();
+    return context ? { requestId: context.requestId } : {};
+  },
 
   redact: {
     paths: [
@@ -60,6 +73,9 @@ export const logger = pino({
 
       "req.headers.authorization",
       "req.headers.cookie",
+      "*.headers",
+      "req.body",
+      "res.body",
     ],
     censor: "[REDACTED]",
   },

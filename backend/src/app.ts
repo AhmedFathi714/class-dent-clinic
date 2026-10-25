@@ -43,15 +43,19 @@ import { createPatientLinkModule } from "./modules/patient-links/patient-link.fa
 import { createPatientLinkRouter } from "./modules/patient-links/patient-link.routes";
 import { createTreatmentBillingRouter } from "./modules/finance/treatment-billing/treatment-billing.routes";
 import { createClinicAccessMiddleware } from "./shared/middleware/clinic-access.middleware";
+import { requestObservabilityMiddleware } from "./shared/middleware/request-observability.middleware";
+import metricsRouter from "./modules/health/metrics.routes";
 
 const app = express();
 const journeyModule = createJourneyModule();
 
 if (process.env.TRUST_PROXY === "true") app.set("trust proxy", 1);
 
+app.use(requestObservabilityMiddleware);
 app.use(express.json());
 
 app.use("/api/health", healthRouter);
+app.use("/api/internal", createClinicAccessMiddleware(), metricsRouter);
 app.use("/api", createClinicAccessMiddleware());
 app.use("/api/auth", authRouter);
 app.use("/api/finance", createFinanceRouter(authModule.authService, createFinanceModule()));

@@ -142,7 +142,7 @@ async function main() {
     const browserEnvironment = { ...environment, FULLSTACK_FIXTURE: JSON.stringify(fixture) }
     frontend = start('npm', ['exec', '--', 'vite', '--host', '127.0.0.1', '--port', String(webPort)], { cwd: frontendRoot, env: { ...browserEnvironment, VITE_API_PROXY_TARGET: `http://127.0.0.1:${apiPort}`, VITE_ENVIRONMENT_LABEL: 'بيئة اختبار معزولة — بيانات صناعية' } })
     backend = start('npm', ['exec', '--', 'tsx', 'src/server.ts'], { cwd: backendRoot, env: browserEnvironment })
-    await Promise.all([waitFor(`http://127.0.0.1:${apiPort}/api/health`), waitFor(`http://127.0.0.1:${webPort}/login`)])
+    await Promise.all([waitFor(`http://127.0.0.1:${apiPort}/api/health/ready`), waitFor(`http://127.0.0.1:${webPort}/login`)])
     await run('npm', ['exec', '--', 'playwright', 'test', '--config=playwright.lifecycle.config.ts'], { cwd: frontendRoot, env: browserEnvironment })
     const generalResult = JSON.parse(fs.readFileSync(generalResultFile, 'utf8'))
     await reconcile(db, fixture, generalResult)

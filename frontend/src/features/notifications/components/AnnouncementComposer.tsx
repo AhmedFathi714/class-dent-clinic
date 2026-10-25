@@ -7,7 +7,7 @@ import { employeeApi } from '../../team/api/teamApi'
 import { notificationApi } from '../api/notificationApi'
 import { showSuccess } from '../../../shared/lib/notifications'
 
-const roleOptions = [{id:'OWNER',label:'المالك'},{id:'DOCTOR',label:'الأطباء'},{id:'RECEPTION',label:'الاستقبال'},{id:'CALL_CENTER',label:'الكول سنتر'}]
+const roleOptions = [{id:'OWNER',label:'المالك'},{id:'DOCTOR',label:'الأطباء'},{id:'RECEPTION',label:'الاستقبال'},{id:'CALL_CENTER',label:'الكول سنتر'},{id:'CONFIRMATION_AGENT',label:'تأكيد المواعيد'}]
 const toggle = (values:string[], value:string) => values.includes(value) ? values.filter(item=>item!==value) : [...values,value]
 
 export function AnnouncementComposer(){

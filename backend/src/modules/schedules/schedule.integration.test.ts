@@ -161,15 +161,15 @@ describe.skipIf(!enabled)("Doctor Schedule PostgreSQL integration", () => {
     expect((await service.getSchedule(own, doctorId, "2026-10-12")).doctor.id).toBe(doctorId);
     const notOwn = { ...own, user: { ...own.user, id: randomUUID() } };
     await expect(service.getSchedule(notOwn, doctorId, "2026-10-12")).rejects.toMatchObject({ statusCode: 403 });
-    class Auth implements RequestAuthenticator { async authenticateRequest(token: string) { return { context: token === "admin" ? { ...context(["doctor_schedules.view"]), roles: ["ADMIN"] } : context(token === "view" ? ["doctor_schedules.view"] : context().permissions), sessionId: token }; } }
+    class Auth implements RequestAuthenticator { async authenticateRequest(token: string) { return { context: token === "restricted" ? { ...context(["doctor_schedules.view"]), roles: ["RECEPTION"] } : context(token === "view" ? ["doctor_schedules.view"] : context().permissions), sessionId: token }; } }
     const app = express(); app.use(express.json()); app.use("/api/doctors/:doctorId/schedule", createScheduleRouter(new Auth(), service)); app.use(notFoundMiddleware); app.use(errorMiddleware);
     expect((await request(app).get(`/api/doctors/${doctorId}/schedule?date=2026-10-12`).set("Authorization", "Bearer view")).status).toBe(200);
     expect((await request(app).post(`/api/doctors/${doctorId}/schedule/versions`).set("Authorization", "Bearer view").send({ expectedCurrentRevision: 2, effectiveFrom: "2027-01-01", intervals: [] })).status).toBe(403);
     expect((await request(app).delete(`/api/doctors/${doctorId}/schedule/versions/${firstVersionId}`).set("Authorization", "Bearer all")).status).toBe(404);
     for (const suffix of ['versions', `versions/${firstVersionId}/cancel`, 'exceptions', `exceptions/${exceptionId}/cancel`]) {
-      expect((await request(app).post(`/api/doctors/${doctorId}/schedule/${suffix}`).set('Authorization', 'Bearer admin').send({})).status).toBe(403);
+      expect((await request(app).post(`/api/doctors/${doctorId}/schedule/${suffix}`).set('Authorization', 'Bearer restricted').send({})).status).toBe(403);
     }
-    expect((await request(app).patch(`/api/doctors/${doctorId}/schedule/exceptions/${exceptionId}`).set('Authorization', 'Bearer admin').send({})).status).toBe(403);
+    expect((await request(app).patch(`/api/doctors/${doctorId}/schedule/exceptions/${exceptionId}`).set('Authorization', 'Bearer restricted').send({})).status).toBe(403);
     const grants = await db('role_permissions as rp').join('roles as r', 'r.id', 'rp.role_id').join('permissions as p','p.id','rp.permission_id').whereIn('p.code',['doctor_schedules.manage','doctor_schedule_exceptions.manage']).select('r.code');
     expect(grants.length).toBeGreaterThan(0);
     expect(grants.every(row=>row.code==='OWNER')).toBe(true);

@@ -603,6 +603,9 @@ export class JourneyService {
             throw this.conflict("WAITLIST_NOT_BOOKABLE");
           waitlistVersion = Number(request.version);
         }
+        if (!await repo.lockBookableDoctor(context.clinic.id, doctorId, branchId)) {
+          throw this.conflict("DOCTOR_NOT_AVAILABLE");
+        }
         const appointment = await repo.createAppointment({
           clinic_id: context.clinic.id,
           branch_id: branchId,
@@ -734,6 +737,9 @@ export class JourneyService {
         end,
         appointmentId,
       );
+      if (!await repo.lockBookableDoctor(context.clinic.id, doctorId, branchId)) {
+        throw this.conflict("DOCTOR_NOT_AVAILABLE");
+      }
       try {
         const updated = await repo.updateAppointment(
           context.clinic.id,
@@ -795,6 +801,7 @@ export class JourneyService {
     id: string,
     input: Record<string, unknown>,
   ) {
+    this.require(context, "appointments.outcome.correct");
     const appointmentId = this.uuid(id, "appointmentId");
     const expected = this.version(input.expectedVersion);
     const reason = this.requiredText(input.reason, 1000);
@@ -802,11 +809,8 @@ export class JourneyService {
       const row = await repo.lockAppointment(context.clinic.id, appointmentId);
       if (!row) throw this.notFound("APPOINTMENT_NOT_FOUND");
       this.assertBranch(context, row.branch_id);
-      if (row.outcome === "CANCELLED")
-        this.require(context, "appointments.cancel");
-      else if (row.outcome === "NO_SHOW")
-        this.require(context, "appointments.mark_no_show");
-      else throw this.conflict("APPOINTMENT_OUTCOME_NOT_CORRECTABLE");
+      if (!(["CANCELLED", "NO_SHOW"] as const).includes(row.outcome))
+        throw this.conflict("APPOINTMENT_OUTCOME_NOT_CORRECTABLE");
       if (row.version !== expected || row.journey_state !== "NOT_STARTED")
         throw this.conflict("APPOINTMENT_VERSION_CONFLICT");
       if (new Date(row.planned_end_at).getTime() <= this.now().getTime())
@@ -2374,9 +2378,14 @@ export class JourneyService {
     patientId: string,
     input: Record<string, unknown>,
   ) {
-    this.requireCallCenter(context);
+    this.requireAppointmentCommunicator(context);
     this.require(context, "contact_attempts.create");
     const id = this.uuid(patientId, "patientId");
+    const appointmentBoundAgent =
+      context.roles.includes("CONFIRMATION_AGENT") &&
+      !context.roles.includes("CALL_CENTER");
+    if (appointmentBoundAgent && !input.appointmentId)
+      throw this.invalid("appointmentId");
     const employeeId = await this.repository.employeeIdForUser(
       context.clinic.id,
       context.user.id,
@@ -2460,31 +2469,20 @@ export class JourneyService {
         context.user.id,
       );
       if (!saved) throw this.conflict("CONTACT_ATTEMPT_ID_CONFLICT");
+      if (appointmentId && disposition !== "NO_CHANGE") {
+        const status =
+          disposition === "CONFIRMED" ? "CONFIRMED_BY_PATIENT" : disposition;
+        await repo.setCommunication({
+          clinic_id: context.clinic.id,
+          appointment_id: appointmentId,
+          status,
+          note,
+          updated_by: context.user.id,
+          updated_at: this.now(),
+        });
+      }
       return saved;
     });
-    if (appointmentId && disposition !== "NO_CHANGE") {
-      const status =
-        disposition === "CONFIRMED" ? "CONFIRMED_BY_PATIENT" : disposition;
-      try {
-        await this.repository.transaction(async (repo) =>
-          repo.setCommunication({
-            clinic_id: context.clinic.id,
-            appointment_id: appointmentId,
-            status,
-            note,
-            updated_by: context.user.id,
-            updated_at: this.now(),
-          }),
-        );
-      } catch {
-        throw new AppError(
-          "Contact attempt was saved but appointment disposition failed",
-          409,
-          "CONTACT_ATTEMPT_SAVED_DISPOSITION_FAILED",
-          { attemptId },
-        );
-      }
-    }
     return attempt;
   }
   async expenseCategories(context: AuthContext) {
@@ -3089,6 +3087,15 @@ export class JourneyService {
         throw this.conflict("APPOINTMENT_VERSION_CONFLICT");
       if (row.outcome || row.journey_state !== "NOT_STARTED")
         throw this.conflict("APPOINTMENT_INVALID_TRANSITION");
+      if (
+        outcome === "CANCELLED" &&
+        context.roles.includes("CONFIRMATION_AGENT") &&
+        !context.roles.includes("OWNER")
+      ) {
+        const communication = await repo.communication(context.clinic.id, id);
+        if (communication?.status !== "CANCEL_REQUESTED")
+          throw this.conflict("APPOINTMENT_PATIENT_CANCELLATION_NOT_RECORDED");
+      }
       if (
         outcome === "NO_SHOW" &&
         this.now().getTime() <
@@ -3935,6 +3942,18 @@ export class JourneyService {
         "AUTH_FORBIDDEN",
       );
   }
+  private requireAppointmentCommunicator(context: AuthContext) {
+    if (
+      !context.roles.some((role) =>
+        ["CALL_CENTER", "CONFIRMATION_AGENT"].includes(role),
+      )
+    )
+      throw new AppError(
+        "Appointment communication access is required",
+        403,
+        "AUTH_FORBIDDEN",
+      );
+  }
   private requireAny(context: AuthContext, permissions: string[]) {
     if (
       !permissions.some((permission) =>
@@ -3967,7 +3986,9 @@ export class JourneyService {
   private appointmentProjection(context: AuthContext, appointment: any) {
     if (
       !appointment ||
-      !context.roles.includes("CALL_CENTER") ||
+      !context.roles.some((role) =>
+        ["CALL_CENTER", "CONFIRMATION_AGENT"].includes(role),
+      ) ||
       context.roles.includes("OWNER")
     )
       return appointment;

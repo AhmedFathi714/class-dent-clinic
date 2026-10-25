@@ -4,6 +4,7 @@ export const ROLE_LABELS: Record<UserRole, string> = {
   OWNER: 'المالك / الإدارة',
   RECEPTION: 'الاستقبال',
   CALL_CENTER: 'خدمة العملاء',
+  CONFIRMATION_AGENT: 'مسؤول تأكيد المواعيد',
   DOCTOR: 'طبيب',
 }
 
