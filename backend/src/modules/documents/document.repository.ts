@@ -1,5 +1,6 @@
 import type { Knex } from "knex";
 import { db } from "../../shared/database/knex";
+import { doctorCanAccessCurrentPatient } from "../../shared/authorization/doctor-patient-access";
 
 type Connection = Knex | Knex.Transaction;
 type Row = Record<string, any>;
@@ -14,9 +15,10 @@ export class DocumentRepository {
   patient(clinicId: string, patientId: string) { return this.connection("patients").where({ clinic_id: clinicId, id: patientId }).first(); }
   attachmentByRetry(clinicId: string, userId: string, key: string) { return this.connection("patient_attachments").where({ clinic_id: clinicId, uploaded_by: userId, idempotency_key: key }).first(); }
   attachment(clinicId: string, id: string) { return this.connection("patient_attachments").where({ clinic_id: clinicId, id }).first(); }
+  lockAttachment(clinicId: string, id: string) { return this.connection("patient_attachments").where({ clinic_id: clinicId, id }).forUpdate().first(); }
   async createAttachment(input: Row) { const [row] = await this.connection("patient_attachments").insert(input).returning("*"); return row; }
   async updateAttachment(clinicId: string, id: string, fields: Row) { const [row] = await this.connection("patient_attachments").where({ clinic_id: clinicId, id }).update(fields).returning("*"); return row; }
-  listAttachments(clinicId: string, patientId: string, categories: string[]) {
+  listAttachments(clinicId: string, patientId: string, categories: string[], branchIds: string[]) {
     return this.connection("patient_attachments as attachment")
       .select("attachment.*", "users.display_name as uploaded_by_name", "visit.started_at as related_visit_at", "ortho.clinical_stage as related_case_stage", "agreement.agreement_number as related_agreement_number", "agreement_version.version as related_agreement_version")
       .join("users", function joinUploader() { this.on("users.id", "=", "attachment.uploaded_by").andOn("users.clinic_id", "=", "attachment.clinic_id"); })
@@ -24,22 +26,17 @@ export class DocumentRepository {
       .leftJoin("orthodontic_cases as ortho", function joinCase() { this.on("ortho.id", "=", "attachment.orthodontic_case_id").andOn("ortho.clinic_id", "=", "attachment.clinic_id"); })
       .leftJoin("orthodontic_financial_agreements as agreement", function joinAgreement() { this.on("agreement.id", "=", "attachment.agreement_id").andOn("agreement.clinic_id", "=", "attachment.clinic_id"); })
       .leftJoin("orthodontic_agreement_versions as agreement_version", function joinAgreementVersion() { this.on("agreement_version.id", "=", "attachment.agreement_version_id").andOn("agreement_version.clinic_id", "=", "attachment.clinic_id"); })
-      .where({ "attachment.clinic_id": clinicId, "attachment.patient_id": patientId }).whereIn("attachment.category", categories).orderBy("attachment.uploaded_at", "desc");
+      .where({ "attachment.clinic_id": clinicId, "attachment.patient_id": patientId })
+      .whereIn("attachment.category", categories)
+      .whereIn("attachment.branch_id", branchIds.length ? branchIds : ["00000000-0000-0000-0000-000000000000"])
+      .orderBy("attachment.uploaded_at", "desc");
   }
   linkedVisit(clinicId: string, patientId: string, id: string) { return this.connection("visits").where({ clinic_id: clinicId, patient_id: patientId, id }).first(); }
   linkedCase(clinicId: string, patientId: string, id: string) { return this.connection("orthodontic_cases").where({ clinic_id: clinicId, patient_id: patientId, id }).first(); }
   linkedAgreement(clinicId: string, patientId: string, id: string) { return this.connection("orthodontic_financial_agreements").where({ clinic_id: clinicId, patient_id: patientId, id }).first(); }
   linkedAgreementVersion(clinicId: string, agreementId: string, id: string) { return this.connection("orthodontic_agreement_versions").where({ clinic_id: clinicId, agreement_id: agreementId, id }).first(); }
-  async doctorCanAccessPatient(clinicId: string, userId: string, patientId: string) {
-    const doctor = await this.connection("doctor_profiles as doctor").select("doctor.id")
-      .join("employees as employee", function joinEmployee() { this.on("employee.id", "=", "doctor.employee_id").andOn("employee.clinic_id", "=", "doctor.clinic_id"); })
-      .where({ "doctor.clinic_id": clinicId, "employee.user_id": userId, "doctor.status": "ACTIVE" }).first();
-    if (!doctor) return false;
-    const [appointment, orthodonticCase] = await Promise.all([
-      this.connection("appointments").select("id").where({ clinic_id: clinicId, patient_id: patientId, doctor_id: doctor.id }).first(),
-      this.connection("orthodontic_cases").select("id").where({ clinic_id: clinicId, patient_id: patientId, responsible_doctor_id: doctor.id }).first(),
-    ]);
-    return Boolean(appointment || orthodonticCase);
+  async doctorCanAccessPatient(clinicId: string, userId: string, patientId: string, branchIds: string[]) {
+    return doctorCanAccessCurrentPatient(this.connection, clinicId, userId, patientId, branchIds);
   }
   async doctorIdForUser(clinicId: string, userId: string) {
     const row = await this.connection("doctor_profiles as doctor").select("doctor.id")

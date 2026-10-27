@@ -130,6 +130,17 @@ export class AuthController {
     } catch (error) { next(error); }
   };
 
+  status = async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const authorization = req.header("authorization");
+      if (!authorization?.startsWith("Bearer ")) throw new AppError("Authentication is required", 401, "AUTH_UNAUTHENTICATED");
+      const token = authorization.slice("Bearer ".length).trim();
+      if (!token) throw new AppError("Authentication is required", 401, "AUTH_UNAUTHENTICATED");
+      res.setHeader("Cache-Control", "private, no-store, max-age=0");
+      res.status(200).json({ success: true, data: await this.service.authorizationStatus(token) });
+    } catch (error) { next(error); }
+  };
+
   private requiredString(value: unknown, message: string): string {
     if (typeof value !== "string" || !value.trim()) throw new AppError(message, 400, "AUTH_INVALID_INPUT");
     return value.trim();

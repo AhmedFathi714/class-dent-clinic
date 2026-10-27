@@ -30,10 +30,10 @@ function intakeQuestionnaire(intake: PatientHealthIntake): MedicalSafety['questi
 }
 
 export function MedicalSafetyCard({ patientId }: { patientId: string }) {
-  const { accessToken, can } = useAuth()
+  const { accessToken, authorizationScopeKey, can } = useAuth()
   const client = useQueryClient()
-  const query = useQuery({ queryKey: ['patient-medical-safety', patientId], queryFn: () => patientApi.medicalSafety(accessToken!, patientId), enabled: Boolean(accessToken && can('patients.view_clinical')) })
-  const intakes = useQuery({ queryKey: ['patient-health-intakes', patientId], queryFn: () => patientApi.healthIntakes(accessToken!, patientId), enabled: Boolean(accessToken && can('patients.view_clinical')) })
+  const query = useQuery({ queryKey: ['patient-medical-safety', patientId, authorizationScopeKey], queryFn: () => patientApi.medicalSafety(accessToken!, patientId), enabled: Boolean(accessToken && can('patients.view_clinical')) })
+  const intakes = useQuery({ queryKey: ['patient-health-intakes', patientId, authorizationScopeKey], queryFn: () => patientApi.healthIntakes(accessToken!, patientId), enabled: Boolean(accessToken && can('patients.view_clinical')) })
   const pendingIntake = intakes.data?.find((item) => item.reviewState === 'PENDING_DOCTOR_REVIEW')
   const [draft, setDraft] = useState<MedicalSafety['questionnaire']>({})
   useEffect(() => { if (pendingIntake) setDraft(intakeQuestionnaire(pendingIntake)); else if (query.data) setDraft(initialQuestionnaire(query.data)) }, [query.data, pendingIntake])

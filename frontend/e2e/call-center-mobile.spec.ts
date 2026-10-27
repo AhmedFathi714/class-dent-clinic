@@ -8,7 +8,7 @@ const weekdayIso = (date: string) => { const day = new Date(`${date}T12:00:00Z`)
 
 async function mock(page: Page) {
   await page.route('**/api/treatment-slot-exceptions', route => fulfill(route, []))
-  await page.route('**/api/auth/refresh', (route) => fulfill(route, session)); await page.route('**/api/auth/me', (route) => fulfill(route, session))
+  await page.route('**/api/auth/refresh', (route) => fulfill(route, session)); await page.route('**/api/auth/{me,status}', (route) => fulfill(route, session))
   await page.route('**/api/appointments?*', (route) => fulfill(route, { date: '2026-10-12', items: [], counts: {}, doctors: [] }))
   await page.route('**/api/follow-ups?*', (route) => fulfill(route, [])); await page.route('**/api/doctors?*', (route) => fulfill(route, [doctor]))
   await page.route('**/api/services?*', (route) => fulfill(route, [{ id: 'service-1', name: 'استشارة', defaultDurationMinutes: 10, status: 'ACTIVE' }]))

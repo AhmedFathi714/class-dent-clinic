@@ -88,7 +88,6 @@ async function main() {
   async function patient(name: string) {
     const marker = VARIANT === 'proof' ? 'إثبات آلي' : 'مراجعة يدوية'
     const created = await patientService.create(ownerContext, { fullName: `تجريبي مؤكد — ${marker} — ${name}`, phone: `0100000${phoneSequence++}` })
-    await patientService.saveMedicalSafety(doctorContext, created.patient.id, { expectedVersion: 0, allergies: 'لا توجد حساسية معروفة — بيانات UAT تجريبية', questionnaire: {} })
     return created.patient.id as string
   }
 
@@ -96,11 +95,16 @@ async function main() {
     const availability: any = await journey.nearestAvailability(ownerContext, { fromDate: today, doctorId: doctor.id, branchId: branch.id, purpose, lookahead: '30' })
     const slot = availability.slots[0]
     if (!slot) throw new Error('No valid doctor availability for persistent UAT')
-    return journey.createAppointment(ownerContext, {
+    const appointment = await journey.createAppointment(ownerContext, {
       branchId: branch.id, patientId, doctorId: doctor.id, startsLocal: cairoLocal(new Date(slot.start)),
       source: 'RECEPTION', purpose, patientAgreed: true,
       idempotencyKey: `confirmed-billing-uat-${patientId}-${purpose}`,
     })
+    const medicalSafety = await patientService.medicalSafety(doctorContext, patientId)
+    if (medicalSafety.version === 0) {
+      await patientService.saveMedicalSafety(doctorContext, patientId, { expectedVersion: 0, allergies: 'لا توجد حساسية معروفة — بيانات UAT تجريبية', questionnaire: {} })
+    }
+    return appointment
   }
 
   async function orthodonticCase(patientId: string, label: string) {

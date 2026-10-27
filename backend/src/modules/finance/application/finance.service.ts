@@ -24,6 +24,7 @@ import {
   normalizeMoney,
 } from "../../../shared/money";
 import { calendarDate } from "../../../shared/time/calendar-date";
+import { financialCommandFingerprint } from "../../../shared/financial-command-identity";
 
 const UUID =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -37,6 +38,7 @@ export class FinanceService {
   async patientAccount(context: AuthContext, patientId: string) {
     this.requireAny(context, ["patient_accounts.view", "payments.view"]);
     const id = this.uuid(patientId, "patientId");
+    await this.assertPatientBranchAccess(this.repository, context, id);
     const account = await this.repository.patientAccount(context.clinic.id, id, context.branches.map((branch) => branch.id));
     if (!account) throw this.notFound("PATIENT_NOT_FOUND");
     return account;
@@ -180,14 +182,45 @@ export class FinanceService {
     const method = this.method(input.method);
     const key = this.idempotency(input.idempotencyKey);
     const externalReference = this.optionalText(input.externalReference, 180);
-    const requested = this.allocations(input.allocations);
+    const visitId = input.visitId ? this.uuid(input.visitId, "visitId") : null;
+    const requested = this.allocations(input.allocations).map((allocation) => ({
+      chargeId: allocation.chargeId,
+      amount: this.positiveMoney(allocation.amount),
+    }));
+    const commandFingerprint = financialCommandFingerprint("PAYMENT", {
+      clinicId: context.clinic.id,
+      patientId,
+      branchId,
+      visitId,
+      currency: "EGP",
+      amount,
+      method,
+      externalReference,
+      allocationMode: requested.length ? "EXPLICIT" : "AUTO",
+      allocations: requested,
+    });
     return this.repository.transaction(async (repo) => {
-      const retry = await repo.paymentByKey(context.clinic.id, key);
-      if (retry) return retry;
+      await this.assertPatientBranchAccess(repo, context, patientId);
+      if (requested.length) {
+        const authorized = await repo.patientChargeIds(
+          context.clinic.id,
+          patientId,
+          requested.map((allocation) => allocation.chargeId),
+        );
+        if (authorized.length !== new Set(requested.map((allocation) => allocation.chargeId)).size)
+          throw this.invalid("allocations");
+      }
+      const replay = await this.resolveIdempotentCommand(
+        repo,
+        context.clinic.id,
+        "PAYMENT",
+        key,
+        commandFingerprint,
+        () => repo.paymentByKey(context.clinic.id, key),
+      );
+      if (replay) return replay;
       if (!(await repo.lockPatient(context.clinic.id, patientId)))
         throw this.notFound("PATIENT_NOT_FOUND");
-      const lockedRetry = await repo.paymentByKey(context.clinic.id, key);
-      if (lockedRetry) return lockedRetry;
       await this.assertWritable(repo, context.clinic.id, branchId, method);
       if (
         moneyToCents(amount) >
@@ -237,7 +270,7 @@ export class FinanceService {
           clinic_id: context.clinic.id,
           branch_id: branchId,
           patient_id: patientId,
-          visit_id: input.visitId ? this.uuid(input.visitId, "visitId") : null,
+          visit_id: visitId,
           amount,
           method,
           reference_number: reference,
@@ -263,13 +296,22 @@ export class FinanceService {
       key = this.idempotency(input.idempotencyKey),
       externalReference = this.optionalText(input.externalReference, 180),
       note = this.optionalText(input.note ?? input.administrativeNote, 1000);
+    const commandFingerprint = financialCommandFingerprint("PREPAYMENT", {
+      clinicId: context.clinic.id,
+      patientId,
+      branchId,
+      currency: "EGP",
+      amount,
+      method,
+      externalReference,
+      administrativeNote: note,
+    });
     return this.repository.transaction(async (repo) => {
-      const retry = await repo.creditByKey(context.clinic.id, key);
-      if (retry) return retry;
+      await this.assertPatientBranchAccess(repo, context, patientId);
+      const replay = await this.resolveIdempotentCommand(repo, context.clinic.id, "PREPAYMENT", key, commandFingerprint, () => repo.creditByKey(context.clinic.id, key));
+      if (replay) return replay;
       if (!(await repo.lockPatient(context.clinic.id, patientId)))
         throw this.notFound("PATIENT_NOT_FOUND");
-      const lockedRetry = await repo.creditByKey(context.clinic.id, key);
-      if (lockedRetry) return lockedRetry;
       await this.assertWritable(repo, context.clinic.id, branchId, method);
       const timezone =
         (await repo.clinicTimezone(context.clinic.id)) ?? "Africa/Cairo";
@@ -298,20 +340,29 @@ export class FinanceService {
       branchId = this.branch(context, input.branchId),
       amount = this.positiveMoney(input.amount),
       key = this.idempotency(input.idempotencyKey),
-      sources = this.creditSources(input.sources),
-      chargesRequested = this.allocations(input.allocations);
+      sources = this.creditSources(input.sources).map((source) => ({ creditId: source.creditId, amount: this.positiveMoney(source.amount) })).sort((left, right) => left.creditId.localeCompare(right.creditId)),
+      chargesRequested = this.allocations(input.allocations).map((allocation) => ({ chargeId: allocation.chargeId, amount: this.positiveMoney(allocation.amount) })).sort((left, right) => left.chargeId.localeCompare(right.chargeId));
     if (!sources.length || !chargesRequested.length)
       throw this.invalid("allocations");
+    const commandFingerprint = financialCommandFingerprint("CREDIT_APPLICATION", {
+      clinicId: context.clinic.id,
+      patientId,
+      branchId,
+      currency: "EGP",
+      amount,
+      sources,
+      allocations: chargesRequested,
+    });
     return this.repository.transaction(async (repo) => {
-      const retry = await repo.creditApplicationByKey(context.clinic.id, key);
-      if (retry) return retry;
+      await this.assertPatientBranchAccess(repo, context, patientId);
+      const authorizedCredits = await repo.patientCreditIds(context.clinic.id, patientId, sources.map((source) => source.creditId));
+      if (authorizedCredits.length !== new Set(sources.map((source) => source.creditId)).size) throw this.invalid("sources");
+      const authorizedCharges = await repo.patientChargeIds(context.clinic.id, patientId, chargesRequested.map((allocation) => allocation.chargeId));
+      if (authorizedCharges.length !== new Set(chargesRequested.map((allocation) => allocation.chargeId)).size) throw this.invalid("allocations");
+      const replay = await this.resolveIdempotentCommand(repo, context.clinic.id, "CREDIT_APPLICATION", key, commandFingerprint, () => repo.creditApplicationByKey(context.clinic.id, key));
+      if (replay) return replay;
       if (!(await repo.lockPatient(context.clinic.id, patientId)))
         throw this.notFound("PATIENT_NOT_FOUND");
-      const lockedRetry = await repo.creditApplicationByKey(
-        context.clinic.id,
-        key,
-      );
-      if (lockedRetry) return lockedRetry;
       await this.assertWritable(repo, context.clinic.id, branchId, "CARD");
       const credits = await repo.creditBalances(
           context.clinic.id,
@@ -411,13 +462,25 @@ export class FinanceService {
       reason = this.text(input.reason, 1000),
       key = this.idempotency(input.idempotencyKey),
       externalReference = this.optionalText(input.externalReference, 180);
+    const commandFingerprint = financialCommandFingerprint("CREDIT_REFUND", {
+      clinicId: context.clinic.id,
+      patientId,
+      branchId,
+      creditId,
+      currency: "EGP",
+      amount,
+      method,
+      reason,
+      externalReference,
+    });
     return this.repository.transaction(async (repo) => {
-      const retry = await repo.creditRefundByKey(context.clinic.id, key);
-      if (retry) return retry;
+      await this.assertPatientBranchAccess(repo, context, patientId);
+      const authorizedCredit = await repo.creditById(context.clinic.id, creditId);
+      if (!authorizedCredit || authorizedCredit.patient_id !== patientId || authorizedCredit.branch_id !== branchId) throw this.conflict("CREDIT_SOURCE_NOT_AVAILABLE");
+      const replay = await this.resolveIdempotentCommand(repo, context.clinic.id, "CREDIT_REFUND", key, commandFingerprint, () => repo.creditRefundByKey(context.clinic.id, key));
+      if (replay) return replay;
       if (!(await repo.lockPatient(context.clinic.id, patientId)))
         throw this.notFound("PATIENT_NOT_FOUND");
-      const lockedRetry = await repo.creditRefundByKey(context.clinic.id, key);
-      if (lockedRetry) return lockedRetry;
       await this.assertWritable(repo, context.clinic.id, branchId, method);
       const source = (
         await repo.creditBalances(context.clinic.id, patientId, true)
@@ -459,16 +522,19 @@ export class FinanceService {
     const reason = this.text(input.reason, 1000);
     const key = this.idempotency(input.idempotencyKey);
     return this.repository.transaction(async (repo) => {
-      const retry = await repo.paymentReversalByKey(context.clinic.id, key);
-      if (retry) return retry;
       const payment = await repo.lockPayment(context.clinic.id, id);
       if (!payment) throw this.notFound("PAYMENT_NOT_FOUND");
       this.assertBranch(context, payment.branch_id);
-      const lockedRetry = await repo.paymentReversalByKey(
-        context.clinic.id,
-        key,
-      );
-      if (lockedRetry) return lockedRetry;
+      await this.assertPatientBranchAccess(repo, context, payment.patient_id);
+      const commandFingerprint = financialCommandFingerprint("PAYMENT_REVERSAL", {
+        clinicId: context.clinic.id,
+        paymentId: id,
+        patientId: payment.patient_id,
+        branchId: payment.branch_id,
+        reason,
+      });
+      const replay = await this.resolveIdempotentCommand(repo, context.clinic.id, "PAYMENT_REVERSAL", key, commandFingerprint, () => repo.paymentReversalByKey(context.clinic.id, key));
+      if (replay) return replay;
       if (payment.status !== "POSTED")
         throw this.conflict("PAYMENT_ALREADY_REVERSED");
       const refunded = (
@@ -508,19 +574,20 @@ export class FinanceService {
     const reason = this.text(input.reason, 1000);
     const key = this.idempotency(input.idempotencyKey);
     return this.repository.transaction(async (repo) => {
-      const retry = await repo.externalReferenceCorrectionByKey(
-        context.clinic.id,
-        key,
-      );
-      if (retry) return retry;
       const payment = await repo.lockPayment(context.clinic.id, id);
       if (!payment) throw this.notFound("PAYMENT_NOT_FOUND");
       this.assertBranch(context, payment.branch_id);
-      const lockedRetry = await repo.externalReferenceCorrectionByKey(
-        context.clinic.id,
-        key,
-      );
-      if (lockedRetry) return lockedRetry;
+      await this.assertPatientBranchAccess(repo, context, payment.patient_id);
+      const commandFingerprint = financialCommandFingerprint("EXTERNAL_REFERENCE_CORRECTION", {
+        clinicId: context.clinic.id,
+        paymentId: id,
+        patientId: payment.patient_id,
+        branchId: payment.branch_id,
+        newExternalReference,
+        reason,
+      });
+      const replay = await this.resolveIdempotentCommand(repo, context.clinic.id, "EXTERNAL_REFERENCE_CORRECTION", key, commandFingerprint, () => repo.externalReferenceCorrectionByKey(context.clinic.id, key));
+      if (replay) return replay;
       if ((payment.external_reference ?? null) === newExternalReference)
         throw this.invalid("newExternalReference");
       return repo.correctPaymentExternalReference({
@@ -543,13 +610,25 @@ export class FinanceService {
     const type = this.oneOf(input.type, ADJUSTMENT_TYPES, "type");
     const reason = this.text(input.reason, 1000);
     const key = this.idempotency(input.idempotencyKey);
+    const requestedAmount = type === "CHARGE_CORRECTION" ? null : this.positiveMoney(input.amount);
+    const requestedEffectiveAmount = type === "CHARGE_CORRECTION" ? this.nonNegativeMoney(input.newEffectiveAmount) : null;
+    const commandFingerprint = financialCommandFingerprint("ADJUSTMENT", {
+      clinicId: context.clinic.id,
+      patientId,
+      chargeId,
+      type,
+      currency: "EGP",
+      amount: requestedAmount,
+      newEffectiveAmount: requestedEffectiveAmount,
+      reason,
+    });
     return this.repository.transaction(async (repo) => {
-      const retry = await repo.adjustmentByKey(context.clinic.id, key);
-      if (retry) return retry;
+      await this.assertPatientBranchAccess(repo, context, patientId);
+      if ((await repo.patientChargeIds(context.clinic.id, patientId, [chargeId])).length !== 1) throw this.notFound("CHARGE_NOT_FOUND");
+      const replay = await this.resolveIdempotentCommand(repo, context.clinic.id, "ADJUSTMENT", key, commandFingerprint, () => repo.adjustmentByKey(context.clinic.id, key));
+      if (replay) return replay;
       if (!(await repo.lockPatient(context.clinic.id, patientId)))
         throw this.notFound("PATIENT_NOT_FOUND");
-      const lockedRetry = await repo.adjustmentByKey(context.clinic.id, key);
-      if (lockedRetry) return lockedRetry;
       const charges = await repo.outstandingCharges(
         context.clinic.id,
         patientId,
@@ -562,13 +641,13 @@ export class FinanceService {
       let resulting: string | null = null;
       original = money(charge.effectiveAmount);
       if (type === "CHARGE_CORRECTION") {
-        resulting = this.nonNegativeMoney(input.newEffectiveAmount);
+        resulting = requestedEffectiveAmount!;
         if (moneyToCents(resulting) < moneyToCents(money(charge.paid)))
           throw this.conflict("ADJUSTMENT_BELOW_ALLOCATED_AMOUNT");
         effect = centsToMoney(moneyToCents(resulting) - moneyToCents(original));
         if (effect === "0.00") throw this.invalid("newEffectiveAmount");
       } else {
-        const amount = this.positiveMoney(input.amount);
+        const amount = requestedAmount!;
         if (moneyToCents(amount) > moneyToCents(charge.remaining))
           throw this.conflict("ADJUSTMENT_EXCEEDS_CHARGE_REMAINING");
         effect = centsToMoney(-moneyToCents(amount));
@@ -599,14 +678,30 @@ export class FinanceService {
     const method = this.method(input.method);
     const reason = this.text(input.reason, 1000);
     const key = this.idempotency(input.idempotencyKey);
-    const requested = this.refundAllocations(input.allocations);
+    const requested = this.refundAllocations(input.allocations).map((allocation) => ({ paymentAllocationId: allocation.paymentAllocationId, amount: this.positiveMoney(allocation.amount) }));
     return this.repository.transaction(async (repo) => {
-      const retry = await repo.refundByKey(context.clinic.id, key);
-      if (retry) return retry;
       const payment = await repo.lockPayment(context.clinic.id, paymentId);
       if (!payment || payment.status !== "POSTED")
         throw this.notFound("PAYMENT_NOT_REFUNDABLE");
       this.assertBranch(context, payment.branch_id);
+      await this.assertPatientBranchAccess(repo, context, payment.patient_id);
+      const sourceAllocations = await repo.paymentAllocations(context.clinic.id, paymentId);
+      const sourceAllocationIds = new Set(sourceAllocations.map((allocation) => allocation.id));
+      if (requested.some((allocation) => !sourceAllocationIds.has(allocation.paymentAllocationId))) throw this.invalid("allocations");
+      const commandFingerprint = financialCommandFingerprint("REFUND", {
+        clinicId: context.clinic.id,
+        paymentId,
+        patientId: payment.patient_id,
+        branchId: payment.branch_id,
+        currency: "EGP",
+        amount,
+        method,
+        reason,
+        allocationMode: requested.length ? "EXPLICIT" : "AUTO",
+        allocations: requested,
+      });
+      const replay = await this.resolveIdempotentCommand(repo, context.clinic.id, "REFUND", key, commandFingerprint, () => repo.refundByKey(context.clinic.id, key));
+      if (replay) return replay;
       await repo.lockPatient(context.clinic.id, payment.patient_id);
       await this.assertWritable(
         repo,
@@ -614,12 +709,7 @@ export class FinanceService {
         payment.branch_id,
         method,
       );
-      const lockedRetry = await repo.refundByKey(context.clinic.id, key);
-      if (lockedRetry) return lockedRetry;
-      const source = await repo.paymentAllocations(
-        context.clinic.id,
-        paymentId,
-      );
+      const source = sourceAllocations;
       const available = new Map(
         source.map((row) => [
           row.id,
@@ -702,12 +792,18 @@ export class FinanceService {
             "status",
           );
     const patientId = query.patientId === undefined ? undefined : this.uuid(query.patientId, "patientId");
-    return this.repository.listFinanceRequests(
+    const rows = await this.repository.listFinanceRequests(
       context.clinic.id,
       context.branches.map((branch) => branch.id),
       value,
       patientId,
     );
+    const branchIds = context.branches.map((branch) => branch.id);
+    const access = new Map<string, boolean>();
+    for (const id of new Set(rows.map((row: Record<string, unknown>) => row.patient_id).filter((id): id is string => typeof id === "string"))) {
+      access.set(id, await this.repository.patientHasBranchRelationship(context.clinic.id, id, branchIds));
+    }
+    return rows.filter((row: Record<string, unknown>) => typeof row.patient_id !== "string" || access.get(row.patient_id) === true);
   }
 
   async createFinanceRequest(
@@ -730,15 +826,66 @@ export class FinanceService {
         "type",
       ),
       key = this.idempotency(input.idempotencyKey),
-      reason = this.text(input.reason ?? input.note ?? input.description, 1000);
+      reason = this.text(input.reason ?? input.note ?? input.description, 1000),
+      requestedPatientId = type === "CLOSED_DAY_EXPENSE" ? null : this.uuid(input.patientId, "patientId"),
+      requestedCategoryId = type === "CLOSED_DAY_EXPENSE" ? this.uuid(input.categoryId, "categoryId") : null,
+      requestedSourceCreditId = type === "CREDIT_REFUND" ? this.uuid(input.creditId, "creditId") : null,
+      requestedSourcePaymentId = type === "PAYMENT_REFUND" || type === "PAYMENT_REVERSAL" ? this.uuid(input.paymentId, "paymentId") : null,
+      requestedChargeId = type === "DISCOUNT" || type === "WRITE_OFF" || type === "CHARGE_CORRECTION" ? this.uuid(input.chargeId, "chargeId") : null;
+    const requestAmount = type === "PAYMENT_REVERSAL" || type === "CHARGE_CORRECTION" ? null : this.positiveMoney(input.amount);
+    const requestMethod = ["CLOSED_DAY_EXPENSE", "PAYMENT_REFUND", "CREDIT_REFUND"].includes(type) ? this.method(input.method) : null;
+    const requestBusinessDate = type === "CLOSED_DAY_EXPENSE" ? this.date(input.businessDate) : null;
+    const requestPaidTo = type === "CLOSED_DAY_EXPENSE" ? this.optionalText(input.paidTo, 160) : null;
+    const requestDescription = type === "CLOSED_DAY_EXPENSE" ? this.optionalText(input.description, 240) : null;
+    const requestExternalReference = type === "CREDIT_REFUND" ? this.optionalText(input.externalReference, 180) : null;
+    const requestNewEffectiveAmount = type === "CHARGE_CORRECTION" ? this.nonNegativeMoney(input.newEffectiveAmount) : null;
+    const requestAllocations = type === "PAYMENT_REFUND" ? this.refundAllocations(input.allocations).map((allocation) => ({ paymentAllocationId: allocation.paymentAllocationId, amount: this.positiveMoney(allocation.amount) })) : [];
+    const requestCorrectObligation = type === "PAYMENT_REFUND" ? input.correctObligation === true : false;
+    if (type === "PAYMENT_REFUND" && input.correctObligation !== undefined && typeof input.correctObligation !== "boolean") throw this.invalid("correctObligation");
+    const commandFingerprint = financialCommandFingerprint("FINANCE_REQUEST", {
+      clinicId: context.clinic.id,
+      branchId,
+      type,
+      patientId: requestedPatientId,
+      categoryId: requestedCategoryId,
+      sourceCreditId: requestedSourceCreditId,
+      sourcePaymentId: requestedSourcePaymentId,
+      chargeId: requestedChargeId,
+      currency: "EGP",
+      amount: requestAmount,
+      method: requestMethod,
+      reason,
+      businessDate: requestBusinessDate,
+      paidTo: requestPaidTo,
+      description: requestDescription,
+      externalReference: requestExternalReference,
+      newEffectiveAmount: requestNewEffectiveAmount,
+      allocations: requestAllocations,
+      correctObligation: requestCorrectObligation,
+    });
     return this.repository.transaction(async (repo) => {
-      const retry = await repo.financeRequestByKey(context.clinic.id, key);
-      if (retry) return retry;
-      let patientId: string | null = null,
-        sourcePaymentId: string | null = null,
-        sourceCreditId: string | null = null,
-        chargeId: string | null = null,
-        categoryId: string | null = null,
+      if (requestedPatientId) await this.assertPatientBranchAccess(repo, context, requestedPatientId);
+      if (requestedCategoryId && !(await repo.expenseCategory(context.clinic.id, requestedCategoryId))) throw this.notFound("EXPENSE_CATEGORY_NOT_FOUND");
+      if (requestedChargeId && requestedPatientId && (await repo.patientChargeIds(context.clinic.id, requestedPatientId, [requestedChargeId])).length !== 1) throw this.notFound("CHARGE_NOT_FOUND");
+      if (requestedSourceCreditId) {
+        const credit = await repo.creditById(context.clinic.id, requestedSourceCreditId);
+        if (!credit || credit.patient_id !== requestedPatientId || credit.branch_id !== branchId) throw this.conflict("CREDIT_SOURCE_NOT_AVAILABLE");
+      }
+      if (requestedSourcePaymentId) {
+        const payment = await repo.lockPayment(context.clinic.id, requestedSourcePaymentId);
+        if (!payment || payment.patient_id !== requestedPatientId || payment.branch_id !== branchId) throw this.notFound("PAYMENT_NOT_FOUND");
+        if (requestAllocations.length) {
+          const allocationIds = new Set((await repo.paymentAllocations(context.clinic.id, requestedSourcePaymentId)).map((allocation) => allocation.id));
+          if (requestAllocations.some((allocation) => !allocationIds.has(allocation.paymentAllocationId))) throw this.invalid("allocations");
+        }
+      }
+      const replay = await this.resolveIdempotentCommand(repo, context.clinic.id, "FINANCE_REQUEST", key, commandFingerprint, () => repo.financeRequestByKey(context.clinic.id, key));
+      if (replay) return replay;
+      let patientId: string | null = requestedPatientId,
+        sourcePaymentId: string | null = requestedSourcePaymentId,
+        sourceCreditId: string | null = requestedSourceCreditId,
+        chargeId: string | null = requestedChargeId,
+        categoryId: string | null = requestedCategoryId,
         adjustmentType: string | null = null,
         newEffectiveAmount: string | null = null,
         method: PaymentMethod | null = null,
@@ -751,14 +898,12 @@ export class FinanceService {
         (await repo.clinicTimezone(context.clinic.id)) ?? "Africa/Cairo";
       businessDate = localDateAt(this.now(), timezone);
       if (type === "CLOSED_DAY_EXPENSE") {
-        categoryId = this.uuid(input.categoryId, "categoryId");
-        amount = this.positiveMoney(input.amount);
-        method = this.method(input.method);
-        businessDate = this.date(input.businessDate);
-        paidTo = this.optionalText(input.paidTo, 160);
-        description = this.optionalText(input.description, 240);
-        if (!(await repo.expenseCategory(context.clinic.id, categoryId)))
-          throw this.notFound("EXPENSE_CATEGORY_NOT_FOUND");
+        if (!categoryId) throw this.invalid("categoryId");
+        amount = requestAmount!;
+        method = requestMethod;
+        businessDate = requestBusinessDate!;
+        paidTo = requestPaidTo;
+        description = requestDescription;
         const day = await repo.lockCashDay(
           context.clinic.id,
           branchId,
@@ -767,13 +912,13 @@ export class FinanceService {
         if (!day || day.status !== "CLOSED")
           throw this.conflict("FINANCE_REQUEST_REQUIRES_CLOSED_DAY");
       } else {
-        patientId = this.uuid(input.patientId, "patientId");
+        if (!patientId) throw this.invalid("patientId");
         if (!(await repo.lockPatient(context.clinic.id, patientId)))
           throw this.notFound("PATIENT_NOT_FOUND");
         if (type === "CREDIT_REFUND") {
-          sourceCreditId = this.uuid(input.creditId, "creditId");
-          amount = this.positiveMoney(input.amount);
-          method = this.method(input.method);
+          if (!sourceCreditId) throw this.invalid("creditId");
+          amount = requestAmount!;
+          method = requestMethod;
           const source = (
             await repo.creditBalances(context.clinic.id, patientId, true)
           ).find((row) => row.id === sourceCreditId);
@@ -786,12 +931,12 @@ export class FinanceService {
           if (source.method !== method)
             throw this.conflict("REFUND_METHOD_NOT_ALLOWED");
           payload = {
-            externalReference: this.optionalText(input.externalReference, 180),
+            externalReference: requestExternalReference,
           };
         } else if (type === "PAYMENT_REFUND") {
-          sourcePaymentId = this.uuid(input.paymentId, "paymentId");
-          amount = this.positiveMoney(input.amount);
-          method = this.method(input.method);
+          if (!sourcePaymentId) throw this.invalid("paymentId");
+          amount = requestAmount!;
+          method = requestMethod;
           const payment = await repo.lockPayment(
             context.clinic.id,
             sourcePaymentId,
@@ -803,7 +948,7 @@ export class FinanceService {
             payment.status !== "POSTED"
           )
             throw this.notFound("PAYMENT_NOT_REFUNDABLE");
-          const allocations = this.refundAllocations(input.allocations),
+          const allocations = requestAllocations,
             available = new Map(
               (
                 await repo.paymentAllocations(
@@ -824,8 +969,7 @@ export class FinanceService {
             total += value;
           }
           if (total !== moneyToCents(amount)) throw this.invalid("allocations");
-          const correctObligation = input.correctObligation === true;
-          if (input.correctObligation !== undefined && typeof input.correctObligation !== "boolean") throw this.invalid("correctObligation");
+          const correctObligation = requestCorrectObligation;
           if (correctObligation) {
             const chargeIds = [...new Set(allocations.map((item) => available.get(item.paymentAllocationId)?.chargeId).filter(Boolean))] as string[];
             if (chargeIds.length !== 1) throw this.conflict("REFUND_CORRECTION_SOURCE_REQUIRED");
@@ -836,7 +980,7 @@ export class FinanceService {
           }
           payload = { allocations, correctObligation };
         } else if (type === "PAYMENT_REVERSAL") {
-          sourcePaymentId = this.uuid(input.paymentId, "paymentId");
+          if (!sourcePaymentId) throw this.invalid("paymentId");
           const payment = await repo.lockPayment(
             context.clinic.id,
             sourcePaymentId,
@@ -851,16 +995,14 @@ export class FinanceService {
           amount = money(payment.amount);
           method = payment.method;
         } else {
-          chargeId = this.uuid(input.chargeId, "chargeId");
+          if (!chargeId) throw this.invalid("chargeId");
           const charge = (
             await repo.outstandingCharges(context.clinic.id, patientId, true)
           ).find((row) => row.id === chargeId);
           if (!charge) throw this.notFound("CHARGE_NOT_FOUND");
           adjustmentType = type;
           if (type === "CHARGE_CORRECTION") {
-            newEffectiveAmount = this.nonNegativeMoney(
-              input.newEffectiveAmount,
-            );
+            newEffectiveAmount = requestNewEffectiveAmount;
             if (
               moneyToCents(newEffectiveAmount) < moneyToCents(charge.paid) ||
               newEffectiveAmount === money(charge.effectiveAmount)
@@ -875,7 +1017,7 @@ export class FinanceService {
                     moneyToCents(newEffectiveAmount),
             );
           } else {
-            amount = this.positiveMoney(input.amount);
+            amount = requestAmount!;
             if (moneyToCents(amount) > moneyToCents(charge.remaining))
               throw this.conflict("ADJUSTMENT_EXCEEDS_CHARGE_REMAINING");
           }
@@ -918,6 +1060,7 @@ export class FinanceService {
       const request = await repo.lockFinanceRequest(context.clinic.id, id);
       if (!request) throw this.notFound("FINANCE_REQUEST_NOT_FOUND");
       this.assertBranch(context, request.branch_id);
+      if (request.patient_id) await this.assertPatientBranchAccess(repo, context, request.patient_id);
       if (request.status === "REJECTED") return request;
       if (request.status !== "PENDING")
         throw this.conflict("FINANCE_REQUEST_NOT_REVIEWABLE");
@@ -948,6 +1091,7 @@ export class FinanceService {
       const request = await repo.lockFinanceRequest(context.clinic.id, id);
       if (!request) throw this.notFound("FINANCE_REQUEST_NOT_FOUND");
       this.assertBranch(context, request.branch_id);
+      if (request.patient_id) await this.assertPatientBranchAccess(repo, context, request.patient_id);
       if (request.status === "APPROVED") return request;
       if (request.status !== "PENDING")
         throw this.conflict("FINANCE_REQUEST_NOT_REVIEWABLE");
@@ -985,6 +1129,7 @@ export class FinanceService {
       const request = await repo.lockFinanceRequest(context.clinic.id, id);
       if (!request) throw this.notFound("FINANCE_REQUEST_NOT_FOUND");
       this.assertBranch(context, request.branch_id);
+      if (request.patient_id) await this.assertPatientBranchAccess(repo, context, request.patient_id);
       if (request.status === "EXECUTED") return request;
       if (
         !["APPROVED", "READY_TO_EXECUTE"].includes(request.status) ||
@@ -997,6 +1142,46 @@ export class FinanceService {
           typeof request.request_payload === "string"
             ? JSON.parse(request.request_payload)
             : (request.request_payload ?? {});
+      const executionFingerprint = financialCommandFingerprint(
+        "FINANCE_REQUEST_EXECUTION",
+        {
+          requestId: request.id,
+          requestVersion: request.request_version,
+          approvedVersion: request.approved_version,
+          requestType: request.request_type,
+          branchId: request.branch_id,
+          patientId: request.patient_id,
+          chargeId: request.charge_id,
+          sourcePaymentId: request.source_payment_id,
+          sourceCreditId: request.source_credit_id,
+          categoryId: request.category_id,
+          amount: request.amount === null ? null : money(request.amount),
+          paymentMethod: request.payment_method,
+          adjustmentType: request.adjustment_type,
+          newEffectiveAmount:
+            request.new_effective_amount === null
+              ? null
+              : money(request.new_effective_amount),
+          paidTo: request.paid_to,
+          description: request.description,
+          note: request.note,
+          payload,
+        },
+      );
+      await this.resolveIdempotentCommand(
+        repo,
+        context.clinic.id,
+        this.financeRequestExecutionOperation(request.request_type),
+        resultKey,
+        executionFingerprint,
+        () =>
+          this.financeRequestExecutionResult(
+            repo,
+            context.clinic.id,
+            request.request_type,
+            resultKey,
+          ),
+      );
       let entityType = "",
         entityId = "";
       if (request.request_type === "CLOSED_DAY_EXPENSE") {
@@ -1159,6 +1344,24 @@ export class FinanceService {
           if (!request.charge_id) throw this.conflict("FINANCE_REQUEST_STALE");
           await repo.lockPatient(context.clinic.id, request.patient_id);
           const correctionKey = `${resultKey}:CORRECTION`;
+          const correctionFingerprint = financialCommandFingerprint(
+            "FINANCE_REQUEST_CORRECTION",
+            {
+              requestId: request.id,
+              requestVersion: request.request_version,
+              patientId: request.patient_id,
+              chargeId: request.charge_id,
+              reason: request.note,
+            },
+          );
+          await this.resolveIdempotentCommand(
+            repo,
+            context.clinic.id,
+            "ADJUSTMENT",
+            correctionKey,
+            correctionFingerprint,
+            () => repo.adjustmentByKey(context.clinic.id, correctionKey),
+          );
           const existingCorrection = await repo.adjustmentByKey(context.clinic.id, correctionKey);
           if (!existingCorrection) {
             const charge = (await repo.outstandingCharges(context.clinic.id, request.patient_id, true)).find((row) => row.id === request.charge_id);
@@ -1361,6 +1564,98 @@ export class FinanceService {
   }
   private method(value: unknown) {
     return this.oneOf(value, PAYMENT_METHODS, "method");
+  }
+  private async assertPatientBranchAccess(
+    repository: KnexFinanceRepository,
+    context: AuthContext,
+    patientId: string,
+  ) {
+    const allowed = await repository.patientHasBranchRelationship(
+      context.clinic.id,
+      patientId,
+      context.branches.map((branch) => branch.id),
+    );
+    if (!allowed) throw this.notFound("PATIENT_NOT_FOUND");
+  }
+  private assertReplayBinding(
+    record: Record<string, unknown>,
+    expected: Record<string, string | null>,
+  ) {
+    if (Object.entries(expected).some(([field, value]) => (record[field] ?? null) !== value)) {
+      throw this.conflict("IDEMPOTENCY_KEY_REUSE");
+    }
+  }
+
+  private async resolveIdempotentCommand<T extends Record<string, unknown>>(
+    repo: KnexFinanceRepository,
+    clinicId: string,
+    operationType: string,
+    key: string,
+    requestFingerprint: string,
+    findResult: () => Promise<T | undefined>,
+  ): Promise<T | null> {
+    const [existingResult, existingCommand] = await Promise.all([
+      findResult(),
+      repo.idempotencyCommand(clinicId, operationType, key),
+    ]);
+    if (existingResult || existingCommand) {
+      if (!existingResult || !existingCommand)
+        throw this.conflict("IDEMPOTENCY_KEY_REUSE");
+      this.assertCommandFingerprint(existingCommand, requestFingerprint);
+      return existingResult;
+    }
+    const claim = await repo.claimIdempotencyCommand(
+      clinicId,
+      operationType,
+      key,
+      requestFingerprint,
+    );
+    this.assertCommandFingerprint(claim.row, requestFingerprint);
+    if (claim.created) return null;
+    const replay = await findResult();
+    if (!replay) throw this.conflict("IDEMPOTENCY_KEY_REUSE");
+    return replay;
+  }
+
+  private financeRequestExecutionResult(
+    repo: KnexFinanceRepository,
+    clinicId: string,
+    requestType: string,
+    key: string,
+  ): Promise<Record<string, unknown> | undefined> {
+    if (requestType === "CLOSED_DAY_EXPENSE")
+      return repo.expenseByKey(clinicId, key);
+    if (requestType === "CREDIT_REFUND")
+      return repo.creditRefundByKey(clinicId, key);
+    if (requestType === "PAYMENT_REFUND")
+      return repo.refundByKey(clinicId, key);
+    if (["DISCOUNT", "WRITE_OFF", "CHARGE_CORRECTION"].includes(requestType))
+      return repo.adjustmentByKey(clinicId, key);
+    if (requestType === "PAYMENT_REVERSAL")
+      return repo.paymentReversalByKey(clinicId, key);
+    throw this.conflict("FINANCE_REQUEST_NOT_EXECUTABLE");
+  }
+
+  private financeRequestExecutionOperation(requestType: string): string {
+    if (requestType === "CLOSED_DAY_EXPENSE") return "EXPENSE";
+    if (requestType === "CREDIT_REFUND") return "CREDIT_REFUND";
+    if (requestType === "PAYMENT_REFUND") return "REFUND";
+    if (["DISCOUNT", "WRITE_OFF", "CHARGE_CORRECTION"].includes(requestType))
+      return "ADJUSTMENT";
+    if (requestType === "PAYMENT_REVERSAL") return "PAYMENT_REVERSAL";
+    throw this.conflict("FINANCE_REQUEST_NOT_EXECUTABLE");
+  }
+
+  private assertCommandFingerprint(
+    command: Record<string, unknown> | undefined,
+    requestFingerprint: string,
+  ) {
+    if (
+      !command ||
+      Number(command.canonical_version) !== 1 ||
+      command.request_fingerprint !== requestFingerprint
+    )
+      throw this.conflict("IDEMPOTENCY_KEY_REUSE");
   }
   private assertChargePayable(charge: Record<string, unknown>) {
     if (charge.payableNow === false)

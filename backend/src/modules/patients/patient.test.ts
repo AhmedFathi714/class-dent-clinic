@@ -25,6 +25,7 @@ const CLINIC_A = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const CLINIC_B = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
 const USER_A = "11111111-1111-4111-8111-111111111111";
 const USER_B = "22222222-2222-4222-8222-222222222222";
+const BRANCH_A = "33333333-3333-4333-8333-333333333333";
 const ALL_PERMISSIONS = [
   "patients.search",
   "patients.view",
@@ -40,7 +41,7 @@ function context(clinicId: string, userId: string, permissions = ALL_PERMISSIONS
   return {
     user: { id: userId, username: "tester", email: "test@example.com", name: "Tester", initials: "T", status: "ACTIVE" },
     clinic: { id: clinicId, name: "Clinic" },
-    branches: [],
+    branches: [{ id: BRANCH_A, name: "Main" }],
     roles: ["OWNER"],
     permissions,
   };
@@ -57,6 +58,12 @@ class TestAuthenticator implements RequestAuthenticator {
         sessionId: "session-call-center",
       };
     }
+    if (token === "doctor") {
+      return {
+        context: { ...context(CLINIC_A, USER_A, ["patients.view", "patients.view_clinical", "clinical.visit.edit"]), roles: ["DOCTOR"] as AuthContext["roles"] },
+        sessionId: "session-doctor",
+      };
+    }
     throw new Error("bad token");
   }
 }
@@ -65,8 +72,8 @@ class MemoryAudit implements PatientAuditWriter, PatientHistoryReader {
   events: PatientAuditEvent[] = [];
   async record(event: PatientAuditEvent) { this.events.push(event); }
 
-  async list(clinicId: string, patientId: string, page: number, limit: number): Promise<PatientHistoryPage> {
-    const matching = this.events.filter((event) => event.clinicId === clinicId && event.patientId === patientId).reverse();
+  async list(clinicId: string, patientId: string, page: number, limit: number, actions: PatientAuditEvent["action"][]): Promise<PatientHistoryPage> {
+    const matching = this.events.filter((event) => event.clinicId === clinicId && event.patientId === patientId && actions.includes(event.action)).reverse();
     const items = matching.slice((page - 1) * limit, page * limit).map((event, index) => ({
       id: `audit-${index}`,
       type: event.action,
@@ -97,6 +104,22 @@ class MemoryUnitOfWork implements PatientUnitOfWork {
 }
 
 class MemoryPatients implements PatientRepository {
+  private registrationOrigins = new Map<string, { patientId: string; branchId: string }>();
+  async lockRegistration() {}
+  async findByRegistrationKey(clinicId: string, actorUserId: string, idempotencyKey: string) {
+    const origin = this.registrationOrigins.get(`${clinicId}:${actorUserId}:${idempotencyKey}`);
+    if (!origin) return null;
+    const patient = await this.findById(clinicId, origin.patientId);
+    return patient ? { patient, branchId: origin.branchId } : null;
+  }
+  async recordRegistrationOrigin(clinicId: string, patientId: string, branchId: string, actorUserId: string, idempotencyKey: string) {
+    this.registrationOrigins.set(`${clinicId}:${actorUserId}:${idempotencyKey}`, { patientId, branchId });
+  }
+  branchAccess = true;
+  async patientHasBranchRelationship() { return this.branchAccess; }
+  clinicalAccess = true;
+  async doctorCanAccessPatient() { return this.clinicalAccess; }
+  async appointmentBelongsToPatientInBranches() { return true; }
   async healthIntakes() { return []; }
   async createHealthIntake() { return null; }
   async lockHealthIntake() { return null; }
@@ -110,7 +133,7 @@ class MemoryPatients implements PatientRepository {
     const reviewedAt = new Date(); const value = { ...input, version: expectedVersion + 1, updatedAt: reviewedAt, lastReviewedAt: reviewedAt, reviewedBy: "Doctor", history: [{ version: expectedVersion + 1, reviewedAt, reviewedBy: "Doctor" }] }; this.medical.set(key, value); return value;
   }
   async dentalChart() { return []; }
-  async addDentalChartEvent(_clinicId: string, _patientId: string, actorUserId: string, input: { toothNumber: number; eventType: string; condition: string; surfaces: string[]; notes: string | null; visitId: string | null; treatmentPlanItemId: string | null }) { return { id: "dental-event", recordedBy: actorUserId, recordedAt: new Date(), ...input }; }
+  async addDentalChartEvent(_clinicId: string, _patientId: string, actorUserId: string, _branchIds: string[], input: { toothNumber: number; eventType: string; condition: string; surfaces: string[]; notes: string | null; visitId: string | null; treatmentPlanItemId: string | null }) { return { id: "dental-event", recordedBy: actorUserId, recordedAt: new Date(), ...input }; }
   patients: Patient[] = [];
   private ids = 0;
 
@@ -323,6 +346,17 @@ describe("Patient core API", () => {
     expect((await api().get(`/api/patients/${patient.id}`).set(auth())).body.data.id).toBe(patient.id);
   });
 
+  it("fails closed when a full patient workspace has no relationship to an authorized branch", async () => {
+    const patient = (await create()).body.data.patient;
+    repository.branchAccess = false;
+    const denied = await api().get(`/api/patients/${patient.id}`).set(auth());
+    const missing = await api().get("/api/patients/99999999-9999-4999-8999-999999999999").set(auth());
+    expect(denied.status).toBe(404);
+    expect(denied.body.error.code).toBe("PATIENT_NOT_FOUND");
+    expect(denied.body.error).toMatchObject(missing.body.error);
+    expect((await api().get(`/api/patients/${patient.id}`).set(auth("call-center"))).status).toBe(200);
+  });
+
   it("does not expose a patient across clinics", async () => {
     const patient = (await create()).body.data.patient;
     expect((await api().get(`/api/patients/${patient.id}`).set(auth("clinic-b"))).status).toBe(404);
@@ -448,6 +482,21 @@ describe("Patient core API", () => {
     expect(saved.status).toBe(201);
     expect(saved.body.data).toMatchObject({ toothNumber: 32, eventType: "FINDING", condition: "CARIES", surfaces: ["OCCLUSAL"] });
     expect(audit.events.at(-1)).toMatchObject({ action: "DENTAL_CHART_EVENT_ADDED", metadata: { toothNumber: 32 } });
+  });
+
+  it("denies a Doctor direct clinical access when the patient is not assigned in an allowed branch", async () => {
+    const patient = (await create()).body.data.patient;
+    repository.clinicalAccess = false;
+    expect((await api().get(`/api/patients/${patient.id}/medical-safety`).set(auth("doctor"))).status).toBe(403);
+    expect((await api().get(`/api/patients/${patient.id}/dental-chart`).set(auth("doctor"))).status).toBe(403);
+  });
+
+  it("filters clinical audit events out of the Call Center patient history projection", async () => {
+    const patient = (await create()).body.data.patient;
+    await api().post(`/api/patients/${patient.id}/dental-chart/events`).set(auth()).send({ toothNumber: 8, eventType: "FINDING", condition: "CARIES", surfaces: [] });
+    const response = await api().get(`/api/patients/${patient.id}/history`).set(auth("call-center"));
+    expect(response.status).toBe(200);
+    expect(response.body.data.items.map((item: { type: string }) => item.type)).toEqual(["PATIENT_CREATED"]);
   });
 
   it("returns paginated frontend-friendly administrative history", async () => {

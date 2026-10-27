@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Download, Eye, FilePlus2, Files, Printer, ShieldAlert } from 'lucide-react'
 import { Button } from '../../../shared/components/ui/Button'
@@ -15,13 +15,28 @@ const STATUS:Record<string,string>={UPLOADING:'جاري الرفع',VALIDATING:'
 const AGREEMENT_STATUS:Record<string,string>={DRAFT:'مسودة',REVIEW:'قيد المراجعة',ACTIVE:'نشط',SUPERSEDED:'نسخة سابقة'}
 
 export function PatientDocumentsPanel({patientId,patientName,fileNumber}:{patientId:string;patientName:string;fileNumber:string|null}){
-  const{accessToken,can,currentUser}=useAuth(),queryClient=useQueryClient()
+  const{accessToken,authorizationScopeKey,can,currentUser}=useAuth(),queryClient=useQueryClient()
+  const objectUrls=useRef(new Set<string>())
+  const previewWindows=useRef(new Set<Window>())
+  const downloadControllers=useRef(new Set<AbortController>())
+  const authorizationGeneration=useRef(0)
   const[uploadOpen,setUploadOpen]=useState(false),[printOpen,setPrintOpen]=useState(false),[filter,setFilter]=useState<'ALL'|DocumentCategory>('ALL')
-  const query=useQuery({queryKey:['patient-documents',patientId],queryFn:()=>documentApi.list(accessToken!,patientId),enabled:Boolean(accessToken&&can('patient_documents.list'))})
-  const agreements=useQuery({queryKey:['orthodontic-agreements',patientId],queryFn:()=>orthodonticAgreementApi.list(accessToken!,patientId),enabled:Boolean(accessToken&&can('patient_documents.print_financial'))})
-  const versions=useQuery({queryKey:['document-agreement-versions',patientId],queryFn:()=>documentApi.agreementVersions(accessToken!,patientId),enabled:Boolean(accessToken&&can('patient_documents.print_financial'))})
+  const query=useQuery({queryKey:['patient-documents',patientId,authorizationScopeKey],queryFn:()=>documentApi.list(accessToken!,patientId),enabled:Boolean(accessToken&&can('patient_documents.list'))})
+  const agreements=useQuery({queryKey:['orthodontic-agreements',patientId,authorizationScopeKey],queryFn:()=>orthodonticAgreementApi.list(accessToken!,patientId),enabled:Boolean(accessToken&&can('patient_documents.print_financial'))})
+  const versions=useQuery({queryKey:['document-agreement-versions',patientId,authorizationScopeKey],queryFn:()=>documentApi.agreementVersions(accessToken!,patientId),enabled:Boolean(accessToken&&can('patient_documents.print_financial'))})
   const rows=useMemo(()=>filter==='ALL'?query.data??[]:(query.data??[]).filter(row=>row.category===filter),[query.data,filter])
-  async function download(row:PatientAttachment,view=false){const file=await documentApi.download(accessToken!,row.id),url=URL.createObjectURL(file.blob);if(view&&row.detectedMimeType?.startsWith('image/'))window.open(url,'_blank','noopener,noreferrer');else{const link=document.createElement('a');link.href=url;link.download=file.filename||row.originalFilename;link.click()}setTimeout(()=>URL.revokeObjectURL(url),60_000)}
+  useEffect(()=>()=>{authorizationGeneration.current+=1;for(const controller of downloadControllers.current)controller.abort();downloadControllers.current.clear();for(const preview of previewWindows.current)if(!preview.closed)preview.close();previewWindows.current.clear();for(const url of objectUrls.current)URL.revokeObjectURL(url);objectUrls.current.clear()},[authorizationScopeKey])
+  async function download(row:PatientAttachment,view=false){
+    const generation=authorizationGeneration.current,controller=new AbortController();downloadControllers.current.add(controller)
+    try{
+      const file=await documentApi.download(accessToken!,row.id,controller.signal)
+      if(controller.signal.aborted||generation!==authorizationGeneration.current)return
+      const url=URL.createObjectURL(file.blob);objectUrls.current.add(url)
+      if(view&&row.detectedMimeType?.startsWith('image/')){const preview=window.open('about:blank','_blank');if(preview){preview.opener=null;preview.location.href=url;previewWindows.current.add(preview)}}else{const link=document.createElement('a');link.href=url;link.download=file.filename||row.originalFilename;link.click()}
+      setTimeout(()=>{URL.revokeObjectURL(url);objectUrls.current.delete(url)},60_000)
+    }catch(error){if(!(error instanceof DOMException&&error.name==='AbortError'))throw error}
+    finally{downloadControllers.current.delete(controller)}
+  }
   if(!can('patient_documents.list'))return null
   return <div className="mt-6 space-y-4">
     <div className="flex flex-wrap items-center justify-between gap-3"><div><h2 className="section-title">الصور والمستندات</h2><p className="section-description">ملفات خاصة؛ الوصول والتنزيل بيتسجلوا، ولا يوجد رابط عام دائم.</p></div><div className="flex gap-2">{(can('patient_documents.print_financial')||can('patient_documents.print_clinical'))&&<Button variant="secondary" icon={<Printer className="size-4"/>} onClick={()=>setPrintOpen(true)}>طباعة مستند</Button>}{(can('patient_documents.upload_administrative')||can('patient_documents.upload_clinical'))&&<Button icon={<FilePlus2 className="size-4"/>} onClick={()=>setUploadOpen(true)}>إضافة مستند</Button>}</div></div>

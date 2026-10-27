@@ -13,10 +13,10 @@ function displayValue(field: string, value: unknown): string {
 }
 
 export function PatientHistory({ patientId }: { patientId: string }) {
-  const { accessToken } = useAuth()
+  const { accessToken, authorizationScopeKey } = useAuth()
   const [page, setPage] = useState(1)
   const query = useQuery({
-    queryKey: ['patient-history', patientId, page],
+    queryKey: ['patient-history', patientId, page, authorizationScopeKey],
     queryFn: () => patientApi.history(accessToken!, patientId, page, 10),
     enabled: Boolean(accessToken),
   })

@@ -25,6 +25,10 @@ describe("FinanceService validation", () => {
     const actor = context(["payments.create"]), patientId = randomUUID(), chargeId = randomUUID();
     const repository: any = {
       transaction: async (work: (repo: typeof repository) => Promise<unknown>) => work(repository),
+      patientHasBranchRelationship: vi.fn().mockResolvedValue(true),
+      patientChargeIds: vi.fn().mockResolvedValue([chargeId]),
+      idempotencyCommand: vi.fn().mockResolvedValue(null),
+      claimIdempotencyCommand: vi.fn().mockImplementation(async (_clinicId: string, _operation: string, _key: string, requestFingerprint: string) => ({ created: true, row: { canonical_version: 1, request_fingerprint: requestFingerprint } })),
       paymentByKey: vi.fn().mockResolvedValue(null), lockPatient: vi.fn().mockResolvedValue({ id: patientId }),
       clinicTimezone: vi.fn().mockResolvedValue("Africa/Cairo"), lockCashDay: vi.fn().mockResolvedValue(null),
       patientBalance: vi.fn().mockResolvedValue("900.00"),
@@ -38,8 +42,11 @@ describe("FinanceService validation", () => {
     const actor = context(["payments.external_reference.correct"]); const paymentId = randomUUID(); const correction = { id: randomUUID(), old_external_reference: "OLD-REF", new_external_reference: "NEW-REF" };
     const repository: any = {
       transaction: async (work: (repo: typeof repository) => Promise<unknown>) => work(repository),
+      patientHasBranchRelationship: vi.fn().mockResolvedValue(true),
+      idempotencyCommand: vi.fn().mockResolvedValue(null),
+      claimIdempotencyCommand: vi.fn().mockImplementation(async (_clinicId: string, _operation: string, _key: string, requestFingerprint: string) => ({ created: true, row: { canonical_version: 1, request_fingerprint: requestFingerprint } })),
       externalReferenceCorrectionByKey: vi.fn().mockResolvedValue(null),
-      lockPayment: vi.fn().mockResolvedValue({ id: paymentId, branch_id: actor.branches[0].id, external_reference: "OLD-REF" }),
+      lockPayment: vi.fn().mockResolvedValue({ id: paymentId, patient_id: randomUUID(), branch_id: actor.branches[0].id, external_reference: "OLD-REF" }),
       correctPaymentExternalReference: vi.fn().mockResolvedValue(correction),
     };
     const service = new FinanceService(repository as never, () => new Date("2026-10-15T10:00:00.000Z"));

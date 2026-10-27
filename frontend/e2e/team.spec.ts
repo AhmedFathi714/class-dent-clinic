@@ -23,7 +23,7 @@ async function json(route: Route, data: unknown, status = 200) {
 async function setup(page: Page) {
   await page.route('**/api/compensation/monthly?*', route => json(route, []))
   await page.route('**/api/auth/refresh', (route) => json(route, ownerSession))
-  await page.route('**/api/auth/me', (route) => json(route, ownerSession))
+  await page.route('**/api/auth/{me,status}', (route) => json(route, ownerSession))
   await page.route('**/api/auth/account-reference-data', (route) => json(route, { roles: [{ id: 'role-reception', code: 'RECEPTION', name: 'الاستقبال' }], branches: [{ id: 'branch-1', name: 'فيصل' }] }))
   await page.route('**/api/doctors?*', (route) => json(route, []))
   await page.route('**/api/employees?*', (route) => json(route, { items: [employee], page: 1, limit: 100, total: 1, totalPages: 1 }))
@@ -72,7 +72,7 @@ test('unauthorized Team actions stay hidden on mobile', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 })
   const viewer = { ...ownerSession, permissions: ['employees.view'] }
   await page.route('**/api/auth/refresh', (route) => json(route, viewer))
-  await page.route('**/api/auth/me', (route) => json(route, viewer))
+  await page.route('**/api/auth/{me,status}', (route) => json(route, viewer))
   await page.route('**/api/employees?*', (route) => json(route, { items: [employee], page: 1, limit: 100, total: 1, totalPages: 1 }))
   await page.goto('/team')
   await expect(page.getByRole('heading', { name: 'الفريق' })).toBeVisible()
@@ -168,7 +168,7 @@ test('Owner sends a complete role-targeted management announcement with success 
   await page.route('**/api/employees?*', route => json(route, { items: [employee], page: 1, limit: 100, total: 1, totalPages: 1 }))
   const administrator = { ...ownerSession, permissions: [...ownerSession.permissions, 'settings.manage', 'announcements.send', 'notifications.view'] }
   await page.route('**/api/auth/refresh', (route) => json(route, administrator))
-  await page.route('**/api/auth/me', (route) => json(route, administrator))
+  await page.route('**/api/auth/{me,status}', (route) => json(route, administrator))
   await page.route('**/api/settings', (route) => json(route, {
     clinic: { id: 'clinic-1', name: 'Class Dent', code: 'CLASS_DENT', timezone: 'Africa/Cairo' },
     branches: [{ id: 'branch-1', name: 'فيصل', code: 'MAIN', isActive: true }],

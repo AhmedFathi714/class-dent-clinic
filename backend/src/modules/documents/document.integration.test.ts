@@ -21,6 +21,7 @@ describe.skipIf(!enabled)(
   () => {
     let clinicId = "",
       branchId = "",
+      otherBranchId = "",
       ownerId = "",
       receptionId = "",
       patientId = "",
@@ -37,6 +38,7 @@ describe.skipIf(!enabled)(
         "patient_documents.download_administrative",
         "patient_documents.print_financial",
       ],
+      branchIds = [branchId],
     ): AuthContext => ({
       user: {
         id: userId,
@@ -47,7 +49,7 @@ describe.skipIf(!enabled)(
         status: "ACTIVE",
       },
       clinic: { id: clinicId, name: "Class Dent" },
-      branches: [{ id: branchId, name: "Synthetic Documents Branch" }],
+      branches: branchIds.map((id) => ({ id, name: "Synthetic Documents Branch" })),
       roles: [userId === ownerId ? "OWNER" : "RECEPTION"],
       permissions,
     });
@@ -93,6 +95,13 @@ describe.skipIf(!enabled)(
           .where({ clinic_id: clinicId, user_id: receptionId })
           .first()
       ).branch_id;
+      otherBranchId = randomUUID();
+      await db("branches").insert({
+        id: otherBranchId,
+        clinic_id: clinicId,
+        code: `DOC-${otherBranchId.slice(0, 6)}`,
+        name: "Synthetic Documents Other Branch",
+      });
       patientId = randomUUID();
       await db("patients").insert({
         id: patientId,
@@ -162,6 +171,49 @@ describe.skipIf(!enabled)(
       await expect(
         service().download(callCenter, row.id),
       ).rejects.toMatchObject({ statusCode: 403 });
+    });
+
+    it("denies cross-branch download, quarantine and replacement without state or audit side effects", async () => {
+      const administrativePermissions = [
+        "patient_documents.list",
+        "patient_documents.upload_administrative",
+        "patient_documents.download_administrative",
+        "patient_documents.quarantine",
+      ];
+      const otherBranchOwner = context(ownerId, administrativePermissions, [otherBranchId]);
+      const branchAOwner = context(ownerId, administrativePermissions, [branchId]);
+      const protectedDocument = await service().upload(
+        otherBranchOwner,
+        patientId,
+        metadata("document-cross-branch-0011", { branchId: otherBranchId }),
+        png,
+      );
+      const auditBefore = await db("audit_logs").where({
+        action: "PATIENT_ATTACHMENT_QUARANTINED",
+        entity_id: protectedDocument.id,
+      }).count<{ count: string }>("* as count").first();
+
+      await expect(service().download(branchAOwner, protectedDocument.id)).rejects.toMatchObject({ statusCode: 403, code: "AUTH_FORBIDDEN" });
+      await expect(service().quarantine(branchAOwner, protectedDocument.id, "Synthetic unauthorized attempt")).rejects.toMatchObject({ statusCode: 403, code: "AUTH_FORBIDDEN" });
+      await expect(service().quarantine(branchAOwner, protectedDocument.id, "Synthetic repeated unauthorized attempt")).rejects.toMatchObject({ statusCode: 403, code: "AUTH_FORBIDDEN" });
+      expect(await db("patient_attachments").where({ id: protectedDocument.id }).first()).toMatchObject({ availability_status: "AVAILABLE", quarantined_by: null, quarantined_at: null, quarantine_reason: null });
+      expect(await db("audit_logs").where({ action: "PATIENT_ATTACHMENT_QUARANTINED", entity_id: protectedDocument.id }).count<{ count: string }>("* as count").first()).toEqual(auditBefore);
+
+      await expect(service().upload(
+        branchAOwner,
+        patientId,
+        metadata("document-cross-branch-replacement-0012", {
+          supersedesAttachmentId: protectedDocument.id,
+          supersessionReason: "Synthetic forbidden cross-branch replacement",
+        }),
+        png,
+      )).rejects.toMatchObject({ statusCode: 403, code: "AUTH_FORBIDDEN" });
+      expect(await db("patient_attachments").where({ idempotency_key: "document-cross-branch-replacement-0012" }).count<{ count: string }>("* as count").first()).toMatchObject({ count: "0" });
+
+      const quarantined = await service().quarantine(otherBranchOwner, protectedDocument.id, "Synthetic authorized quarantine");
+      expect(quarantined.status).toBe("QUARANTINED");
+      expect(await db("audit_logs").where({ action: "PATIENT_ATTACHMENT_QUARANTINED", entity_id: protectedDocument.id, actor_user_id: ownerId }).count<{ count: string }>("* as count").first()).toMatchObject({ count: "1" });
+      await expect(service().quarantine(otherBranchOwner, randomUUID(), "Synthetic missing document")).rejects.toMatchObject({ statusCode: 404, code: "DOCUMENT_NOT_FOUND" });
     });
 
     it("quarantines mismatched and unsupported bytes without making them downloadable", async () => {

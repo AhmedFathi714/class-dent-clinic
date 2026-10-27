@@ -33,7 +33,7 @@ interface DentalChartProps {
 }
 
 export function DentalChart({ patientId, visitId, readOnly = false, onAddToPlan, onAddPerformed, planEditor, performedEditor, currentPlanItems, currentPerformedLines }: DentalChartProps) {
-  const { accessToken, can } = useAuth()
+  const { accessToken, authorizationScopeKey, can } = useAuth()
   const client = useQueryClient()
   const [selectedTeeth, setSelectedTeeth] = useState<number[]>([1])
   const [multiSelect, setMultiSelect] = useState(false)
@@ -42,8 +42,8 @@ export function DentalChart({ patientId, visitId, readOnly = false, onAddToPlan,
   const [draft, setDraft] = useState<FindingDraft>(() => ({ ...EMPTY_FINDING_DRAFT }))
   const selectedTooth = selectedTeeth[0] ?? 1
   const targetTooth = selectedTeeth.length===1 ? selectedTeeth[0] : treatmentTooth!==null&&selectedTeeth.includes(treatmentTooth)?treatmentTooth:null
-  const query = useQuery({ queryKey: ['dental-chart', patientId], queryFn: () => patientApi.dentalChart(accessToken!, patientId), enabled: Boolean(accessToken && can('patients.view_clinical')) })
-  const journey = useQuery({ queryKey: ['patient-journey', patientId], queryFn: () => journeyApi.patientJourney(accessToken!, patientId), enabled: Boolean(accessToken && can('patients.view_clinical')) })
+  const query = useQuery({ queryKey: ['dental-chart', patientId, authorizationScopeKey], queryFn: () => patientApi.dentalChart(accessToken!, patientId), enabled: Boolean(accessToken && can('patients.view_clinical')) })
+  const journey = useQuery({ queryKey: ['patient-journey', patientId, authorizationScopeKey], queryFn: () => journeyApi.patientJourney(accessToken!, patientId), enabled: Boolean(accessToken && can('patients.view_clinical')) })
   const byTooth = useMemo(() => new Map(Array.from({ length: 32 }, (_, index) => {
     const toothNumber = index + 1
     return [toothNumber, (query.data ?? []).filter((event) => event.toothNumber === toothNumber)]

@@ -225,6 +225,14 @@ export class AuthService {
     return (await this.authenticateRequest(accessToken)).context;
   }
 
+  async authorizationStatus(accessToken: string): Promise<AuthContext> {
+    const { userId, sessionId } = this.tokenService.verifyAccessToken(accessToken);
+    const context = await this.repository.getAuthorizationStatus(userId, sessionId, new Date());
+    if (!context || !context.isActive) throw this.unauthenticated();
+    const { isActive: _isActive, ...safeContext } = context;
+    return safeContext;
+  }
+
   async authenticateRequest(
     accessToken: string,
   ): Promise<{ context: AuthContext; sessionId: string }> {

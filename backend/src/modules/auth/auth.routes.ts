@@ -34,6 +34,7 @@ export function createAuthRouter(dependencies: AuthRouterDependencies): Router {
   router.post("/refresh", authRateLimit(rateLimiter, { action: "REFRESH", limit: 60, windowMs: minutes(15) }), auth.refresh);
   router.post("/logout", authenticated, auth.logout);
   router.get("/me", authenticated, auth.me);
+  router.get("/status", auth.status);
 
   router.post("/invitations/accept", authRateLimit(rateLimiter, { action: "ACCEPT_INVITATION", limit: 5, windowMs: minutes(15) }), auth.acceptInvitation);
   router.post("/forgot-password", authRateLimit(rateLimiter, { action: "FORGOT_PASSWORD", limit: 5, windowMs: minutes(60) }), auth.requestForgotPassword);

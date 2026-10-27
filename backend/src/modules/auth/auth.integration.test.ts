@@ -11,6 +11,7 @@ describe.skipIf(!runDatabaseTests)("Auth email identity PostgreSQL integration",
   const clinicA = randomUUID();
   const clinicB = randomUUID();
   const primaryUserId = randomUUID();
+  const statusSessionId = randomUUID();
   const email = "identity.case@example.invalid";
 
   beforeAll(async () => {
@@ -30,6 +31,7 @@ describe.skipIf(!runDatabaseTests)("Auth email identity PostgreSQL integration",
   });
 
   afterAll(async () => {
+    await db("auth_sessions").where({ id: statusSessionId }).delete();
     await db("users").whereIn("clinic_id", [clinicA, clinicB]).delete();
     await db("clinics").whereIn("id", [clinicA, clinicB]).delete();
     await db.destroy();
@@ -61,5 +63,50 @@ describe.skipIf(!runDatabaseTests)("Auth email identity PostgreSQL integration",
     const found = await repository.findUserByEmail(email.toUpperCase());
     expect(found?.id).toBe(primaryUserId);
     await expect(repository.userIdentityExists(clinicB, "unused.username", email.toUpperCase())).resolves.toBe(true);
+  });
+
+  it("hydrates current authorization in one read-only status query and honors revocation", async () => {
+    const activeUser = await db("users as user")
+      .select("user.*")
+      .join("user_branches as user_branch", "user_branch.user_id", "user.id")
+      .join("branches as branch", "branch.id", "user_branch.branch_id")
+      .where({ "user.status": "ACTIVE", "branch.code": "MAIN" })
+      .whereNotNull("user.password_hash")
+      .first<any>();
+    expect(activeUser).toBeTruthy();
+    const alternateBranchId = randomUUID();
+    await db("branches").insert({
+      id: alternateBranchId,
+      clinic_id: activeUser.clinic_id,
+      code: `AUTH_ALT_${alternateBranchId.slice(0, 8)}`,
+      name: "000 Authorization Alternate",
+    });
+    await db("user_branches").insert({
+      clinic_id: activeUser.clinic_id,
+      user_id: activeUser.id,
+      branch_id: alternateBranchId,
+    });
+    const lastActiveAt = new Date("2026-10-27T10:00:00.000Z");
+    await db("auth_sessions").insert({
+      id: statusSessionId,
+      user_id: activeUser.id,
+      expires_at: new Date("2099-01-01T00:00:00.000Z"),
+      last_active_at: lastActiveAt,
+    });
+    const repository = new KnexAuthRepository();
+    const canonicalContext = await repository.getAuthContext(activeUser.id);
+    const context = await repository.getAuthorizationStatus(activeUser.id, statusSessionId, new Date());
+    expect(context).toMatchObject({ user: { id: activeUser.id }, clinic: { id: activeUser.clinic_id }, isActive: true });
+    expect(context?.branches).toEqual(canonicalContext?.branches);
+    const persisted = await db("auth_sessions").select("last_active_at").where({ id: statusSessionId }).first<any>();
+    expect(new Date(persisted.last_active_at).toISOString()).toBe(lastActiveAt.toISOString());
+    await db("clinics").where({ id: activeUser.clinic_id }).update({ is_active: false });
+    await expect(repository.getAuthorizationStatus(activeUser.id, statusSessionId, new Date())).resolves.toBeNull();
+    await expect(repository.getAuthContext(activeUser.id)).resolves.toBeNull();
+    await db("clinics").where({ id: activeUser.clinic_id }).update({ is_active: true });
+    await db("auth_sessions").where({ id: statusSessionId }).update({ revoked_at: new Date(), revoked_reason: "TEST" });
+    await expect(repository.getAuthorizationStatus(activeUser.id, statusSessionId, new Date())).resolves.toBeNull();
+    await db("user_branches").where({ user_id: activeUser.id, branch_id: alternateBranchId }).delete();
+    await db("branches").where({ id: alternateBranchId }).delete();
   });
 });

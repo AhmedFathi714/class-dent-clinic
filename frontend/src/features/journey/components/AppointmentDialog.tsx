@@ -19,15 +19,16 @@ interface Props { open:boolean;appointment?:Appointment|null;defaultDoctorId?:st
 
 export function AppointmentDialog(props:Props) {
   const { open, appointment, defaultDoctorId, initialBranchId, initialDate, initialTime, initialPatient, followUpTaskId, slotExceptionId, waitlistRequestId, followUpContext, lockDoctor=false, lockBranch=false, initialPurpose, initialDuration, source, presentation='dialog', onChangeSlot, onClose, onSaved } = props
-  const { accessToken, currentUser, can } = useAuth()
+  const { accessToken, authorizationScopeKey, currentUser, can } = useAuth()
   const pendingBooking = useRef<{signature:string;key:string}|null>(null)
+  const defaultBranchId = currentUser?.branches[0]?.id
   const bookingKey = (signature:string) => {
     if(pendingBooking.current?.signature!==signature)pendingBooking.current={signature,key:crypto.randomUUID()}
     return pendingBooking.current.key
   }
   const today = new Date().toLocaleDateString('en-CA',{timeZone:'Africa/Cairo'})
   const [patient,setPatient]=useState<AppointmentPatient|null>(initialPatient??null),[search,setSearch]=useState(''),[createPatient,setCreatePatient]=useState(false)
-  const [doctorId,setDoctorId]=useState(defaultDoctorId??''),[branchId,setBranchId]=useState(initialBranchId??currentUser?.branches[0]?.id??'')
+  const [doctorId,setDoctorId]=useState(defaultDoctorId??''),[branchId,setBranchId]=useState(initialBranchId??defaultBranchId??'')
   const [date,setDate]=useState(initialDate??today),[time,setTime]=useState(initialTime??''),[purpose,setPurpose]=useState<AppointmentPurpose>(initialPurpose??'DENTAL_EXAM')
   const [duration,setDuration]=useState(initialDuration??(initialPurpose==='TREATMENT_SESSION'?0:durations[initialPurpose??'DENTAL_EXAM'])),[reason,setReason]=useState(''),[step,setStep]=useState(initialPatient?(initialPurpose?3:2):1)
   const [serviceId,setServiceId]=useState('')
@@ -36,7 +37,7 @@ export function AppointmentDialog(props:Props) {
   const patientFirst=source==='CALL_CENTER'&&!appointment&&!lockedSlot
   const debounced=useDebouncedValue(search.trim(),250)
 
-  useEffect(()=>{if(!open)return;const instant=appointment?new Date(appointment.plannedStartAt):null;setPatient(initialPatient??null);setDoctorId(appointment?.doctorId??defaultDoctorId??'');setBranchId(appointment?.branchId??initialBranchId??currentUser?.branches[0]?.id??'');setDate(instant?instant.toLocaleDateString('en-CA',{timeZone:'Africa/Cairo'}):initialDate??today);setTime(instant?instant.toLocaleTimeString('en-GB',{timeZone:'Africa/Cairo',hour:'2-digit',minute:'2-digit'}):initialTime??'');setPurpose(appointment?.purpose??initialPurpose??'DENTAL_EXAM');setDuration(appointment?.durationMinutes??initialDuration??(initialPurpose==='TREATMENT_SESSION'?0:durations[initialPurpose??'DENTAL_EXAM']));setServiceId(appointment?.quotedServiceId??'');setStep(initialPatient?(initialPurpose?3:2):1);setAllowAnother(false);setPatientAgreed(false);setError('')},[open,appointment,defaultDoctorId,initialBranchId,initialDate,initialTime,initialPatient,initialPurpose,initialDuration,currentUser?.branches,today])
+  useEffect(()=>{if(!open)return;const instant=appointment?new Date(appointment.plannedStartAt):null;setPatient(initialPatient??null);setDoctorId(appointment?.doctorId??defaultDoctorId??'');setBranchId(appointment?.branchId??initialBranchId??defaultBranchId??'');setDate(instant?instant.toLocaleDateString('en-CA',{timeZone:'Africa/Cairo'}):initialDate??today);setTime(instant?instant.toLocaleTimeString('en-GB',{timeZone:'Africa/Cairo',hour:'2-digit',minute:'2-digit'}):initialTime??'');setPurpose(appointment?.purpose??initialPurpose??'DENTAL_EXAM');setDuration(appointment?.durationMinutes??initialDuration??(initialPurpose==='TREATMENT_SESSION'?0:durations[initialPurpose??'DENTAL_EXAM']));setServiceId(appointment?.quotedServiceId??'');setStep(initialPatient?(initialPurpose?3:2):1);setAllowAnother(false);setPatientAgreed(false);setError('')},[open,appointment,defaultDoctorId,initialBranchId,initialDate,initialTime,initialPatient,initialPurpose,initialDuration,defaultBranchId,today])
   useEffect(()=>{if(!appointment)setDuration(purpose==='TREATMENT_SESSION'?(initialDuration??0):durations[purpose])},[appointment,purpose,initialDuration])
 
   const patients=useQuery({queryKey:['appointment-patient-search',debounced],queryFn:()=>patientApi.list(accessToken!,{q:debounced,page:1,limit:6,status:'ACTIVE'}),enabled:Boolean(open&&accessToken&&!appointment&&debounced.length>=2)})
@@ -44,7 +45,7 @@ export function AppointmentDialog(props:Props) {
   const services=useQuery({queryKey:['booking-services'],queryFn:()=>journeyApi.services(accessToken!),enabled:Boolean(open&&accessToken&&!appointment&&source!=='CALL_CENTER')})
   const availability=useQuery({queryKey:['availability',date,doctorId,branchId,purpose,followUpTaskId,slotExceptionId,appointment?.id],queryFn:()=>journeyApi.availability(accessToken!,{date,doctorId,branchId,purpose,followUpTaskId,slotExceptionId,appointmentId:appointment?.id}),enabled:Boolean(open&&accessToken&&doctorId&&branchId&&date)})
   const nearest=useQuery({queryKey:['nearest-booking-availability',today,branchId,doctorId,purpose],queryFn:()=>journeyApi.nearestAvailability(accessToken!,{fromDate:today,branchId,purpose,followUpTaskId,slotExceptionId,lookahead:14,...(doctorId?{doctorId}:{})}),enabled:Boolean(open&&accessToken&&patientFirst&&patient&&branchId)})
-  const journey=useQuery({queryKey:['patient-journey-booking',patient?.id],queryFn:()=>journeyApi.patientJourney(accessToken!,patient!.id),enabled:Boolean(open&&accessToken&&patient&&!appointment)})
+  const journey=useQuery({queryKey:['patient-journey-booking',patient?.id,authorizationScopeKey],queryFn:()=>journeyApi.patientJourney(accessToken!,patient!.id),enabled:Boolean(open&&accessToken&&patient&&!appointment)})
   const selectedDoctor=doctors.data?.find(item=>item.id===doctorId)
   const selectedBranch=currentUser?.branches.find(item=>item.id===branchId)
   const eligibleDoctors=useMemo(()=>doctors.data?.filter(doctor=>doctor.employee.workBranches.some(branch=>branch.id===branchId))??[],[doctors.data,branchId])

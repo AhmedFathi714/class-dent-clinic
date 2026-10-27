@@ -8,8 +8,8 @@ import { patientApi } from '../../patients/api/patientApi'
 import { MedicalSafetyCard } from '../../patients/components/MedicalSafetyCard'
 
 export function MedicalSafetyAlerts({patientId}:{patientId:string}){
-  const{accessToken,can}=useAuth();const[editing,setEditing]=useState(false)
-  const query=useQuery({queryKey:['patient-medical-safety',patientId],queryFn:()=>patientApi.medicalSafety(accessToken!,patientId),enabled:Boolean(accessToken&&can('patients.view_clinical'))})
+  const{accessToken,authorizationScopeKey,can}=useAuth();const[editing,setEditing]=useState(false)
+  const query=useQuery({queryKey:['patient-medical-safety',patientId,authorizationScopeKey],queryFn:()=>patientApi.medicalSafety(accessToken!,patientId),enabled:Boolean(accessToken&&can('patients.view_clinical'))})
   if(query.isLoading)return <p role="status" className="mt-5 text-sm">جاري مراجعة التنبيهات الصحية…</p>
   if(query.isError)return <p role="alert" className="mt-5 text-sm text-danger">تعذر تحميل التنبيهات الصحية. أعد مراجعة التاريخ الصحي قبل العلاج.</p>
   if(!query.data)return null

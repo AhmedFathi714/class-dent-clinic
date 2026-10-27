@@ -1,6 +1,7 @@
 import type { Knex } from 'knex'
 import { db } from '../../../shared/database/knex'
 import { normalizeMoney } from '../../../shared/money'
+import { patientHasBranchRelationship } from '../../../shared/authorization/patient-branch-access'
 
 type Connection = Knex | Knex.Transaction
 type Row = Record<string, any>
@@ -14,6 +15,7 @@ export class AgreementRepository {
   }
 
   patient(clinicId: string, patientId: string) { return this.connection('patients').where({ clinic_id: clinicId, id: patientId }).first() }
+  patientHasBranchRelationship(clinicId: string, patientId: string, branchIds: string[]) { return patientHasBranchRelationship(this.connection, clinicId, patientId, branchIds) }
   orthodonticCase(clinicId: string, caseId: string, lock = false) { const query = this.connection('orthodontic_cases').where({ clinic_id: clinicId, id: caseId }); if (lock) query.forUpdate(); return query.first() }
   currentForCase(clinicId: string, caseId: string) { return this.connection('orthodontic_financial_agreements').where({ clinic_id: clinicId, orthodontic_case_id: caseId }).whereIn('status', ['DRAFT', 'REVIEW', 'ACTIVE']).first() }
   agreementByKey(clinicId: string, key: string) { return this.connection('orthodontic_financial_agreements').where({ clinic_id: clinicId, activation_idempotency_key: key }).first() }
@@ -86,7 +88,16 @@ export class AgreementRepository {
 
   amendmentByKey(clinicId: string, key: string) { return this.connection('orthodontic_due_date_amendments').where({ clinic_id: clinicId, idempotency_key: key }).first() }
   lockObligation(clinicId: string, id: string) { return this.connection('orthodontic_agreement_obligations as obligation').select('obligation.*', 'balance.outstanding_amount').join('charges as charge', 'charge.agreement_obligation_id', 'obligation.id').join('charge_financial_balances as balance', 'balance.id', 'charge.id').where({ 'obligation.clinic_id': clinicId, 'obligation.id': id }).forUpdate('obligation').first() }
-  lockAmendment(clinicId: string, id: string) { return this.connection('orthodontic_due_date_amendments').where({ clinic_id: clinicId, id }).forUpdate().first() }
+  lockAmendment(clinicId: string, id: string) {
+    return this.connection('orthodontic_due_date_amendments as amendment')
+      .select('amendment.*', 'obligation.branch_id')
+      .join('orthodontic_agreement_obligations as obligation', function () {
+        this.on('obligation.id', '=', 'amendment.obligation_id').andOn('obligation.clinic_id', '=', 'amendment.clinic_id')
+      })
+      .where({ 'amendment.clinic_id': clinicId, 'amendment.id': id })
+      .forUpdate('amendment')
+      .first()
+  }
   async createAmendment(input: Row) { const [row] = await this.connection('orthodontic_due_date_amendments').insert(input).returning('*'); return row }
   async updateAmendment(clinicId: string, id: string, fields: Row) { const [row] = await this.connection('orthodontic_due_date_amendments').where({ clinic_id: clinicId, id }).update(fields).returning('*'); return row }
 

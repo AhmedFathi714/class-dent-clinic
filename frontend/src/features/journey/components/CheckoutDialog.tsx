@@ -8,10 +8,10 @@ import { journeyApi, type Appointment, type PaymentMethod } from '../api/journey
 import { completeCheckoutFlow } from '../lib/checkoutFlow'
 
 export function CheckoutDialog({ appointment, onClose, onSaved }: { appointment: Appointment; onClose: () => void; onSaved: () => void }) {
-  const { accessToken } = useAuth(); const [amount, setAmount] = useState(''); const [method, setMethod] = useState<PaymentMethod>('CASH'); const [saving, setSaving] = useState(false); const [error, setError] = useState(''); const [paymentPosted, setPaymentPosted] = useState(false)
+  const { accessToken, authorizationScopeKey } = useAuth(); const [amount, setAmount] = useState(''); const [method, setMethod] = useState<PaymentMethod>('CASH'); const [saving, setSaving] = useState(false); const [error, setError] = useState(''); const [paymentPosted, setPaymentPosted] = useState(false)
   const paymentKey = useRef(crypto.randomUUID()); const checkoutKey = useRef(crypto.randomUUID())
-  const account = useQuery({ queryKey: ['patient-journey', appointment.patientId], queryFn: () => journeyApi.patientJourney(accessToken!, appointment.patientId), enabled: Boolean(accessToken) })
-  const financialAccount = useQuery({ queryKey: ['patient-account', appointment.patientId], queryFn: () => journeyApi.patientAccount(accessToken!, appointment.patientId), enabled: Boolean(accessToken) })
+  const account = useQuery({ queryKey: ['patient-journey', appointment.patientId, authorizationScopeKey], queryFn: () => journeyApi.patientJourney(accessToken!, appointment.patientId), enabled: Boolean(accessToken) })
+  const financialAccount = useQuery({ queryKey: ['patient-account', appointment.patientId, authorizationScopeKey], queryFn: () => journeyApi.patientAccount(accessToken!, appointment.patientId), enabled: Boolean(accessToken) })
   const visit = account.data?.visits.find((item) => item.appointmentId === appointment.id)
   const totals = account.data?.account
   const visitOutstanding = financialAccount.data?.outstandingCharges.filter(charge=>charge.visitId===visit?.id&&charge.payableNow!==false).reduce((total,charge)=>total+Number(charge.remaining),0) ?? 0

@@ -21,7 +21,7 @@ export const documentApi={
   list:(token:string,patientId:string)=>request<PatientAttachment[]>(token,`/patients/${patientId}/attachments`),
   agreementVersions:(token:string,patientId:string)=>request<AgreementVersionOption[]>(token,`/patients/${patientId}/agreement-versions`),
   upload:(token:string,patientId:string,file:File,metadata:Record<string,unknown>)=>request<PatientAttachment>(token,`/patients/${patientId}/attachments`,{method:'POST',headers:{'Content-Type':'application/octet-stream','X-Document-Metadata':toBase64Url(JSON.stringify({...metadata,originalFilename:file.name}))},body:file}),
-  download:async(token:string,id:string)=>{const response=await fetch(`/api/documents/attachments/${id}/content`,{credentials:'include',headers:{Authorization:`Bearer ${token}`}});if(!response.ok)await responseError(response);return{blob:await response.blob(),filename:contentFilename(response.headers.get('content-disposition'))}},
+  download:async(token:string,id:string,signal?:AbortSignal)=>{const response=await fetch(`/api/documents/attachments/${id}/content`,{credentials:'include',headers:{Authorization:`Bearer ${token}`},signal});if(!response.ok)await responseError(response);return{blob:await response.blob(),filename:contentFilename(response.headers.get('content-disposition'))}},
   quarantine:(token:string,id:string,reason:string)=>request<PatientAttachment>(token,`/attachments/${id}/quarantine`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({reason})}),
   printSnapshot:(token:string,patientId:string,input:Record<string,unknown>)=>request<PrintSnapshot>(token,`/patients/${patientId}/print-snapshots`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(input)}),
 }

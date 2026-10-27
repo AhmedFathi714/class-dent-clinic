@@ -1,9 +1,11 @@
 import type { AuthContext } from "../../auth/auth.types";
+import { randomUUID } from "node:crypto";
 import { AppError } from "../../../shared/errors/appError";
 import { moneyToCents } from "../../../shared/money";
 import type { PatientRepository } from "../contracts/patient.repository";
 import type { PatientUnitOfWork } from "../contracts/patient-unit-of-work";
 import type { PatientHistoryReader } from "../contracts/patient-history-reader";
+import type { PatientAuditAction } from "../contracts/patient-audit-writer";
 import {
   PATIENT_GENDERS,
   PATIENT_STATUSES,
@@ -30,6 +32,8 @@ export type PatientInput = {
   referralSource?: unknown;
   referralSourceNote?: unknown;
   allowPossibleDuplicate?: unknown;
+  registrationBranchId?: unknown;
+  idempotencyKey?: unknown;
 };
 
 export class PatientService {
@@ -42,7 +46,19 @@ export class PatientService {
   async create(context: AuthContext, input: PatientInput) {
     const fields = this.validateCreate(input);
     const allowPossibleDuplicate = this.duplicateOverride(input.allowPossibleDuplicate);
+    const registrationBranchId = this.registrationBranch(context, input.registrationBranchId);
+    const idempotencyKey = input.idempotencyKey === undefined
+      ? randomUUID()
+      : this.requiredString(input.idempotencyKey, "idempotencyKey", 8, 120);
     return this.unitOfWork.execute(async ({ patients, audit }) => {
+      await patients.lockRegistration(context.clinic.id, context.user.id, idempotencyKey, fields.normalizedPhone);
+      const retry = await patients.findByRegistrationKey(context.clinic.id, context.user.id, idempotencyKey);
+      if (retry) {
+        if (retry.branchId !== registrationBranchId || !this.sameRegistration(retry.patient, fields)) {
+          throw new AppError("Patient registration idempotency key was already used", 409, "PATIENT_IDEMPOTENCY_KEY_REUSED");
+        }
+        return { patient: this.patientProjection(context, retry.patient), duplicateCandidates: [] };
+      }
       const duplicateCandidates = await patients.findDuplicateCandidates(context.clinic.id, fields);
       if (duplicateCandidates.length > 0 && !allowPossibleDuplicate) {
         throw new AppError(
@@ -53,6 +69,7 @@ export class PatientService {
         );
       }
       const patient = await patients.create(context.clinic.id, context.user.id, fields);
+      await patients.recordRegistrationOrigin(context.clinic.id, patient.id, registrationBranchId, context.user.id, idempotencyKey);
       const duplicateOverride = duplicateCandidates.length > 0
         ? {
             confirmed: true as const,
@@ -62,6 +79,7 @@ export class PatientService {
         : undefined;
       await audit.record({
         clinicId: context.clinic.id,
+        branchId: registrationBranchId,
         actorUserId: context.user.id,
         patientId: patient.id,
         action: "PATIENT_CREATED",
@@ -71,25 +89,45 @@ export class PatientService {
     });
   }
 
+  private registrationBranch(context: AuthContext, value: unknown): string {
+    const branchId = value === undefined && context.branches.length === 1
+      ? context.branches[0].id
+      : this.uuidValue(value, "registrationBranchId");
+    if (!context.branches.some((branch) => branch.id === branchId)) {
+      throw new AppError("Registration branch is outside the authenticated scope", 403, "AUTH_BRANCH_FORBIDDEN");
+    }
+    return branchId;
+  }
+
+  private sameRegistration(patient: Patient, fields: PatientWriteFields): boolean {
+    return (Object.entries(fields) as Array<[keyof PatientWriteFields, PatientWriteFields[keyof PatientWriteFields]]>)
+      .every(([field, value]) => patient[field] === value);
+  }
+
   async search(context: AuthContext, criteria: PatientSearchCriteria) {
     const page = await this.repository.search(context.clinic.id, criteria);
-    return { ...page, items: page.items.map((patient) => this.patientProjection(context, patient)) };
+    return { ...page, items: page.items.map((patient) => this.minimalPatientProjection(patient)) };
   }
 
   async get(context: AuthContext, patientId: string) {
     this.assertUuid(patientId);
     const patient = await this.repository.findById(context.clinic.id, patientId);
     if (!patient) throw new AppError("Patient was not found", 404, "PATIENT_NOT_FOUND");
+    if (!this.isMinimalClinicWideRole(context)) await this.assertPatientBranchAccess(context, patientId);
+    await this.assertDoctorPatientAccess(context, patientId);
     return this.patientProjection(context, patient);
   }
 
   async history(context: AuthContext, patientId: string, page: number, limit: number) {
     await this.get(context, patientId);
-    return this.historyReader.list(context.clinic.id, patientId, page, limit);
+    const actions: PatientAuditAction[] = ["PATIENT_CREATED", "PATIENT_FILE_ISSUED", "PATIENT_UPDATED", "PATIENT_DEACTIVATED", "PATIENT_REACTIVATED"];
+    if (context.permissions.includes("patients.view_clinical")) actions.push("PATIENT_MEDICAL_SAFETY_UPDATED", "PATIENT_HEALTH_INTAKE_CAPTURED", "PATIENT_HEALTH_INTAKE_CONFIRMED", "DENTAL_CHART_EVENT_ADDED");
+    return this.historyReader.list(context.clinic.id, patientId, page, limit, actions);
   }
 
   async medicalSafety(context: AuthContext, patientId: string) {
     await this.get(context, patientId);
+    await this.assertDoctorPatientAccess(context, patientId);
     return (await this.repository.medicalSafety(context.clinic.id, patientId)) ?? {
       allergies: null,
       chronicConditions: null,
@@ -104,17 +142,19 @@ export class PatientService {
     };
   }
 
-  async healthIntakes(context: AuthContext, patientId: string) { await this.get(context, patientId); return this.repository.healthIntakes(context.clinic.id, patientId); }
+  async healthIntakes(context: AuthContext, patientId: string) { await this.get(context, patientId); return this.repository.healthIntakes(context.clinic.id, patientId, context.branches.map((branch) => branch.id)); }
 
   async createHealthIntake(context: AuthContext, patientId: string, input: Record<string, unknown>) {
-    await this.get(context, patientId); const appointmentId = this.uuidValue(input.appointmentId, "appointmentId"); const complaint = this.optionalString(input.complaint, "complaint", 2000); const changeStatus = this.enumValue(input.changeStatus, ["FIRST_VISIT", "NO_CHANGE", "CHANGE_REPORTED", "UNKNOWN"] as const, "changeStatus"); const questionnaire = this.patientReportedQuestionnaire(input.questionnaire);
+    await this.get(context, patientId); const appointmentId = this.uuidValue(input.appointmentId, "appointmentId");
+    if (!(await this.repository.appointmentBelongsToPatientInBranches(context.clinic.id, patientId, appointmentId, context.branches.map((branch) => branch.id)))) throw new AppError("Appointment was not found for this patient", 404, "APPOINTMENT_NOT_FOUND");
+    const complaint = this.optionalString(input.complaint, "complaint", 2000); const changeStatus = this.enumValue(input.changeStatus, ["FIRST_VISIT", "NO_CHANGE", "CHANGE_REPORTED", "UNKNOWN"] as const, "changeStatus"); const questionnaire = this.patientReportedQuestionnaire(input.questionnaire);
     try { return await this.unitOfWork.execute(async ({ patients, audit }) => { const intake = await patients.createHealthIntake(context.clinic.id, patientId, context.user.id, { appointmentId, complaint, changeStatus, questionnaire }); if (!intake) throw new AppError("Appointment was not found for this patient", 404, "APPOINTMENT_NOT_FOUND"); await audit.record({ clinicId: context.clinic.id, actorUserId: context.user.id, patientId, action: "PATIENT_HEALTH_INTAKE_CAPTURED", metadata: { appointmentId, changeStatus, source: "PATIENT_REPORTED" } }); return intake; }); }
     catch (error) { if (typeof error === "object" && error && "constraint" in error && String((error as { constraint?: string }).constraint) === "patient_health_intakes_appointment_unique") throw new AppError("Health intake already exists for appointment", 409, "PATIENT_HEALTH_INTAKE_EXISTS"); throw error; }
   }
 
   async confirmHealthIntake(context: AuthContext, patientId: string, intakeId: string, input: Record<string, unknown>) {
-    await this.get(context, patientId); this.assertUuid(intakeId); const expectedVersion = input.expectedMedicalVersion; if (typeof expectedVersion !== "number" || !Number.isInteger(expectedVersion) || expectedVersion < 0) throw this.invalid("expectedMedicalVersion");
-    return this.unitOfWork.execute(async ({ patients, audit }) => { const intake = await patients.lockHealthIntake(context.clinic.id, patientId, intakeId); if (!intake) throw new AppError("Health intake was not found", 404, "PATIENT_HEALTH_INTAKE_NOT_FOUND"); if (intake.review_state !== "PENDING_DOCTOR_REVIEW") { const rows = await patients.healthIntakes(context.clinic.id, patientId); return rows.find((row) => row.id === intakeId) ?? null; }
+    await this.get(context, patientId); await this.assertDoctorPatientAccess(context, patientId); this.assertUuid(intakeId); const expectedVersion = input.expectedMedicalVersion; if (typeof expectedVersion !== "number" || !Number.isInteger(expectedVersion) || expectedVersion < 0) throw this.invalid("expectedMedicalVersion");
+    return this.unitOfWork.execute(async ({ patients, audit }) => { const branchIds = context.branches.map((branch) => branch.id); const intake = await patients.lockHealthIntake(context.clinic.id, patientId, intakeId, branchIds); if (!intake) throw new AppError("Health intake was not found", 404, "PATIENT_HEALTH_INTAKE_NOT_FOUND"); if (intake.review_state !== "PENDING_DOCTOR_REVIEW") { const rows = await patients.healthIntakes(context.clinic.id, patientId, branchIds); return rows.find((row) => row.id === intakeId) ?? null; }
       const current = await patients.medicalSafety(context.clinic.id, patientId);
       if (intake.change_status === "NO_CHANGE") {
         if (!current || current.version !== expectedVersion) throw new AppError("Medical safety information changed on another screen", 409, "PATIENT_MEDICAL_SAFETY_CONFLICT");
@@ -129,6 +169,7 @@ export class PatientService {
 
   async saveMedicalSafety(context: AuthContext, patientId: string, input: Record<string, unknown>) {
     await this.get(context, patientId);
+    await this.assertDoctorPatientAccess(context, patientId);
     const expectedVersion = input.expectedVersion;
     if (typeof expectedVersion !== "number" || !Number.isInteger(expectedVersion) || expectedVersion < 0) throw this.invalid("expectedVersion");
     const fields = ["allergies", "chronicConditions", "currentMedications", "importantMedicalNotes"] as const;
@@ -143,11 +184,12 @@ export class PatientService {
 
   async dentalChart(context: AuthContext, patientId: string) {
     await this.get(context, patientId);
-    return this.repository.dentalChart(context.clinic.id, patientId);
+    return this.repository.dentalChart(context.clinic.id, patientId, context.branches.map((branch) => branch.id));
   }
 
   async addDentalChartEvent(context: AuthContext, patientId: string, input: Record<string, unknown>) {
     await this.get(context, patientId);
+    await this.assertDoctorPatientAccess(context, patientId);
     const toothNumber = Number(input.toothNumber);
     if (!Number.isInteger(toothNumber) || toothNumber < 1 || toothNumber > 32) throw this.invalid("toothNumber");
     const eventType = this.enumValue(input.eventType, ["FINDING", "WORK_COMPLETED", "PLANNED_TREATMENT"] as const, "eventType");
@@ -158,7 +200,7 @@ export class PatientService {
     const notes = this.optionalString(input.notes, "notes", 2000);
     if (condition === "OTHER" && !notes) throw this.invalid("notes");
     return this.unitOfWork.execute(async ({ patients, audit }) => {
-      const event = await patients.addDentalChartEvent(context.clinic.id, patientId, context.user.id, { toothNumber, eventType, condition, surfaces, notes, visitId, treatmentPlanItemId });
+      const event = await patients.addDentalChartEvent(context.clinic.id, patientId, context.user.id, context.branches.map((branch) => branch.id), { toothNumber, eventType, condition, surfaces, notes, visitId, treatmentPlanItemId });
       if (!event) throw new AppError("Dental chart link does not belong to this patient", 400, "PATIENT_INVALID_INPUT");
       await audit.record({ clinicId: context.clinic.id, actorUserId: context.user.id, patientId, action: "DENTAL_CHART_EVENT_ADDED", metadata: { toothNumber, eventType, condition } });
       return event;
@@ -167,6 +209,7 @@ export class PatientService {
 
   async update(context: AuthContext, patientId: string, input: PatientInput): Promise<Patient> {
     this.assertUuid(patientId);
+    await this.assertPatientBranchAccess(context, patientId);
     const fields = this.validateUpdate(input);
     return this.unitOfWork.execute(async ({ patients, audit }) => {
       const before = await patients.findById(context.clinic.id, patientId);
@@ -197,6 +240,7 @@ export class PatientService {
   private async setActive(context: AuthContext, patientId: string, active: boolean, reason?: string): Promise<Patient> {
     this.assertUuid(patientId);
     if (!context.roles.includes("OWNER")) throw new AppError("Only Owner can change patient status", 403, "AUTH_FORBIDDEN");
+    await this.assertPatientBranchAccess(context, patientId);
     const cleanReason = reason === undefined ? undefined : this.optionalString(reason, "reason", 500);
     return this.unitOfWork.execute(async ({ patients, audit }) => {
       if (!active) {
@@ -244,9 +288,11 @@ export class PatientService {
   }
 
   private patientProjection(context: AuthContext, patient: Patient) {
-    const callCenterOnly = context.roles.includes("CALL_CENTER")
-      && !context.roles.some((role) => role === "OWNER" || role === "RECEPTION" || role === "DOCTOR");
-    if (!callCenterOnly) return patient;
+    if (!this.isMinimalClinicWideRole(context)) return patient;
+    return this.minimalPatientProjection(patient);
+  }
+
+  private minimalPatientProjection(patient: Patient) {
     return {
       id: patient.id,
       fileNumber: patient.fileNumber,
@@ -255,6 +301,31 @@ export class PatientService {
       normalizedPhone: patient.normalizedPhone,
       status: patient.status,
     };
+  }
+
+  private isMinimalClinicWideRole(context: AuthContext) {
+    return context.roles.some((role) => role === "CALL_CENTER" || role === "CONFIRMATION_AGENT")
+      && !context.roles.some((role) => role === "OWNER" || role === "RECEPTION" || role === "DOCTOR");
+  }
+
+  private async assertPatientBranchAccess(context: AuthContext, patientId: string) {
+    const allowed = await this.repository.patientHasBranchRelationship(
+      context.clinic.id,
+      patientId,
+      context.branches.map((branch) => branch.id),
+    );
+    if (!allowed) throw new AppError("Patient was not found", 404, "PATIENT_NOT_FOUND");
+  }
+
+  private async assertDoctorPatientAccess(context: AuthContext, patientId: string) {
+    if (!context.roles.includes("DOCTOR") || context.roles.includes("OWNER")) return;
+    const allowed = await this.repository.doctorCanAccessPatient(
+      context.clinic.id,
+      context.user.id,
+      patientId,
+      context.branches.map((branch) => branch.id),
+    );
+    if (!allowed) throw new AppError("Patient clinical record is not assigned to this Doctor", 403, "PATIENT_CLINICAL_ACCESS_FORBIDDEN");
   }
 
   private validateUpdate(input: PatientInput): PatientUpdateFields {

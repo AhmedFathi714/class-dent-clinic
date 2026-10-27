@@ -15,11 +15,34 @@ function session(permissions: string[], roles = ['OWNER']) {
   }
 }
 
+function expiringToken(subject: string, expiresInMs: number) {
+  const encode = (value: object) => Buffer.from(JSON.stringify(value)).toString('base64url')
+  return `${encode({ alg: 'none', typ: 'JWT' })}.${encode({ sub: subject, exp: Math.floor((Date.now() + expiresInMs) / 1000) })}.synthetic`
+}
+
+function scopedSession(input: {
+  userId?: string
+  branches: Array<{ id: string; name: string }>
+  roles: string[]
+  permissions: string[]
+  expiresInMs: number
+}) {
+  const userId = input.userId ?? 'owner-1'
+  return {
+    user: { id: userId, username: userId, email: `${userId}@example.invalid`, name: `Synthetic ${userId}`, initials: 'S', status: 'ACTIVE' },
+    clinic: { id: 'clinic-1', name: 'Class Dent' },
+    branches: input.branches,
+    roles: input.roles,
+    permissions: input.permissions,
+    accessToken: expiringToken(userId, input.expiresInMs),
+  }
+}
+
 async function authenticate(page: Page, permissions: string[], roles?: string[]) {
   await page.route('**/api/orthodontic-agreements/patients/*', route => fulfill(route, { activeCase: null, agreements: [] }))
   const data = session(permissions, roles)
   await page.route('**/api/auth/refresh', (route) => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ success: true, data }) }))
-  await page.route('**/api/auth/me', (route) => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ success: true, data }) }))
+  await page.route('**/api/auth/{me,status}', (route) => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ success: true, data }) }))
   await page.route('**/api/patients/*/journey', (route) => fulfill(route, { appointments: [], visits: [], treatmentPlans: [], charges: [], payments: [], contactAttempts: [] }))
   await page.route('**/api/finance/daily-summary?*', (route) => fulfill(route, { businessDate: '2026-10-14', cashDay: { status: 'OPEN' }, expectedPhysicalCash: '0.00' }))
 }
@@ -142,6 +165,387 @@ test('patient document upload protects the selected patient draft and keeps fail
   await page.getByRole('button',{name:'رفع المستند'}).click()
   await expect.poll(()=>uploadAttempts).toBe(2)
   await expect(page.getByText('تم حفظ المستند الخاص بنجاح')).toBeVisible()
+})
+
+test('live authorization reduction removes cached documents and finance UI, then reloads restored access', async ({ page }) => {
+  const broadPermissions = ['patients.view', 'patient_documents.list', 'patient_documents.download_administrative', 'patient_accounts.view', 'payments.view']
+  const narrowPermissions = ['patients.view', 'patient_documents.list', 'patient_documents.download_administrative']
+  const branchB = { id: 'branch-b', name: 'Branch B' }
+  const branchA = { id: 'branch-a', name: 'Branch A' }
+  const broad = () => scopedSession({ branches: [branchB], roles: ['OWNER'], permissions: broadPermissions, expiresInMs: 15 * 60_000 })
+  const narrow = () => scopedSession({ branches: [branchA], roles: ['RECEPTION'], permissions: narrowPermissions, expiresInMs: 15 * 60_000 })
+  let authorizationState: 'broad' | 'narrow' = 'broad'
+  let documentRequests = 0
+  let delayDownload = false
+  let markDownloadStarted: () => void = () => undefined
+  let releaseDownload: () => void = () => undefined
+  const downloadStarted = new Promise<void>((resolve) => { markDownloadStarted = resolve })
+  const downloadReleased = new Promise<void>((resolve) => { releaseDownload = resolve })
+  const privateDocument = { id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', patientId: basePatient.id, branchId: branchB.id, category: 'PATIENT_DOCUMENT', title: 'مستند خاص بفرع B', originalFilename: 'branch-b.png', detectedMimeType: 'image/png', uploadedAt: '2026-10-25T10:00:00.000Z', uploadedByName: 'Synthetic Owner', status: 'AVAILABLE', scanStatus: 'CLEAN' }
+  await page.route('**/api/auth/refresh', route => fulfill(route, broad()))
+  await page.route('**/api/auth/{me,status}', route => fulfill(route, authorizationState === 'broad' ? broad() : narrow()))
+  await page.route(`**/api/patients/${basePatient.id}`, route => fulfill(route, basePatient))
+  await page.route(`**/api/patients/${basePatient.id}/journey`, route => fulfill(route, { appointments: [], visits: [], treatmentPlans: [], account: null, timeline: [], bookingContext: { classification: 'NEW', lastCompletedVisit: null, activeFollowUp: null } }))
+  await page.route(`**/api/finance/patient-accounts/${basePatient.id}`, route => fulfill(route, { patient: { id: basePatient.id, fullName: basePatient.fullName, fileNumber: basePatient.fileNumber }, summary: { charges: '0.00', payments: '0.00', remaining: '0.00', credit: '0.00' }, outstandingCharges: [], payments: [], ledger: [] }))
+  await page.route('**/api/orthodontic-agreements/patients/*', route => fulfill(route, { activeCase: null, agreements: [] }))
+  await page.route(`**/api/documents/patients/${basePatient.id}/attachments`, route => {
+    documentRequests += 1
+    return fulfill(route, authorizationState === 'broad' ? [privateDocument] : [])
+  })
+  await page.route(`**/api/documents/attachments/${privateDocument.id}/content`, async route => {
+    if (delayDownload) {
+      markDownloadStarted()
+      await downloadReleased
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: 'image/png',
+      headers: { 'Content-Disposition': "inline; filename*=UTF-8''branch-b.png" },
+      body: Buffer.from('synthetic-private-image'),
+    })
+  })
+  await page.goto(`/patients/${basePatient.id}?tab=documents`)
+  await expect(page.getByText(privateDocument.title)).toBeVisible()
+  await expect(page.getByRole('button', { name: 'تنزيل' })).toBeVisible()
+  await expect(page.getByRole('tab', { name: 'الحساب والدفع' })).toBeVisible()
+  const previewPromise = page.context().waitForEvent('page')
+  await page.getByRole('button', { name: 'عرض' }).click()
+  const preview = await previewPromise
+  expect(preview.isClosed()).toBe(false)
+
+  authorizationState = 'narrow'
+  await expect(page.getByText(privateDocument.title)).toHaveCount(0, { timeout: 3_000 })
+  await expect(page.getByRole('button', { name: 'تنزيل' })).toHaveCount(0)
+  await expect(page.getByRole('tab', { name: 'الحساب والدفع' })).toHaveCount(0)
+  await expect(page.getByText('لا توجد مستندات في هذا التصنيف.')).toBeVisible()
+  await expect.poll(() => preview.isClosed()).toBe(true)
+
+  authorizationState = 'broad'
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')))
+  await expect(page.getByText(privateDocument.title)).toBeVisible({ timeout: 2_000 })
+  await expect(page.getByRole('tab', { name: 'الحساب والدفع' })).toBeVisible()
+  expect(documentRequests).toBeGreaterThanOrEqual(3)
+
+  delayDownload = true
+  const pagesBeforeDelayedDownload = page.context().pages().length
+  await page.getByRole('button', { name: 'عرض' }).click()
+  await downloadStarted
+  authorizationState = 'narrow'
+  await expect(page.getByText(privateDocument.title)).toHaveCount(0, { timeout: 3_000 })
+  releaseDownload()
+  await page.waitForTimeout(250)
+  expect(page.context().pages()).toHaveLength(pagesBeforeDelayedDownload)
+})
+
+test('normal 15-minute session detects live authorization reduction within three seconds', async ({ page }) => {
+  const branchB = { id: 'branch-b', name: 'Branch B' }
+  const branchA = { id: 'branch-a', name: 'Branch A' }
+  const broad = () => scopedSession({
+    branches: [branchB],
+    roles: ['OWNER'],
+    permissions: ['patients.view', 'patient_documents.list', 'patient_documents.download_administrative', 'patient_accounts.view', 'payments.view'],
+    expiresInMs: 15 * 60_000,
+  })
+  const narrow = () => scopedSession({
+    branches: [branchA],
+    roles: ['RECEPTION'],
+    permissions: ['patients.view', 'patient_documents.list', 'patient_documents.download_administrative'],
+    expiresInMs: 15 * 60_000,
+  })
+  let meRequests = 0
+  let authorizationRevoked = false
+  const privateDocument = {
+    id: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee',
+    patientId: basePatient.id,
+    branchId: branchB.id,
+    category: 'PATIENT_DOCUMENT',
+    title: 'مستند خاص أزيلت صلاحيته',
+    originalFilename: 'revoked-branch.pdf',
+    detectedMimeType: 'application/pdf',
+    uploadedAt: '2026-10-27T10:00:00.000Z',
+    uploadedByName: 'Synthetic Owner',
+    status: 'AVAILABLE',
+    scanStatus: 'CLEAN',
+  }
+
+  await page.route('**/api/auth/refresh', route => fulfill(route, broad()))
+  await page.route('**/api/auth/{me,status}', async route => {
+    meRequests += 1
+    if (authorizationRevoked && route.request().url().endsWith('/status')) {
+      await new Promise(resolve => setTimeout(resolve, 500))
+    }
+    return fulfill(route, authorizationRevoked ? narrow() : broad())
+  })
+  await page.route(`**/api/patients/${basePatient.id}`, route => fulfill(route, basePatient))
+  await page.route(`**/api/patients/${basePatient.id}/journey`, route => fulfill(route, { appointments: [], visits: [], treatmentPlans: [], account: null, timeline: [], bookingContext: { classification: 'NEW', lastCompletedVisit: null, activeFollowUp: null } }))
+  await page.route(`**/api/finance/patient-accounts/${basePatient.id}`, route => fulfill(route, { patient: { id: basePatient.id, fullName: basePatient.fullName, fileNumber: basePatient.fileNumber }, summary: { charges: '0.00', payments: '0.00', remaining: '0.00', credit: '0.00' }, outstandingCharges: [], payments: [], ledger: [] }))
+  await page.route('**/api/orthodontic-agreements/patients/*', route => fulfill(route, { activeCase: null, agreements: [] }))
+  await page.route(`**/api/documents/patients/${basePatient.id}/attachments`, route => fulfill(route, authorizationRevoked ? [] : [privateDocument]))
+
+  await page.goto(`/patients/${basePatient.id}?tab=documents`)
+  await expect(page.getByText(privateDocument.title)).toBeVisible()
+  await expect(page.getByRole('tab', { name: 'الحساب والدفع' })).toBeVisible()
+
+  const meRequestsBeforeRevocation = meRequests
+  authorizationRevoked = true
+  await expect(page.getByText(privateDocument.title)).toHaveCount(0, { timeout: 3_000 })
+  await expect(page.getByRole('tab', { name: 'الحساب والدفع' })).toHaveCount(0)
+  expect(meRequests).toBeGreaterThan(meRequestsBeforeRevocation)
+})
+
+test('authorization reduction closes an already-open sensitive finance action', async ({ page }) => {
+  const broad = () => scopedSession({
+    branches: [{ id: 'branch-b', name: 'Branch B' }],
+    roles: ['OWNER'],
+    permissions: ['patients.view', 'patient_accounts.view', 'financial_adjustments.create'],
+    expiresInMs: 15 * 60_000,
+  })
+  const narrow = () => scopedSession({
+    branches: [{ id: 'branch-a', name: 'Branch A' }],
+    roles: ['RECEPTION'],
+    permissions: ['patients.view'],
+    expiresInMs: 15 * 60_000,
+  })
+  let authorizationRevoked = false
+  const charge = { id: 'ffffffff-ffff-4fff-8fff-ffffffffffff', visitId: 'visit-1', serviceName: 'علاج مالي خاص', doctorName: 'د. اصطناعي', toothNumbers: [16], originalAmount: '1200.00', effectiveAmount: '1200.00', paid: '0.00', remaining: '1200.00', finalizedAt: '2026-10-27T10:00:00.000Z' }
+  await page.route('**/api/auth/refresh', route => fulfill(route, broad()))
+  await page.route('**/api/auth/{me,status}', route => fulfill(route, authorizationRevoked ? narrow() : broad()))
+  await page.route(`**/api/patients/${basePatient.id}`, route => fulfill(route, basePatient))
+  await page.route(`**/api/patients/${basePatient.id}/journey`, route => fulfill(route, { appointments: [], visits: [], treatmentPlans: [], account: null, timeline: [], bookingContext: { classification: 'NEW', lastCompletedVisit: null, activeFollowUp: null } }))
+  await page.route(`**/api/finance/patient-accounts/${basePatient.id}`, route => fulfill(route, {
+    patient: { id: basePatient.id, fullName: basePatient.fullName, fileNumber: basePatient.fileNumber },
+    summary: { charges: '1200.00', payments: '0.00', remaining: '1200.00', credit: '0.00' },
+    outstandingCharges: [charge], credits: [], payments: [], ledger: [], ordinaryTreatmentAgreements: [],
+  }))
+  await page.route('**/api/orthodontic-agreements/patients/*', route => fulfill(route, { activeCase: null, agreements: [] }))
+
+  await page.goto(`/patients/${basePatient.id}?tab=account`)
+  await page.getByRole('button', { name: 'تعديل مالي' }).click()
+  await expect(page.getByRole('heading', { name: `تعديل مالي — ${charge.serviceName}` })).toBeVisible()
+
+  authorizationRevoked = true
+  await expect(page.getByRole('heading', { name: `تعديل مالي — ${charge.serviceName}` })).toHaveCount(0, { timeout: 3_000 })
+})
+
+test('browser focus revalidates a normal session without waiting for the next interval', async ({ page }) => {
+  const branchB = { id: 'branch-b', name: 'Branch B' }
+  const branchA = { id: 'branch-a', name: 'Branch A' }
+  const broad = () => scopedSession({
+    branches: [branchB], roles: ['OWNER'],
+    permissions: ['patients.view', 'patient_documents.list', 'patient_documents.download_administrative', 'patient_accounts.view'],
+    expiresInMs: 15 * 60_000,
+  })
+  const narrow = () => scopedSession({
+    branches: [branchA], roles: ['RECEPTION'],
+    permissions: ['patients.view', 'patient_documents.list', 'patient_documents.download_administrative'],
+    expiresInMs: 15 * 60_000,
+  })
+  let authorizationRevoked = false
+  let meRequests = 0
+  await page.route('**/api/auth/refresh', route => fulfill(route, broad()))
+  await page.route('**/api/auth/{me,status}', async route => {
+    meRequests += 1
+    if (authorizationRevoked && route.request().url().endsWith('/status')) {
+      await new Promise(resolve => setTimeout(resolve, 500))
+    }
+    return fulfill(route, authorizationRevoked ? narrow() : broad())
+  })
+  await page.route(`**/api/patients/${basePatient.id}`, route => fulfill(route, basePatient))
+  await page.route(`**/api/patients/${basePatient.id}/journey`, route => fulfill(route, { appointments: [], visits: [], treatmentPlans: [], account: null, timeline: [], bookingContext: { classification: 'NEW', lastCompletedVisit: null, activeFollowUp: null } }))
+  await page.route(`**/api/finance/patient-accounts/${basePatient.id}`, route => fulfill(route, { patient: { id: basePatient.id, fullName: basePatient.fullName, fileNumber: basePatient.fileNumber }, summary: { charges: '0.00', payments: '0.00', remaining: '0.00', credit: '0.00' }, outstandingCharges: [], payments: [], ledger: [] }))
+  await page.route(`**/api/documents/patients/${basePatient.id}/attachments`, route => fulfill(route, []))
+  await page.route('**/api/orthodontic-agreements/patients/*', route => fulfill(route, { activeCase: null, agreements: [] }))
+
+  await page.goto(`/patients/${basePatient.id}?tab=documents`)
+  await expect(page.getByRole('tab', { name: 'الحساب والدفع' })).toBeVisible()
+  const startupMeRequests = meRequests
+  await expect.poll(() => meRequests, { timeout: 3_000 }).toBeGreaterThan(startupMeRequests)
+  await page.waitForTimeout(150)
+
+  authorizationRevoked = true
+  const requestsBeforeFocus = meRequests
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')))
+
+  await expect(page.getByLabel('جاري التحقق من صلاحية الوصول')).toBeVisible({ timeout: 250 })
+  await expect(page.getByRole('heading', { name: basePatient.fullName })).toHaveCount(0)
+  await expect(page.getByRole('tab', { name: 'الحساب والدفع' })).toHaveCount(0, { timeout: 1_000 })
+  expect(meRequests).toBeGreaterThan(requestsBeforeFocus)
+})
+
+test('disabled session fails closed during live authorization validation', async ({ page }) => {
+  const active = () => scopedSession({
+    branches: [{ id: 'branch-b', name: 'Branch B' }],
+    roles: ['OWNER'],
+    permissions: ['patients.view', 'patient_documents.list', 'patient_documents.download_administrative'],
+    expiresInMs: 15 * 60_000,
+  })
+  let disabled = false
+  await page.route('**/api/auth/refresh', route => fulfill(route, active()))
+  await page.route('**/api/auth/{me,status}', route => disabled
+    ? fulfill(route, { error: { code: 'AUTH_UNAUTHENTICATED', message: 'Authentication is required' } }, 401)
+    : fulfill(route, active()))
+  await page.route(`**/api/patients/${basePatient.id}`, route => fulfill(route, basePatient))
+  await page.route(`**/api/patients/${basePatient.id}/journey`, route => fulfill(route, { appointments: [], visits: [], treatmentPlans: [], account: null, timeline: [], bookingContext: { classification: 'NEW', lastCompletedVisit: null, activeFollowUp: null } }))
+  await page.route(`**/api/documents/patients/${basePatient.id}/attachments`, route => fulfill(route, []))
+  await page.route('**/api/orthodontic-agreements/patients/*', route => fulfill(route, { activeCase: null, agreements: [] }))
+
+  await page.goto(`/patients/${basePatient.id}?tab=documents`)
+  await expect(page.getByRole('heading', { name: basePatient.fullName })).toBeVisible()
+  disabled = true
+
+  await expect(page).toHaveURL(/\/login$/, { timeout: 3_000 })
+  await expect(page.getByRole('heading', { name: basePatient.fullName })).toHaveCount(0)
+})
+
+test('a brief authorization outage keeps the verified workspace visible and recovers without logout', async ({ page }) => {
+  const active = scopedSession({ branches: [{ id: 'branch-1', name: 'فيصل' }], roles: ['OWNER'], permissions: ['patients.view'], expiresInMs: 15 * 60_000 })
+  let remainingFailures = 2
+  await page.route('**/api/auth/refresh', route => fulfill(route, active))
+  await page.route('**/api/auth/{me,status}', route => {
+    if (route.request().url().endsWith('/status') && remainingFailures > 0) {
+      remainingFailures -= 1
+      return fulfill(route, { error: { code: 'TEMPORARY_AUTH_OUTAGE' } }, 503)
+    }
+    return fulfill(route, active)
+  })
+  await page.route(`**/api/patients/${basePatient.id}`, route => fulfill(route, basePatient))
+  await page.route(`**/api/patients/${basePatient.id}/journey`, route => fulfill(route, { appointments: [], visits: [], treatmentPlans: [], account: null, timeline: [], bookingContext: { classification: 'NEW', lastCompletedVisit: null, activeFollowUp: null } }))
+  await page.route('**/api/orthodontic-agreements/patients/*', route => fulfill(route, { activeCase: null, agreements: [] }))
+
+  await page.goto(`/patients/${basePatient.id}`)
+  await expect(page.getByRole('heading', { name: basePatient.fullName })).toBeVisible()
+  await page.waitForTimeout(4_500)
+  await expect(page.getByRole('heading', { name: basePatient.fullName })).toBeVisible()
+  await expect(page).not.toHaveURL(/\/login$/)
+  await expect.poll(() => remainingFailures).toBe(0)
+})
+
+test('a prolonged authorization outage blocks private content after eight seconds and recovers only after verification', async ({ page }) => {
+  const active = scopedSession({ branches: [{ id: 'branch-1', name: 'فيصل' }], roles: ['OWNER'], permissions: ['patients.view'], expiresInMs: 15 * 60_000 })
+  let unavailable = true
+  await page.route('**/api/auth/refresh', route => fulfill(route, active))
+  await page.route('**/api/auth/{me,status}', route => {
+    if (route.request().url().endsWith('/status') && unavailable) return fulfill(route, { error: { code: 'TEMPORARY_AUTH_OUTAGE' } }, 503)
+    return fulfill(route, active)
+  })
+  await page.route(`**/api/patients/${basePatient.id}`, route => fulfill(route, basePatient))
+  await page.route(`**/api/patients/${basePatient.id}/journey`, route => fulfill(route, { appointments: [], visits: [], treatmentPlans: [], account: null, timeline: [], bookingContext: { classification: 'NEW', lastCompletedVisit: null, activeFollowUp: null } }))
+  await page.route('**/api/orthodontic-agreements/patients/*', route => fulfill(route, { activeCase: null, agreements: [] }))
+
+  await page.goto(`/patients/${basePatient.id}`)
+  await expect(page.getByRole('heading', { name: basePatient.fullName })).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'تعذر التحقق من صلاحية الجلسة' })).toBeVisible({ timeout: 8_500 })
+  await expect(page.getByRole('heading', { name: basePatient.fullName })).toHaveCount(0)
+  await expect(page).not.toHaveURL(/\/login$/)
+
+  unavailable = false
+  await page.getByRole('button', { name: 'إعادة المحاولة' }).click()
+  await expect(page.getByRole('heading', { name: basePatient.fullName })).toBeVisible({ timeout: 3_000 })
+})
+
+test('an old authorization rejection cannot clear a newly refreshed session', async ({ page }) => {
+  const oldSession = scopedSession({
+    branches: [{ id: 'branch-b', name: 'Branch B' }],
+    roles: ['OWNER'],
+    permissions: ['patients.view'],
+    expiresInMs: 64_000,
+  })
+  const newSession = scopedSession({
+    branches: [{ id: 'branch-b', name: 'Branch B' }],
+    roles: ['OWNER'],
+    permissions: ['patients.view'],
+    expiresInMs: 15 * 60_000,
+  })
+  let refreshRequests = 0
+  let rejectOldValidation = false
+  await page.route('**/api/auth/refresh', route => {
+    refreshRequests += 1
+    return fulfill(route, refreshRequests === 1 ? oldSession : newSession)
+  })
+  await page.route('**/api/auth/{me,status}', async route => {
+    const token = route.request().headers().authorization
+    if (rejectOldValidation && token === `Bearer ${oldSession.accessToken}`) {
+      await new Promise(resolve => setTimeout(resolve, 4_500))
+      return fulfill(route, { error: { code: 'AUTH_UNAUTHENTICATED', message: 'Authentication is required' } }, 401)
+    }
+    return fulfill(route, newSession)
+  })
+  await page.route(`**/api/patients/${basePatient.id}`, route => fulfill(route, basePatient))
+  await page.route(`**/api/patients/${basePatient.id}/journey`, route => fulfill(route, { appointments: [], visits: [], treatmentPlans: [], account: null, timeline: [], bookingContext: { classification: 'NEW', lastCompletedVisit: null, activeFollowUp: null } }))
+  await page.route('**/api/orthodontic-agreements/patients/*', route => fulfill(route, { activeCase: null, agreements: [] }))
+
+  await page.goto(`/patients/${basePatient.id}`)
+  await expect(page.getByRole('heading', { name: basePatient.fullName })).toBeVisible()
+  rejectOldValidation = true
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')))
+
+  await expect.poll(() => refreshRequests, { timeout: 5_000 }).toBeGreaterThanOrEqual(2)
+  await page.waitForTimeout(2_000)
+  await expect(page).not.toHaveURL(/\/login$/)
+  await expect(page.getByRole('heading', { name: basePatient.fullName })).toBeVisible()
+})
+
+test('an in-flight response from a revoked branch cannot repopulate Patient 360', async ({ page }) => {
+  const branchB = { id: 'branch-b', name: 'Branch B' }
+  const branchA = { id: 'branch-a', name: 'Branch A' }
+  const permissions = ['patients.view', 'patient_documents.list', 'patient_documents.download_administrative']
+  const broad = () => scopedSession({ branches: [branchB], roles: ['OWNER'], permissions, expiresInMs: 15 * 60_000 })
+  const narrow = () => scopedSession({ branches: [branchA], roles: ['OWNER'], permissions, expiresInMs: 15 * 60_000 })
+  let authorizationRevoked = false
+  let documentRequests = 0
+  const staleTitle = 'استجابة قديمة من فرع B'
+  await page.route('**/api/auth/refresh', route => fulfill(route, broad()))
+  await page.route('**/api/auth/{me,status}', route => fulfill(route, authorizationRevoked ? narrow() : broad()))
+  await page.route(`**/api/patients/${basePatient.id}`, route => fulfill(route, basePatient))
+  await page.route(`**/api/patients/${basePatient.id}/journey`, route => fulfill(route, { appointments: [], visits: [], treatmentPlans: [], account: null, timeline: [], bookingContext: { classification: 'NEW', lastCompletedVisit: null, activeFollowUp: null } }))
+  await page.route('**/api/orthodontic-agreements/patients/*', route => fulfill(route, { activeCase: null, agreements: [] }))
+  await page.route(`**/api/documents/patients/${basePatient.id}/attachments`, async route => {
+    documentRequests += 1
+    const requestNumber = documentRequests
+    if (requestNumber === 1) {
+      authorizationRevoked = true
+      await new Promise(resolve => setTimeout(resolve, 2_500))
+      return fulfill(route, [{ id: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc', patientId: basePatient.id, branchId: branchB.id, category: 'PATIENT_DOCUMENT', title: staleTitle, originalFilename: 'stale.pdf', detectedMimeType: 'application/pdf', uploadedAt: '2026-10-25T10:00:00.000Z', uploadedByName: 'Synthetic Owner', status: 'AVAILABLE', scanStatus: 'CLEAN' }])
+    }
+    return fulfill(route, [])
+  })
+  await page.goto(`/patients/${basePatient.id}?tab=documents`)
+  await expect(page.getByText('لا توجد مستندات في هذا التصنيف.')).toBeVisible({ timeout: 4_500 })
+  await page.waitForTimeout(1_000)
+  await expect(page.getByText(staleTitle)).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'تنزيل' })).toHaveCount(0)
+  expect(documentRequests).toBeGreaterThanOrEqual(2)
+})
+
+test('logout and login as another user never reuses the previous user document cache', async ({ page }) => {
+  const owner = session(['patients.view', 'patient_documents.list', 'patient_documents.download_administrative'])
+  const callCenter = scopedSession({ userId: 'call-center-2', branches: [{ id: 'branch-a', name: 'Branch A' }], roles: ['CALL_CENTER'], permissions: ['patients.view', 'patients.search'], expiresInMs: 3_600_000 })
+  let documentRequests = 0
+  await page.route('**/api/auth/refresh', route => fulfill(route, owner))
+  await page.route('**/api/auth/{me,status}', route => fulfill(route, owner))
+  await page.route('**/api/auth/logout', route => route.fulfill({ status: 204 }))
+  await page.route('**/api/auth/login', route => fulfill(route, callCenter))
+  await page.route(`**/api/patients/${basePatient.id}`, route => fulfill(route, basePatient))
+  await page.route(`**/api/patients/${basePatient.id}/journey`, route => fulfill(route, { appointments: [], visits: [], treatmentPlans: [], account: null, timeline: [], bookingContext: { classification: 'NEW', lastCompletedVisit: null, activeFollowUp: null } }))
+  await page.route('**/api/orthodontic-agreements/patients/*', route => fulfill(route, { activeCase: null, agreements: [] }))
+  await page.route('**/api/patients?*', route => fulfill(route, { items: [basePatient], page: 1, limit: 15, total: 1, totalPages: 1 }))
+  await page.route(`**/api/documents/patients/${basePatient.id}/attachments`, route => {
+    documentRequests += 1
+    return fulfill(route, [{ id: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd', patientId: basePatient.id, branchId: 'branch-1', category: 'PATIENT_DOCUMENT', title: 'مستند المستخدم السابق', originalFilename: 'previous.pdf', detectedMimeType: 'application/pdf', uploadedAt: '2026-10-25T10:00:00.000Z', uploadedByName: 'Synthetic Owner', status: 'AVAILABLE', scanStatus: 'CLEAN' }])
+  })
+  await page.goto(`/patients/${basePatient.id}?tab=documents`)
+  await expect(page.getByText('مستند المستخدم السابق')).toBeVisible()
+  await page.getByRole('button', { name: 'تسجيل الخروج' }).click()
+  await page.getByRole('button', { name: 'تسجيل الخروج', exact: true }).last().click()
+  await expect(page).toHaveURL(/\/login/)
+  await page.getByLabel('اسم المستخدم أو البريد الإلكتروني').fill('call-center-2')
+  await page.getByLabel('كلمة المرور', { exact: true }).fill('SyntheticPassword1!')
+  await page.getByRole('button', { name: 'دخول إلى مساحة العمل' }).click()
+  await expect(page).not.toHaveURL(/\/login/)
+  await page.goto(`/patients/${basePatient.id}?tab=documents`)
+  await expect(page.getByText('مستند المستخدم السابق')).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'تنزيل' })).toHaveCount(0)
+  expect(documentRequests).toBe(1)
 })
 
 test('duplicate warning opens the existing patient without exposing backend codes', async ({ page }) => {

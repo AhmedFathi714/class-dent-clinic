@@ -1,8 +1,12 @@
 import { randomUUID } from "node:crypto";
+import express from "express";
+import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { db } from "../../shared/database/knex";
+import { errorMiddleware } from "../../shared/middleware/error.middleware";
 import type { AuthContext } from "../auth/auth.types";
 import { FinanceService } from "./application/finance.service";
+import { createFinanceRouter } from "./finance.routes";
 import { KnexFinanceRepository } from "./infrastructure/knex-finance.repository";
 import { KnexJourneyRepository } from "../journey/infrastructure/knex-journey.repository";
 import { ReportService } from "../reports/report.service";
@@ -178,6 +182,7 @@ describe.skipIf(!enabled)("Finance V1 PostgreSQL integration", () => {
 
     const otherPatientId = randomUUID();
     await db("patients").insert({ id: otherPatientId, clinic_id: clinicId, file_number: `FIN-${randomUUID().slice(0, 8)}`, full_name: "Synthetic Identity Patient", phone: "01000000993", normalized_phone: "201000000993", status: "ACTIVE", created_by: ownerId, updated_by: ownerId });
+    await db("patient_registration_origins").insert({ clinic_id: clinicId, patient_id: otherPatientId, branch_id: branchId, registered_by: ownerId, idempotency_key: `finance-identity-origin-${otherPatientId}` });
     await expect(db.transaction(async (trx) => {
       const paymentId = randomUUID();
       await trx("payments").insert({ id: paymentId, clinic_id: clinicId, branch_id: branchId, patient_id: otherPatientId, amount: "1.00", method: "CARD", reference_number: `PAY-${paymentId.replaceAll("-", "").slice(0, 12)}`, idempotency_key: `bad-identity-${paymentId}`, status: "POSTED", created_by: ownerId, occurred_at: now });
@@ -272,9 +277,10 @@ describe.skipIf(!enabled)("Finance V1 PostgreSQL integration", () => {
     const prepaidContext = context({ branches: [{ id: prepaidBranchId, name: "Synthetic Prepayment Branch" }] });
     const noFilePatientId = randomUUID();
     await db("patients").insert({ id: noFilePatientId, clinic_id: clinicId, file_number: null, full_name: "Synthetic Prepayment Patient", phone: "01000000441", normalized_phone: "201000000441", status: "ACTIVE", created_by: ownerId, updated_by: ownerId });
+    await db("patient_registration_origins").insert({ clinic_id: clinicId, patient_id: noFilePatientId, branch_id: prepaidBranchId, registered_by: ownerId, idempotency_key: `prepayment-origin-${noFilePatientId}` });
     const receipt = await service.receivePrepayment(prepaidContext, { patientId: noFilePatientId, branchId: prepaidBranchId, amount: "500.00", method: "ELECTRONIC_WALLET", externalReference: "SYNTHETIC-WALLET", note: "Synthetic prepayment", idempotencyKey: `prepayment-no-file-${noFilePatientId}` });
     expect(receipt.reference_number).toMatch(/^CRD-/);
-    expect((await service.receivePrepayment(prepaidContext, { patientId: noFilePatientId, branchId: prepaidBranchId, amount: "500.00", method: "ELECTRONIC_WALLET", idempotencyKey: `prepayment-no-file-${noFilePatientId}` })).id).toBe(receipt.id);
+    expect((await service.receivePrepayment(prepaidContext, { patientId: noFilePatientId, branchId: prepaidBranchId, amount: "500.00", method: "ELECTRONIC_WALLET", externalReference: "SYNTHETIC-WALLET", note: "Synthetic prepayment", idempotencyKey: `prepayment-no-file-${noFilePatientId}` })).id).toBe(receipt.id);
     expect((await service.patientAccount(prepaidContext, noFilePatientId)).summary).toMatchObject({ charges: "0.00", payments: "0.00", remaining: "0.00", credit: "500.00" });
 
     const fixture = await createChargedPatient(["500.00"], prepaidBranchId);
@@ -302,6 +308,7 @@ describe.skipIf(!enabled)("Finance V1 PostgreSQL integration", () => {
     const receptionContext = context({ user: { id: receptionId, username: "reception", email: "reception@example.invalid", name: "Reception Fixture", initials: "R", status: "ACTIVE" }, branches: scenarioContext.branches, roles: ["RECEPTION"], permissions: ["finance_requests.create", "finance_requests.view", "finance_requests.execute"] });
     const scenarioPatientId = randomUUID();
     await db("patients").insert({ id: scenarioPatientId, clinic_id: clinicId, file_number: null, full_name: "Synthetic Numerical Patient", phone: "01000000442", normalized_phone: "201000000442", status: "ACTIVE", created_by: ownerId, updated_by: ownerId });
+    await db("patient_registration_origins").insert({ clinic_id: clinicId, patient_id: scenarioPatientId, branch_id: scenarioBranchId, registered_by: ownerId, idempotency_key: `numerical-origin-${scenarioPatientId}` });
 
     const cashCredit = await service.receivePrepayment(scenarioContext, { patientId: scenarioPatientId, branchId: scenarioBranchId, amount: "1000.00", method: "CASH", idempotencyKey: `numerical-cash-${scenarioPatientId}` });
     const walletCredit = await service.receivePrepayment(scenarioContext, { patientId: scenarioPatientId, branchId: scenarioBranchId, amount: "500.00", method: "ELECTRONIC_WALLET", externalReference: "SYNTHETIC-WALLET-500", idempotencyKey: `numerical-wallet-${scenarioPatientId}` });
@@ -407,6 +414,116 @@ describe.skipIf(!enabled)("Finance V1 PostgreSQL integration", () => {
     expect((await service.patientAccount(context(), fixture.patientId)).summary.remaining).toBe("300.00");
   });
 
+  it("rejects a Finance Request execution key pre-used by a different financial command", async () => {
+    const fixture = await createChargedPatient(["400.00", "400.00"]);
+    const receptionContext = context({
+      user: { id: receptionId, username: "reception", email: "reception@example.invalid", name: "Reception Fixture", initials: "R", status: "ACTIVE" },
+      roles: ["RECEPTION"],
+      permissions: ["finance_requests.create", "finance_requests.view", "finance_requests.execute"],
+    });
+    const request = await service.createFinanceRequest(receptionContext, {
+      type: "DISCOUNT",
+      patientId: fixture.patientId,
+      branchId,
+      chargeId: fixture.charges[0].id,
+      amount: "25.00",
+      reason: "Synthetic approved request target",
+      idempotencyKey: `execution-collision-request-${fixture.patientId}`,
+    });
+    const approved = await service.approveFinanceRequest(
+      context({ permissions: ["finance_requests.review"] }),
+      request.id,
+      {},
+    );
+    const executionKey = `finance-request:${request.id}:v${approved.request_version}`;
+    await service.createAdjustment(context(), {
+      patientId: fixture.patientId,
+      chargeId: fixture.charges[1].id,
+      type: "DISCOUNT",
+      amount: "10.00",
+      reason: "Synthetic colliding direct command",
+      idempotencyKey: executionKey,
+    });
+
+    await expect(
+      service.executeFinanceRequest(receptionContext, request.id, {
+        version: approved.request_version,
+      }),
+    ).rejects.toMatchObject({ statusCode: 409, code: "IDEMPOTENCY_KEY_REUSE" });
+    expect(
+      await db("finance_approval_requests")
+        .where({ clinic_id: clinicId, id: request.id })
+        .first(),
+    ).toMatchObject({ status: "APPROVED", resulting_entity_id: null });
+    expect(
+      await db("financial_adjustments")
+        .where({ clinic_id: clinicId, charge_id: fixture.charges[0].id })
+        .count({ count: "*" })
+        .first(),
+    ).toMatchObject({ count: "0" });
+  });
+
+  it("serializes a Finance Request execution racing a direct changed-target command", async () => {
+    const fixture = await createChargedPatient(["400.00", "400.00"]);
+    const receptionContext = context({
+      user: { id: receptionId, username: "reception", email: "reception@example.invalid", name: "Reception Fixture", initials: "R", status: "ACTIVE" },
+      roles: ["RECEPTION"],
+      permissions: ["finance_requests.create", "finance_requests.view", "finance_requests.execute"],
+    });
+    const request = await service.createFinanceRequest(receptionContext, {
+      type: "DISCOUNT",
+      patientId: fixture.patientId,
+      branchId,
+      chargeId: fixture.charges[0].id,
+      amount: "25.00",
+      reason: "Synthetic concurrent approved target",
+      idempotencyKey: `execution-race-request-${fixture.patientId}`,
+    });
+    const approved = await service.approveFinanceRequest(
+      context({ permissions: ["finance_requests.review"] }),
+      request.id,
+      {},
+    );
+    const executionKey = `finance-request:${request.id}:v${approved.request_version}`;
+    const raced = await Promise.allSettled([
+      service.executeFinanceRequest(receptionContext, request.id, {
+        version: approved.request_version,
+      }),
+      service.createAdjustment(context(), {
+        patientId: fixture.patientId,
+        chargeId: fixture.charges[1].id,
+        type: "DISCOUNT",
+        amount: "10.00",
+        reason: "Synthetic concurrent direct target",
+        idempotencyKey: executionKey,
+      }),
+    ]);
+
+    expect(raced.filter((result) => result.status === "fulfilled")).toHaveLength(1);
+    expect(raced.filter((result) => result.status === "rejected")).toHaveLength(1);
+    const storedRequest = await db("finance_approval_requests")
+      .where({ clinic_id: clinicId, id: request.id })
+      .first();
+    const [storedAdjustment] = await db("financial_adjustments")
+      .where({ clinic_id: clinicId, idempotency_key: executionKey });
+    expect(storedAdjustment).toBeDefined();
+    expect(
+      storedRequest.status === "EXECUTED"
+        ? storedAdjustment.charge_id
+        : storedRequest.status,
+    ).toBe(
+      storedRequest.status === "EXECUTED"
+        ? fixture.charges[0].id
+        : "APPROVED",
+    );
+    expect(
+      await db("financial_adjustments")
+        .where({ clinic_id: clinicId, idempotency_key: executionKey })
+        .count({ count: "*" })
+        .first(),
+    ).toMatchObject({ count: "1" });
+  });
+
   it("scopes patient-credit and request-execution permissions to Owner and Reception", async () => {
     const rows = await db("role_permissions as mapping")
       .select("role.code as role", "permission.code as permission")
@@ -434,5 +551,361 @@ describe.skipIf(!enabled)("Finance V1 PostgreSQL integration", () => {
   it("enforces permissions and tenant scope", async () => {
     await expect(service.patientAccount(context({ permissions: [] }), patientId)).rejects.toMatchObject({ statusCode: 403 });
     await expect(service.patientAccount(context({ clinic: { id: randomUUID(), name: "Other" } }), patientId)).rejects.toMatchObject({ code: "PATIENT_NOT_FOUND" });
+  });
+
+  it("denies the Patient Account after effective branch authorization is revoked", async () => {
+    const branchBId = randomUUID();
+    await db("branches").insert({ id: branchBId, clinic_id: clinicId, name: "Synthetic Finance Branch B", code: `FIN_B_${branchBId.slice(0, 8)}`, is_active: true });
+    const fixture = await createChargedPatient(["321.00"], branchBId);
+    await db("patient_registration_origins").insert({
+      clinic_id: clinicId,
+      patient_id: fixture.patientId,
+      branch_id: branchBId,
+      registered_by: ownerId,
+      idempotency_key: `finance-branch-origin-${fixture.patientId}`,
+    });
+    const patient = await db("patients").where({ clinic_id: clinicId, id: fixture.patientId }).first();
+
+    let activeContext = context({ branches: [{ id: branchBId, name: "Synthetic Finance Branch B" }] });
+    const app = express();
+    app.use(express.json());
+    app.use("/api/finance", createFinanceRouter({ authenticateRequest: async () => ({ context: activeContext, sessionId: randomUUID() }) }, service));
+    app.use(errorMiddleware);
+
+    await request(app)
+      .get(`/api/finance/patient-accounts/${fixture.patientId}`)
+      .set("Authorization", "Bearer synthetic-finance-token")
+      .expect(200)
+      .expect((response) => expect(response.body.data).toMatchObject({ patient: { id: fixture.patientId, fullName: patient.full_name }, summary: { charges: "321.00" } }));
+
+    activeContext = context({ branches: [{ id: branchId, name: "Synthetic Finance Branch" }] });
+    const revokedOwner = await request(app)
+      .get(`/api/finance/patient-accounts/${fixture.patientId}`)
+      .set("Authorization", "Bearer synthetic-finance-token")
+      .expect(404);
+    expect(revokedOwner.body.error).toMatchObject({ code: "PATIENT_NOT_FOUND" });
+    expect(JSON.stringify(revokedOwner.body)).not.toContain(patient.full_name);
+    expect(JSON.stringify(revokedOwner.body)).not.toContain("321.00");
+
+    await request(app)
+      .get(`/api/finance/patient-accounts/${fixture.patientId}/events`)
+      .set("Authorization", "Bearer synthetic-finance-token")
+      .expect(404)
+      .expect((response) => expect(response.body.error.code).toBe("PATIENT_NOT_FOUND"));
+
+    activeContext = context({
+      user: { ...activeContext.user, id: receptionId },
+      branches: [{ id: branchId, name: "Synthetic Finance Branch" }],
+      roles: ["RECEPTION"],
+    });
+    await request(app)
+      .get(`/api/finance/patient-accounts/${fixture.patientId}`)
+      .set("Authorization", "Bearer synthetic-finance-token")
+      .expect(404)
+      .expect((response) => expect(response.body.error.code).toBe("PATIENT_NOT_FOUND"));
+
+    activeContext = context({ branches: [{ id: branchBId, name: "Synthetic Finance Branch B" }] });
+    await request(app)
+      .get(`/api/finance/patient-accounts/${fixture.patientId}`)
+      .set("Authorization", "Bearer synthetic-finance-token")
+      .expect(200);
+  });
+
+  it("rejects cross-branch patient finance mutations before any financial write", async () => {
+    const branchBId = randomUUID();
+    await db("branches").insert({ id: branchBId, clinic_id: clinicId, name: "Synthetic Mutation Branch B", code: `FIN_MUT_B_${branchBId.slice(0, 8)}`, is_active: true });
+    const fixture = await createChargedPatient(["400.00"], branchBId);
+    await db("patient_registration_origins").insert({
+      clinic_id: clinicId,
+      patient_id: fixture.patientId,
+      branch_id: branchBId,
+      registered_by: ownerId,
+      idempotency_key: `finance-mutation-origin-${fixture.patientId}`,
+    });
+
+    const activeContext = context({ branches: [{ id: branchId, name: "Synthetic Finance Branch" }] });
+    const app = express();
+    app.use(express.json());
+    app.use("/api/finance", createFinanceRouter({ authenticateRequest: async () => ({ context: activeContext, sessionId: randomUUID() }) }, service));
+    app.use(errorMiddleware);
+    const before = {
+      payments: Number((await db("payments").where({ clinic_id: clinicId, patient_id: fixture.patientId }).count({ count: "*" }).first())!.count),
+      credits: Number((await db("patient_credits").where({ clinic_id: clinicId, patient_id: fixture.patientId }).count({ count: "*" }).first())!.count),
+      adjustments: Number((await db("financial_adjustments").where({ clinic_id: clinicId, patient_id: fixture.patientId }).count({ count: "*" }).first())!.count),
+      requests: Number((await db("finance_approval_requests").where({ clinic_id: clinicId, patient_id: fixture.patientId }).count({ count: "*" }).first())!.count),
+    };
+
+    const responses = [];
+    responses.push(await request(app).post("/api/finance/payments").set("Authorization", "Bearer synthetic-finance-token").send({ patientId: fixture.patientId, branchId, amount: "1.00", method: "CARD", idempotencyKey: `cross-branch-payment-${fixture.patientId}` }));
+    responses.push(await request(app).post("/api/finance/prepayments").set("Authorization", "Bearer synthetic-finance-token").send({ patientId: fixture.patientId, branchId, amount: "1.00", method: "CARD", idempotencyKey: `cross-branch-credit-${fixture.patientId}` }));
+    responses.push(await request(app).post("/api/finance/adjustments").set("Authorization", "Bearer synthetic-finance-token").send({ patientId: fixture.patientId, chargeId: fixture.charges[0].id, type: "DISCOUNT", amount: "1.00", reason: "Synthetic cross-branch rejection", idempotencyKey: `cross-branch-adjustment-${fixture.patientId}` }));
+    responses.push(await request(app).post("/api/finance/requests").set("Authorization", "Bearer synthetic-finance-token").send({ type: "DISCOUNT", patientId: fixture.patientId, branchId, chargeId: fixture.charges[0].id, amount: "1.00", reason: "Synthetic cross-branch rejection", idempotencyKey: `cross-branch-request-${fixture.patientId}` }));
+
+    expect(responses.map((response) => response.status)).toEqual([404, 404, 404, 404]);
+    expect(responses.every((response) => response.body.error?.code === "PATIENT_NOT_FOUND")).toBe(true);
+    expect({
+      payments: Number((await db("payments").where({ clinic_id: clinicId, patient_id: fixture.patientId }).count({ count: "*" }).first())!.count),
+      credits: Number((await db("patient_credits").where({ clinic_id: clinicId, patient_id: fixture.patientId }).count({ count: "*" }).first())!.count),
+      adjustments: Number((await db("financial_adjustments").where({ clinic_id: clinicId, patient_id: fixture.patientId }).count({ count: "*" }).first())!.count),
+      requests: Number((await db("finance_approval_requests").where({ clinic_id: clinicId, patient_id: fixture.patientId }).count({ count: "*" }).first())!.count),
+    }).toEqual(before);
+  });
+
+  it("never replays a patient finance idempotency key for a different authorized target", async () => {
+    const branchBId = randomUUID();
+    await db("branches").insert({ id: branchBId, clinic_id: clinicId, name: "Synthetic Replay Branch B", code: `FIN_REPLAY_${branchBId.slice(0, 8)}`, is_active: true });
+    const patientA = await createChargedPatient(["500.00", "300.00"], branchId);
+    const patientB = await createChargedPatient(["500.00"], branchBId);
+    const contextA = context({ branches: [{ id: branchId, name: "Synthetic Finance Branch" }] });
+    const contextB = context({ branches: [{ id: branchBId, name: "Synthetic Replay Branch B" }] });
+
+    const paymentKey = `replay-payment-${patientB.patientId}`;
+    await service.postPayment(contextB, { patientId: patientB.patientId, branchId: branchBId, amount: "10.00", method: "CARD", idempotencyKey: paymentKey });
+    await expect(service.postPayment(contextA, { patientId: patientA.patientId, branchId, amount: "10.00", method: "CARD", idempotencyKey: paymentKey })).rejects.toMatchObject({ statusCode: 409, code: "IDEMPOTENCY_KEY_REUSE" });
+
+    const creditKey = `replay-credit-${patientB.patientId}`;
+    await service.receivePrepayment(contextB, { patientId: patientB.patientId, branchId: branchBId, amount: "20.00", method: "CARD", idempotencyKey: creditKey });
+    await expect(service.receivePrepayment(contextA, { patientId: patientA.patientId, branchId, amount: "20.00", method: "CARD", idempotencyKey: creditKey })).rejects.toMatchObject({ statusCode: 409, code: "IDEMPOTENCY_KEY_REUSE" });
+
+    const adjustmentKey = `replay-adjustment-${patientB.patientId}`;
+    await service.createAdjustment(contextB, { patientId: patientB.patientId, chargeId: patientB.charges[0].id, type: "DISCOUNT", amount: "1.00", reason: "Synthetic replay binding", idempotencyKey: adjustmentKey });
+    await expect(service.createAdjustment(contextA, { patientId: patientA.patientId, chargeId: patientA.charges[0].id, type: "DISCOUNT", amount: "1.00", reason: "Synthetic replay binding", idempotencyKey: adjustmentKey })).rejects.toMatchObject({ statusCode: 409, code: "IDEMPOTENCY_KEY_REUSE" });
+
+    const requestKey = `replay-request-${patientB.patientId}`;
+    await service.createFinanceRequest(contextB, { type: "DISCOUNT", patientId: patientB.patientId, branchId: branchBId, chargeId: patientB.charges[0].id, amount: "1.00", reason: "Synthetic replay binding", idempotencyKey: requestKey });
+    await expect(service.createFinanceRequest(contextA, { type: "DISCOUNT", patientId: patientA.patientId, branchId, chargeId: patientA.charges[0].id, amount: "1.00", reason: "Synthetic replay binding", idempotencyKey: requestKey })).rejects.toMatchObject({ statusCode: 409, code: "IDEMPOTENCY_KEY_REUSE" });
+
+    const samePatientRequestKey = `replay-request-target-${patientA.patientId}`;
+    await service.createFinanceRequest(contextA, { type: "DISCOUNT", patientId: patientA.patientId, branchId, chargeId: patientA.charges[0].id, amount: "1.00", reason: "Synthetic first target", idempotencyKey: samePatientRequestKey });
+    await expect(service.createFinanceRequest(contextA, { type: "DISCOUNT", patientId: patientA.patientId, branchId, chargeId: patientA.charges[1].id, amount: "1.00", reason: "Synthetic changed target", idempotencyKey: samePatientRequestKey })).rejects.toMatchObject({ statusCode: 409, code: "IDEMPOTENCY_KEY_REUSE" });
+  });
+
+  it("rejects a payment idempotency replay that changes the target charge", async () => {
+    const replayBranchId = randomUUID();
+    await db("branches").insert({ id: replayBranchId, clinic_id: clinicId, name: "Synthetic Payment Replay Branch", code: `FIN_PAY_REPLAY_${replayBranchId.slice(0, 8)}`, is_active: true });
+    const fixture = await createChargedPatient(["500.00", "500.00"], replayBranchId);
+    const replayContext = context({ branches: [{ id: replayBranchId, name: "Synthetic Payment Replay Branch" }] });
+    const key = `payment-target-replay-${fixture.patientId}`;
+
+    const original = await service.postPayment(replayContext, {
+      patientId: fixture.patientId,
+      branchId: replayBranchId,
+      amount: "100.00",
+      method: "CARD",
+      allocations: [{ chargeId: fixture.charges[0].id, amount: "100.00" }],
+      idempotencyKey: key,
+    });
+
+    await expect(service.postPayment(replayContext, {
+      patientId: fixture.patientId,
+      branchId: replayBranchId,
+      amount: "100.00",
+      method: "CARD",
+      allocations: [{ chargeId: fixture.charges[1].id, amount: "100.00" }],
+      idempotencyKey: key,
+    })).rejects.toMatchObject({ statusCode: 409, code: "IDEMPOTENCY_KEY_REUSE" });
+
+    expect(await db("payments").where({ clinic_id: clinicId, idempotency_key: key }).count({ count: "*" }).first()).toMatchObject({ count: "1" });
+    expect(await db("payment_allocations").where({ payment_id: original.id }).select("charge_id", "amount")).toEqual([
+      expect.objectContaining({ charge_id: fixture.charges[0].id, amount: "100.00" }),
+    ]);
+
+    const app = express();
+    app.use(express.json());
+    app.use(
+      "/api/finance",
+      createFinanceRouter(
+        {
+          authenticateRequest: async () => ({
+            context: replayContext,
+            sessionId: randomUUID(),
+          }),
+        },
+        service,
+      ),
+    );
+    app.use(errorMiddleware);
+    const httpKey = `payment-target-http-${fixture.patientId}`;
+    await request(app)
+      .post("/api/finance/payments")
+      .set("Authorization", "Bearer synthetic-finance-token")
+      .send({
+        patientId: fixture.patientId,
+        branchId: replayBranchId,
+        amount: "50.00",
+        method: "CARD",
+        allocations: [{ chargeId: fixture.charges[0].id, amount: "50.00" }],
+        idempotencyKey: httpKey,
+      })
+      .expect(201);
+    const changedTarget = await request(app)
+      .post("/api/finance/payments")
+      .set("Authorization", "Bearer synthetic-finance-token")
+      .send({
+        patientId: fixture.patientId,
+        branchId: replayBranchId,
+        amount: "50.00",
+        method: "CARD",
+        allocations: [{ chargeId: fixture.charges[1].id, amount: "50.00" }],
+        idempotencyKey: httpKey,
+      })
+      .expect(409);
+    expect(changedTarget.body.error).toMatchObject({
+      code: "IDEMPOTENCY_KEY_REUSE",
+    });
+  });
+
+  it("binds payment idempotency to the complete canonical command", async () => {
+    const replayBranchId = randomUUID();
+    await db("branches").insert({ id: replayBranchId, clinic_id: clinicId, name: "Synthetic Canonical Payment Branch", code: `FIN_CANON_${replayBranchId.slice(0, 8)}`, is_active: true });
+    const fixture = await createChargedPatient(["500.00", "500.00"], replayBranchId);
+    const replayContext = context({ branches: [{ id: replayBranchId, name: "Synthetic Canonical Payment Branch" }] });
+    const key = `canonical-payment-${fixture.patientId}`;
+    const original = await service.postPayment(replayContext, { patientId: fixture.patientId, branchId: replayBranchId, amount: "100.00", method: "CARD", externalReference: "SYNTHETIC-CANONICAL", allocations: [{ chargeId: fixture.charges[0].id, amount: "40.00" }, { chargeId: fixture.charges[1].id, amount: "60.00" }], idempotencyKey: key });
+    expect((await service.postPayment(replayContext, { patientId: fixture.patientId, branchId: replayBranchId, amount: "100", method: "CARD", externalReference: "SYNTHETIC-CANONICAL", allocations: [{ chargeId: fixture.charges[1].id, amount: "60.0" }, { chargeId: fixture.charges[0].id, amount: "40" }], idempotencyKey: key })).id).toBe(original.id);
+    for (const changed of [
+      { amount: "101.00" },
+      { method: "INSTAPAY" },
+      { externalReference: "SYNTHETIC-CHANGED" },
+      { allocations: [{ chargeId: fixture.charges[0].id, amount: "50.00" }, { chargeId: fixture.charges[1].id, amount: "50.00" }] },
+    ]) {
+      await expect(service.postPayment(replayContext, { patientId: fixture.patientId, branchId: replayBranchId, amount: "100.00", method: "CARD", externalReference: "SYNTHETIC-CANONICAL", allocations: [{ chargeId: fixture.charges[0].id, amount: "40.00" }, { chargeId: fixture.charges[1].id, amount: "60.00" }], idempotencyKey: key, ...changed })).rejects.toMatchObject({ statusCode: 409, code: "IDEMPOTENCY_KEY_REUSE" });
+    }
+
+    const autoFixture = await createChargedPatient(["500.00"], replayBranchId);
+    const autoKey = `canonical-auto-${autoFixture.patientId}`;
+    await service.postPayment(replayContext, { patientId: autoFixture.patientId, branchId: replayBranchId, amount: "50.00", method: "CARD", idempotencyKey: autoKey });
+    await expect(service.postPayment(replayContext, { patientId: autoFixture.patientId, branchId: replayBranchId, amount: "50.00", method: "CARD", allocations: [{ chargeId: autoFixture.charges[0].id, amount: "50.00" }], idempotencyKey: autoKey })).rejects.toMatchObject({ statusCode: 409, code: "IDEMPOTENCY_KEY_REUSE" });
+
+    const concurrent = await createChargedPatient(["500.00", "500.00"], replayBranchId);
+    const concurrentKey = `canonical-concurrent-${concurrent.patientId}`;
+    const identical = await Promise.all([
+      service.postPayment(replayContext, { patientId: concurrent.patientId, branchId: replayBranchId, amount: "50.00", method: "CARD", allocations: [{ chargeId: concurrent.charges[0].id, amount: "50.00" }], idempotencyKey: concurrentKey }),
+      service.postPayment(replayContext, { patientId: concurrent.patientId, branchId: replayBranchId, amount: "50", method: "CARD", allocations: [{ chargeId: concurrent.charges[0].id, amount: "50.0" }], idempotencyKey: concurrentKey }),
+    ]);
+    expect(new Set(identical.map((payment) => payment.id)).size).toBe(1);
+    expect(await db("payments").where({ clinic_id: clinicId, idempotency_key: concurrentKey }).count({ count: "*" }).first()).toMatchObject({ count: "1" });
+
+    const changedConcurrent = await createChargedPatient(["500.00", "500.00"], replayBranchId);
+    const changedConcurrentKey = `canonical-race-${changedConcurrent.patientId}`;
+    const raced = await Promise.allSettled([
+      service.postPayment(replayContext, { patientId: changedConcurrent.patientId, branchId: replayBranchId, amount: "50.00", method: "CARD", allocations: [{ chargeId: changedConcurrent.charges[0].id, amount: "50.00" }], idempotencyKey: changedConcurrentKey }),
+      service.postPayment(replayContext, { patientId: changedConcurrent.patientId, branchId: replayBranchId, amount: "50.00", method: "CARD", allocations: [{ chargeId: changedConcurrent.charges[1].id, amount: "50.00" }], idempotencyKey: changedConcurrentKey }),
+    ]);
+    expect(raced.filter((result) => result.status === "fulfilled")).toHaveLength(1);
+    expect(raced.filter((result) => result.status === "rejected")).toHaveLength(1);
+    expect((raced.find((result) => result.status === "rejected") as PromiseRejectedResult).reason).toMatchObject({ statusCode: 409, code: "IDEMPOTENCY_KEY_REUSE" });
+    expect(await db("payments").where({ clinic_id: clinicId, idempotency_key: changedConcurrentKey }).count({ count: "*" }).first()).toMatchObject({ count: "1" });
+
+    const failingKey = `canonical-rollback-${fixture.patientId}`;
+    await expect(service.postPayment(replayContext, { patientId: fixture.patientId, branchId: replayBranchId, amount: "9999.00", method: "CARD", idempotencyKey: failingKey })).rejects.toMatchObject({ code: "PAYMENT_EXCEEDS_AMOUNT_DUE" });
+    expect(await db("finance_idempotency_commands").where({ clinic_id: clinicId, operation_type: "PAYMENT", idempotency_key: failingKey }).count({ count: "*" }).first()).toMatchObject({ count: "0" });
+  });
+
+  it("fails closed for a legacy financial result without canonical request identity", async () => {
+    const legacyBranchId = randomUUID();
+    await db("branches").insert({ id: legacyBranchId, clinic_id: clinicId, name: "Synthetic Legacy Identity Branch", code: `FIN_LEGACY_ID_${legacyBranchId.slice(0, 8)}`, is_active: true });
+    const fixture = await createChargedPatient(["500.00"], legacyBranchId);
+    const legacyContext = context({ branches: [{ id: legacyBranchId, name: "Synthetic Legacy Identity Branch" }] });
+    const paymentId = randomUUID();
+    const key = `legacy-no-command-${fixture.patientId}`;
+    await db.transaction(async (trx) => {
+      await trx("payments").insert({ id: paymentId, clinic_id: clinicId, branch_id: legacyBranchId, patient_id: fixture.patientId, amount: "100.00", method: "CARD", reference_number: `PAY-LEGACY-${paymentId.slice(0, 8)}`, idempotency_key: key, status: "POSTED", created_by: ownerId, occurred_at: now });
+      await trx("payment_allocations").insert({ clinic_id: clinicId, patient_id: fixture.patientId, payment_id: paymentId, charge_id: fixture.charges[0].id, amount: "100.00" });
+    });
+
+    await expect(service.postPayment(legacyContext, { patientId: fixture.patientId, branchId: legacyBranchId, amount: "100.00", method: "CARD", allocations: [{ chargeId: fixture.charges[0].id, amount: "100.00" }], idempotencyKey: key })).rejects.toMatchObject({ statusCode: 409, code: "IDEMPOTENCY_KEY_REUSE" });
+    expect(await db("finance_idempotency_commands").where({ clinic_id: clinicId, operation_type: "PAYMENT", idempotency_key: key }).count({ count: "*" }).first()).toMatchObject({ count: "0" });
+    expect(await db("payments").where({ clinic_id: clinicId, idempotency_key: key }).count({ count: "*" }).first()).toMatchObject({ count: "1" });
+  });
+
+  it("binds prepayment and credit-application retries to normalized financial intent", async () => {
+    const creditBranchId = randomUUID();
+    await db("branches").insert({ id: creditBranchId, clinic_id: clinicId, name: "Synthetic Credit Intent Branch", code: `FIN_CREDIT_${creditBranchId.slice(0, 8)}`, is_active: true });
+    const fixture = await createChargedPatient(["500.00", "500.00"], creditBranchId);
+    const creditContext = context({ branches: [{ id: creditBranchId, name: "Synthetic Credit Intent Branch" }] });
+    const prepaymentKey = `canonical-prepayment-${fixture.patientId}`;
+    const firstCredit = await service.receivePrepayment(creditContext, { patientId: fixture.patientId, branchId: creditBranchId, amount: "500.00", method: "CARD", externalReference: "SYNTHETIC-CREDIT", note: "Synthetic intent", idempotencyKey: prepaymentKey });
+    expect((await service.receivePrepayment(creditContext, { patientId: fixture.patientId, branchId: creditBranchId, amount: "500", method: "CARD", externalReference: "SYNTHETIC-CREDIT", administrativeNote: "Synthetic intent", idempotencyKey: prepaymentKey })).id).toBe(firstCredit.id);
+    for (const changed of [{ amount: "499.00" }, { method: "INSTAPAY" }, { externalReference: "CHANGED" }, { note: "Changed intent" }]) {
+      await expect(service.receivePrepayment(creditContext, { patientId: fixture.patientId, branchId: creditBranchId, amount: "500.00", method: "CARD", externalReference: "SYNTHETIC-CREDIT", note: "Synthetic intent", idempotencyKey: prepaymentKey, ...changed })).rejects.toMatchObject({ statusCode: 409, code: "IDEMPOTENCY_KEY_REUSE" });
+    }
+    const secondCredit = await service.receivePrepayment(creditContext, { patientId: fixture.patientId, branchId: creditBranchId, amount: "300.00", method: "CARD", idempotencyKey: `canonical-prepayment-second-${fixture.patientId}` });
+    const applicationKey = `canonical-credit-application-${fixture.patientId}`;
+    const application = await service.applyPrepayment(creditContext, { patientId: fixture.patientId, branchId: creditBranchId, amount: "200.00", sources: [{ creditId: firstCredit.id, amount: "120.00" }, { creditId: secondCredit.id, amount: "80.00" }], allocations: [{ chargeId: fixture.charges[0].id, amount: "110.00" }, { chargeId: fixture.charges[1].id, amount: "90.00" }], idempotencyKey: applicationKey });
+    expect((await service.applyPrepayment(creditContext, { patientId: fixture.patientId, branchId: creditBranchId, amount: "200", sources: [{ creditId: secondCredit.id, amount: "80" }, { creditId: firstCredit.id, amount: "120.0" }], allocations: [{ chargeId: fixture.charges[1].id, amount: "90" }, { chargeId: fixture.charges[0].id, amount: "110.0" }], idempotencyKey: applicationKey })).id).toBe(application.id);
+    await expect(service.applyPrepayment(creditContext, { patientId: fixture.patientId, branchId: creditBranchId, amount: "200.00", sources: [{ creditId: firstCredit.id, amount: "200.00" }], allocations: [{ chargeId: fixture.charges[0].id, amount: "110.00" }, { chargeId: fixture.charges[1].id, amount: "90.00" }], idempotencyKey: applicationKey })).rejects.toMatchObject({ statusCode: 409, code: "IDEMPOTENCY_KEY_REUSE" });
+    await expect(service.applyPrepayment(creditContext, { patientId: fixture.patientId, branchId: creditBranchId, amount: "200.00", sources: [{ creditId: firstCredit.id, amount: "120.00" }, { creditId: secondCredit.id, amount: "80.00" }], allocations: [{ chargeId: fixture.charges[0].id, amount: "200.00" }], idempotencyKey: applicationKey })).rejects.toMatchObject({ statusCode: 409, code: "IDEMPOTENCY_KEY_REUSE" });
+    expect(await db("patient_credit_applications").where({ clinic_id: clinicId, idempotency_key: applicationKey }).count({ count: "*" }).first()).toMatchObject({ count: "1" });
+  });
+
+  it("binds adjustments, refunds, corrections, reversals, and approval requests to full intent", async () => {
+    const intentBranchId = randomUUID();
+    await db("branches").insert({ id: intentBranchId, clinic_id: clinicId, name: "Synthetic Financial Intent Branch", code: `FIN_INTENT_${intentBranchId.slice(0, 8)}`, is_active: true });
+    const fixture = await createChargedPatient(["500.00", "500.00"], intentBranchId);
+    const intentContext = context({ branches: [{ id: intentBranchId, name: "Synthetic Financial Intent Branch" }] });
+
+    const adjustmentKey = `canonical-adjustment-${fixture.patientId}`;
+    const adjustment = await service.createAdjustment(intentContext, { patientId: fixture.patientId, chargeId: fixture.charges[0].id, type: "DISCOUNT", amount: "50.00", reason: "Synthetic approved reason", idempotencyKey: adjustmentKey });
+    expect((await service.createAdjustment(intentContext, { patientId: fixture.patientId, chargeId: fixture.charges[0].id, type: "DISCOUNT", amount: "50", reason: "Synthetic approved reason", idempotencyKey: adjustmentKey })).id).toBe(adjustment.id);
+    for (const changed of [{ amount: "40.00" }, { type: "WRITE_OFF" }, { reason: "Changed approved reason" }, { chargeId: fixture.charges[1].id }]) {
+      await expect(service.createAdjustment(intentContext, { patientId: fixture.patientId, chargeId: fixture.charges[0].id, type: "DISCOUNT", amount: "50.00", reason: "Synthetic approved reason", idempotencyKey: adjustmentKey, ...changed })).rejects.toMatchObject({ statusCode: 409, code: "IDEMPOTENCY_KEY_REUSE" });
+    }
+
+    const payment = await service.postPayment(intentContext, { patientId: fixture.patientId, branchId: intentBranchId, amount: "200.00", method: "CARD", externalReference: "SYNTHETIC-REFUND-SOURCE", allocations: [{ chargeId: fixture.charges[0].id, amount: "100.00" }, { chargeId: fixture.charges[1].id, amount: "100.00" }], idempotencyKey: `canonical-refund-source-${fixture.patientId}` });
+    const paymentAllocations = await db("payment_allocations").where({ payment_id: payment.id }).orderBy("charge_id");
+    const refundKey = `canonical-refund-${fixture.patientId}`;
+    const refund = await service.createRefund(intentContext, { paymentId: payment.id, amount: "50.00", method: "CARD", reason: "Synthetic refund reason", allocations: [{ paymentAllocationId: paymentAllocations[0].id, amount: "20.00" }, { paymentAllocationId: paymentAllocations[1].id, amount: "30.00" }], idempotencyKey: refundKey });
+    expect((await service.createRefund(intentContext, { paymentId: payment.id, amount: "50", method: "CARD", reason: "Synthetic refund reason", allocations: [{ paymentAllocationId: paymentAllocations[1].id, amount: "30" }, { paymentAllocationId: paymentAllocations[0].id, amount: "20.0" }], idempotencyKey: refundKey })).id).toBe(refund.id);
+    for (const changed of [{ amount: "40.00" }, { method: "INSTAPAY" }, { reason: "Changed refund reason" }, { allocations: [{ paymentAllocationId: paymentAllocations[0].id, amount: "50.00" }] }]) {
+      await expect(service.createRefund(intentContext, { paymentId: payment.id, amount: "50.00", method: "CARD", reason: "Synthetic refund reason", allocations: [{ paymentAllocationId: paymentAllocations[0].id, amount: "20.00" }, { paymentAllocationId: paymentAllocations[1].id, amount: "30.00" }], idempotencyKey: refundKey, ...changed })).rejects.toMatchObject({ statusCode: 409, code: "IDEMPOTENCY_KEY_REUSE" });
+    }
+
+    const credit = await service.receivePrepayment(intentContext, { patientId: fixture.patientId, branchId: intentBranchId, amount: "100.00", method: "CARD", idempotencyKey: `canonical-credit-refund-source-${fixture.patientId}` });
+    const creditRefundKey = `canonical-credit-refund-${fixture.patientId}`;
+    const creditRefund = await service.refundUnusedPrepayment(intentContext, { patientId: fixture.patientId, branchId: intentBranchId, creditId: credit.id, amount: "20.00", method: "CARD", reason: "Synthetic credit refund", externalReference: "SYNTHETIC-CRF", idempotencyKey: creditRefundKey });
+    expect((await service.refundUnusedPrepayment(intentContext, { patientId: fixture.patientId, branchId: intentBranchId, creditId: credit.id, amount: "20", method: "CARD", reason: "Synthetic credit refund", externalReference: "SYNTHETIC-CRF", idempotencyKey: creditRefundKey })).id).toBe(creditRefund.id);
+    await expect(service.refundUnusedPrepayment(intentContext, { patientId: fixture.patientId, branchId: intentBranchId, creditId: credit.id, amount: "20.00", method: "CARD", reason: "Changed credit refund", externalReference: "SYNTHETIC-CRF", idempotencyKey: creditRefundKey })).rejects.toMatchObject({ statusCode: 409, code: "IDEMPOTENCY_KEY_REUSE" });
+
+    const directPayment = await service.postPayment(intentContext, { patientId: fixture.patientId, branchId: intentBranchId, amount: "10.00", method: "CARD", externalReference: "OLD-REFERENCE", allocations: [{ chargeId: fixture.charges[1].id, amount: "10.00" }], idempotencyKey: `canonical-direct-source-${fixture.patientId}` });
+    const correctionKey = `canonical-reference-correction-${fixture.patientId}`;
+    const correction = await service.correctPaymentExternalReference(intentContext, directPayment.id, { newExternalReference: "NEW-REFERENCE", reason: "Synthetic correction reason", idempotencyKey: correctionKey });
+    expect((await service.correctPaymentExternalReference(intentContext, directPayment.id, { newExternalReference: "NEW-REFERENCE", reason: "Synthetic correction reason", idempotencyKey: correctionKey })).id).toBe(correction.id);
+    await expect(service.correctPaymentExternalReference(intentContext, directPayment.id, { newExternalReference: "OTHER-REFERENCE", reason: "Synthetic correction reason", idempotencyKey: correctionKey })).rejects.toMatchObject({ statusCode: 409, code: "IDEMPOTENCY_KEY_REUSE" });
+
+    const reversalKey = `canonical-reversal-${fixture.patientId}`;
+    const reversal = await service.reversePayment(intentContext, directPayment.id, { reason: "Synthetic reversal reason", idempotencyKey: reversalKey });
+    expect((await service.reversePayment(intentContext, directPayment.id, { reason: "Synthetic reversal reason", idempotencyKey: reversalKey })).id).toBe(reversal.id);
+    await expect(service.reversePayment(intentContext, directPayment.id, { reason: "Changed reversal reason", idempotencyKey: reversalKey })).rejects.toMatchObject({ statusCode: 409, code: "IDEMPOTENCY_KEY_REUSE" });
+
+    const requestKey = `canonical-request-${fixture.patientId}`;
+    const requestRow = await service.createFinanceRequest(intentContext, { type: "DISCOUNT", patientId: fixture.patientId, branchId: intentBranchId, chargeId: fixture.charges[1].id, amount: "10.00", reason: "Synthetic request reason", idempotencyKey: requestKey });
+    expect((await service.createFinanceRequest(intentContext, { type: "DISCOUNT", patientId: fixture.patientId, branchId: intentBranchId, chargeId: fixture.charges[1].id, amount: "10", reason: "Synthetic request reason", idempotencyKey: requestKey })).id).toBe(requestRow.id);
+    await expect(service.createFinanceRequest(intentContext, { type: "DISCOUNT", patientId: fixture.patientId, branchId: intentBranchId, chargeId: fixture.charges[1].id, amount: "11.00", reason: "Synthetic request reason", idempotencyKey: requestKey })).rejects.toMatchObject({ statusCode: 409, code: "IDEMPOTENCY_KEY_REUSE" });
+  });
+
+  it("authorizes direct-ID replays and legacy Finance Requests before returning or writing", async () => {
+    const branchBId = randomUUID();
+    await db("branches").insert({ id: branchBId, clinic_id: clinicId, name: "Synthetic Legacy Branch B", code: `FIN_LEGACY_${branchBId.slice(0, 8)}`, is_active: true });
+    const patientB = await createChargedPatient(["500.00"], branchBId);
+    const contextA = context({ branches: [{ id: branchId, name: "Synthetic Finance Branch" }] });
+    const contextB = context({ branches: [{ id: branchBId, name: "Synthetic Legacy Branch B" }] });
+
+    const payment = await service.postPayment(contextB, { patientId: patientB.patientId, branchId: branchBId, amount: "20.00", method: "CARD", idempotencyKey: `legacy-payment-${patientB.patientId}` });
+    const reversalKey = `legacy-reversal-${patientB.patientId}`;
+    await service.reversePayment(contextB, payment.id, { reason: "Synthetic authorized reversal", idempotencyKey: reversalKey });
+    await expect(service.reversePayment(contextA, payment.id, { reason: "Synthetic unauthorized replay", idempotencyKey: reversalKey })).rejects.toMatchObject({ statusCode: 403 });
+
+    const pendingId = randomUUID();
+    const approvedId = randomUUID();
+    await db("finance_approval_requests").insert([
+      { id: pendingId, clinic_id: clinicId, branch_id: branchId, requested_by: receptionId, request_type: "DISCOUNT", patient_id: patientB.patientId, charge_id: patientB.charges[0].id, adjustment_type: "DISCOUNT", amount: "1.00", note: "Synthetic legacy pending request", requested_business_date: "2026-10-13", status: "PENDING", idempotency_key: `legacy-pending-${patientB.patientId}`, request_version: 1, request_payload: {} },
+      { id: approvedId, clinic_id: clinicId, branch_id: branchId, requested_by: receptionId, request_type: "DISCOUNT", patient_id: patientB.patientId, charge_id: patientB.charges[0].id, adjustment_type: "DISCOUNT", amount: "1.00", note: "Synthetic legacy approved request", requested_business_date: "2026-10-13", status: "APPROVED", idempotency_key: `legacy-approved-${patientB.patientId}`, request_version: 1, approved_version: 1, approved_by: ownerId, approved_at: now, request_payload: {} },
+    ]);
+    expect(await service.listFinanceRequests(contextA, { patientId: patientB.patientId })).toEqual([]);
+    await expect(service.approveFinanceRequest(contextA, pendingId, {})).rejects.toMatchObject({ statusCode: 404, code: "PATIENT_NOT_FOUND" });
+    await expect(service.rejectFinanceRequest(contextA, pendingId, { reason: "Synthetic unauthorized review" })).rejects.toMatchObject({ statusCode: 404, code: "PATIENT_NOT_FOUND" });
+    await expect(service.executeFinanceRequest(contextA, approvedId, { version: 1 })).rejects.toMatchObject({ statusCode: 404, code: "PATIENT_NOT_FOUND" });
+    expect(await db("financial_adjustments").where({ clinic_id: clinicId, idempotency_key: `finance-request:${approvedId}:v1` }).count({ count: "*" }).first()).toMatchObject({ count: "0" });
   });
 });

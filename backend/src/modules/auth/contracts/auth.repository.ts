@@ -15,6 +15,7 @@ export interface AuthRepository {
   findUserByEmail(email: string): Promise<AuthUserRecord | null>;
   findUserById(userId: string): Promise<AuthUserRecord | null>;
   getAuthContext(userId: string): Promise<(AuthContext & { isActive: boolean }) | null>;
+  getAuthorizationStatus(userId: string, sessionId: string, now: Date): Promise<(AuthContext & { isActive: boolean }) | null>;
   createRefreshSession(session: RefreshSessionRecord): Promise<void>;
   findRefreshSession(sessionId: string): Promise<RefreshSessionRecord | null>;
   rotateRefreshSession(

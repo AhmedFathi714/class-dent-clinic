@@ -31,16 +31,14 @@ export class TreatmentBillingService {
     });
     if (terms.reduce((sum, term) => sum + moneyToCents(term.amount), 0n) !== moneyToCents(agreedTotal)) throw this.invalid("terms.total");
     return this.repository.transaction(async (repo) => {
+      const item = await repo.planItemForUpdate(context.clinic.id, id);
+      if (!item) throw new AppError("Treatment plan item not found", 404, "TREATMENT_PLAN_ITEM_NOT_FOUND");
+      const sourceBranchId = this.sourceBranch(item);
+      if (sourceBranchId !== branchId) throw new AppError("Branch access denied", 403, "BRANCH_FORBIDDEN");
       const existingByKey = await repo.billingUnitByKey(context.clinic.id, key);
       if (existingByKey) {
         if (existingByKey.treatment_plan_item_id !== id) throw new AppError("Idempotency key conflict", 409, "IDEMPOTENCY_KEY_CONFLICT");
-        return repo.unitWithTerms(context.clinic.id, id);
-      }
-      const item = await repo.planItemForUpdate(context.clinic.id, id);
-      if (!item) throw new AppError("Treatment plan item not found", 404, "TREATMENT_PLAN_ITEM_NOT_FOUND");
-      const replayAfterLock = await repo.billingUnitByKey(context.clinic.id, key);
-      if (replayAfterLock) {
-        if (replayAfterLock.treatment_plan_item_id !== id) throw new AppError("Idempotency key conflict", 409, "IDEMPOTENCY_KEY_CONFLICT");
+        if (existingByKey.branch_id !== sourceBranchId) throw new AppError("Treatment billing branch requires review", 409, "TREATMENT_BRANCH_SCOPE_MISMATCH");
         return repo.unitWithTerms(context.clinic.id, id);
       }
       if (Number(item.plan_version) !== expectedPlanVersion) throw new AppError("Treatment plan version changed", 409, "TREATMENT_PLAN_VERSION_CONFLICT");
@@ -65,7 +63,23 @@ export class TreatmentBillingService {
 
   async get(context: AuthContext, itemId: string) {
     this.requireAny(context, ["treatment_plans.view", "treatment_plans.manage", "patient_accounts.view"]);
-    return this.repository.unitWithTerms(context.clinic.id, this.uuid(itemId, "treatmentPlanItemId"));
+    const id = this.uuid(itemId, "treatmentPlanItemId");
+    const item = await this.repository.planItemScope(context.clinic.id, id);
+    if (!item) throw new AppError("Treatment plan item not found", 404, "TREATMENT_PLAN_ITEM_NOT_FOUND");
+    const sourceBranchId = this.sourceBranch(item);
+    if (!context.branches.some((branch) => branch.id === sourceBranchId)) throw new AppError("Branch access denied", 403, "BRANCH_FORBIDDEN");
+    const unit = await this.repository.unitWithTerms(context.clinic.id, id);
+    if (unit && unit.branchId !== sourceBranchId) throw new AppError("Treatment billing branch requires review", 409, "TREATMENT_BRANCH_SCOPE_MISMATCH");
+    return unit;
+  }
+
+  private sourceBranch(item: Record<string, any>) {
+    if (item.source_visit_id) {
+      if (!item.source_visit_branch_id) throw new AppError("Treatment source branch is unavailable", 409, "TREATMENT_BRANCH_UNATTRIBUTABLE");
+      return String(item.source_visit_branch_id);
+    }
+    if (Number(item.active_source_case_count) !== 1 || !item.source_case_branch_id) throw new AppError("Treatment source branch is unavailable", 409, "TREATMENT_BRANCH_UNATTRIBUTABLE");
+    return String(item.source_case_branch_id);
   }
 
   private require(context: AuthContext, permission: string) { if (!context.permissions.includes(permission)) throw new AppError("Permission denied", 403, "AUTH_FORBIDDEN"); }

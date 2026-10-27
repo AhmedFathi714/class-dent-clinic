@@ -13,9 +13,9 @@ const TYPE_LABELS:Record<string,string>={CLINICAL_FILE:'ملف المريض ال
 const STATUS_LABELS:Record<string,string>={DRAFT:'مسودة',REVIEW:'قيد المراجعة',ACTIVE:'نشط',SUPERSEDED:'نسخة سابقة',FINALIZED:'معتمدة',COMPLETED:'مكتملة',PERFORMED_SERVICES:'تم تنفيذ خدمات',CONSULTATION_NO_PROCEDURE:'استشارة بدون إجراء',INCLUDED_IN_AGREEMENT:'ضمن الاتفاق',SEPARATE_BILLABLE_SERVICE:'تحاسب منفصلة'}
 
 export function PatientDocumentPrintPage(){
-  const{patientId=''}=useParams(),[params]=useSearchParams(),{accessToken}=useAuth()
+  const{patientId=''}=useParams(),[params]=useSearchParams(),{accessToken,authorizationScopeKey}=useAuth()
   const input=useMemo(()=>({type:params.get('type')??'',...(params.get('caseId')?{caseId:params.get('caseId')}:{}) ,...(params.get('agreementId')?{agreementId:params.get('agreementId')}:{}) ,...(params.get('version')?{version:Number(params.get('version'))}:{}) ,...(params.get('from')?{from:params.get('from')}:{}) ,...(params.get('to')?{to:params.get('to')}:{}) ,...(params.get('attachments')?{attachmentIds:params.get('attachments')!.split(',').filter(Boolean)}:{})}),[params])
-  const query=useQuery({queryKey:['print-snapshot',patientId,input],queryFn:()=>documentApi.printSnapshot(accessToken!,patientId,input),enabled:Boolean(accessToken&&patientId&&input.type),staleTime:Infinity,retry:false})
+  const query=useQuery({queryKey:['print-snapshot',patientId,input,authorizationScopeKey],queryFn:()=>documentApi.printSnapshot(accessToken!,patientId,input),enabled:Boolean(accessToken&&patientId&&input.type),staleTime:Infinity,retry:false})
   useEffect(()=>{if(query.data)document.title=`${TYPE_LABELS[query.data.type]} - ${(query.data.content as any).patient.fullName}`},[query.data])
   if(query.isLoading)return <PrintMessage text="جاري تجهيز نسخة الطباعة من البيانات المعتمدة…"/>
   if(query.isError||!query.data)return <PrintMessage text="تعذر تجهيز المستند أو لا تملك صلاحية الوصول إليه." error/>

@@ -8,7 +8,7 @@ export class PostgresPatientAuditWriter implements PatientAuditWriter {
   async record(event: PatientAuditEvent): Promise<void> {
     await this.knex("audit_logs").insert({
       clinic_id: event.clinicId,
-      branch_id: null,
+      branch_id: event.branchId ?? null,
       actor_user_id: event.actorUserId,
       action: event.action,
       entity_type: "PATIENT",

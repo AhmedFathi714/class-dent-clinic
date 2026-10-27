@@ -41,6 +41,41 @@ async function clickAndCapture(page: Page, matcher: (response: import('@playwrig
   return (await response.json()).data
 }
 
+test('Owner and Reception register a patient and immediately open the authorized Patient 360 profile', async ({ page, request }, testInfo) => {
+  const cases = [
+    { role: 'owner', identifier: 'owner', password: ownerPassword, suffix: '11' },
+    { role: 'reception', identifier: 'reception', password: receptionPassword, suffix: '12' },
+  ] as const
+
+  for (const account of cases) {
+    await browserLogin(page, account.identifier, account.password)
+    await page.goto('/patients')
+    await page.getByRole('button', { name: 'تسجيل شخص جديد' }).first().click()
+    const dialog = page.getByRole('dialog')
+    await dialog.getByLabel('فرع التسجيل').selectOption(fixture.branch.id)
+    const fullName = `مريض تسجيل ${account.role} صناعي`
+    await dialog.getByLabel('الاسم الكامل *').fill(fullName)
+    await dialog.getByLabel('رقم الهاتف *').fill(`010099992${account.suffix}`)
+    const requestPromise = page.waitForRequest((candidate) => candidate.method() === 'POST' && candidate.url().endsWith('/api/patients'))
+    const responsePromise = page.waitForResponse((candidate) => candidate.request().method() === 'POST' && candidate.url().endsWith('/api/patients'))
+    await dialog.getByRole('button', { name: 'تسجيل الشخص' }).click()
+    const [submitted, response] = await Promise.all([requestPromise, responsePromise])
+    expect(response.status(), await response.text()).toBe(201)
+    expect(submitted.postDataJSON()).toMatchObject({ registrationBranchId: fixture.branch.id })
+    expect(submitted.postDataJSON().idempotencyKey).toMatch(/^[0-9a-f-]{36}$/)
+    const patient = (await response.json()).data.patient
+    await expect(page).toHaveURL(new RegExp(`/patients/${patient.id}$`))
+    await expect(page.getByRole('heading', { name: fullName })).toBeVisible()
+
+    const token = await login(request, account.identifier, account.password)
+    const profile = await request.get(`/api/patients/${patient.id}`, { headers: { Authorization: `Bearer ${token}` } })
+    expect(profile.status(), await profile.text()).toBe(200)
+    expect((await profile.json()).data).toMatchObject({ id: patient.id, fullName, fileNumber: null })
+  }
+
+  await page.screenshot({ path: testInfo.outputPath('registration-to-patient-360.png'), fullPage: true })
+})
+
 test('General Dentistry stays connected from Call Center booking through reports and safe checkout retry', async ({ page, request }, testInfo) => {
   await page.clock.setFixedTime(new Date(`${fixture.businessDate}T09:00:00+03:00`))
   const callCenter = await login(request, 'callcenter', teamPassword)
@@ -64,6 +99,8 @@ test('General Dentistry stays connected from Call Center booking through reports
   const firstAvailableSlot = nearestAvailability.locator('button').first()
   await expect(firstAvailableSlot).toBeVisible()
   await firstAvailableSlot.click()
+  await expect(page.getByRole('button', { name: 'تغيير' })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'تأكيد الحجز' })).toBeEnabled()
   const bookingRequest = page.waitForRequest((candidate) =>
     candidate.method() === 'POST' && candidate.url().endsWith('/api/appointments'),
   )
@@ -161,8 +198,6 @@ test('General Dentistry stays connected from Call Center booking through reports
 
   await api(request, reception, 'patch', `/api/patients/${patient.id}`, { address: 'عنوان صناعي للاختبار', emergencyContactName: 'جهة اتصال صناعية', emergencyContactPhone: '01009999124', emergencyContactRelationship: 'قريب' })
   const intake = await api(request, reception, 'post', `/api/patients/${patient.id}/health-intakes`, { appointmentId: booked.id, complaint: 'ألم أسنان صناعي للاختبار', changeStatus: 'FIRST_VISIT', questionnaire: { HAS_ALLERGIES: { answer: 'UNKNOWN', details: null } } })
-  const confirmed = await api(request, doctor, 'post', `/api/patients/${patient.id}/health-intakes/${intake.id}/confirm`, { expectedMedicalVersion: 0, allergies: null, chronicConditions: null, currentMedications: null, importantMedicalNotes: null })
-  expect(confirmed.medicalSafety.version).toBe(1)
 
   const [arrived, arrivedRetry] = await Promise.all([
     api(request, reception, 'post', `/api/appointments/${booked.id}/check-in`, { expectedVersion: booked.version, initialExamHistoryDecision: 'NO_PRIOR_COMPLETED_EXAM' }),
@@ -189,18 +224,20 @@ test('General Dentistry stays connected from Call Center booking through reports
   expect(paymentRetry.id).toBe(payment.id)
 
   await api(request, reception, 'post', `/api/appointments/${booked.id}/waiting`, { expectedVersion: arrived.version })
+  const confirmed = await api(request, doctor, 'post', `/api/patients/${patient.id}/health-intakes/${intake.id}/confirm`, { expectedMedicalVersion: 0, allergies: null, chronicConditions: null, currentMedications: null, importantMedicalNotes: null })
+  expect(confirmed.medicalSafety.version).toBe(1)
   const occupancyRegistration = await api(request, callCenter, 'post', '/api/patients', { fullName: 'مريض انتظار متزامن صناعي', phone: '01009999125' })
   const occupancyPatient = occupancyRegistration.patient
   const occupancySlot = availability.slots.find((candidate: any) => candidate.start !== cancellationSlot.start && new Date(candidate.start).getTime() >= new Date(slot.end).getTime())
   expect(occupancySlot).toBeTruthy()
   const occupancyBooking = await api(request, callCenter, 'post', '/api/appointments', { ...bookingInput, patientId: occupancyPatient.id, startsLocal: (() => { const parts = new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Cairo', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).formatToParts(new Date(occupancySlot.start)); const value = Object.fromEntries(parts.map((part) => [part.type, part.value])); return `${value.year}-${value.month}-${value.day}T${value.hour}:${value.minute}` })(), idempotencyKey: 'isolated-general-second-waiting' })
   const occupancyIntake = await api(request, reception, 'post', `/api/patients/${occupancyPatient.id}/health-intakes`, { appointmentId: occupancyBooking.id, complaint: 'بيانات صناعية لاختبار إشغال الطبيب', changeStatus: 'FIRST_VISIT', questionnaire: {} })
-  await api(request, doctor, 'post', `/api/patients/${occupancyPatient.id}/health-intakes/${occupancyIntake.id}/confirm`, { expectedMedicalVersion: 0, allergies: null, chronicConditions: null, currentMedications: null, importantMedicalNotes: null })
   const occupancyArrived = await api(request, reception, 'post', `/api/appointments/${occupancyBooking.id}/check-in`, { expectedVersion: occupancyBooking.version, initialExamHistoryDecision: 'NO_PRIOR_COMPLETED_EXAM' })
   const occupancyAccount = await api(request, reception, 'get', `/api/finance/patient-accounts/${occupancyPatient.id}`)
   const occupancyExamCharge = occupancyAccount.outstandingCharges.find((row: any) => row.source === 'INITIAL_EXAMINATION')
   await api(request, reception, 'post', '/api/finance/payments', { patientId: occupancyPatient.id, branchId: fixture.branch.id, amount: '150.00', method: 'CARD', externalReference: 'SYNTHETIC-OCCUPANCY-150', allocations: [{ chargeId: occupancyExamCharge.id, amount: '150.00' }], idempotencyKey: 'isolated-occupancy-exam-payment' })
   await api(request, reception, 'post', `/api/appointments/${occupancyBooking.id}/waiting`, { expectedVersion: occupancyArrived.version })
+  await api(request, doctor, 'post', `/api/patients/${occupancyPatient.id}/health-intakes/${occupancyIntake.id}/confirm`, { expectedMedicalVersion: 0, allergies: null, chronicConditions: null, currentMedications: null, importantMedicalNotes: null })
 
   await browserLogin(page, 'dr.safi', teamPassword)
   await page.goto('/doctor')
@@ -307,6 +344,15 @@ test('General Dentistry stays connected from Call Center booking through reports
 
   await page.clock.setFixedTime(new Date(`${fixture.businessDate}T09:00:00+03:00`))
   await browserLogin(page, 'reception', receptionPassword)
+  for (const width of [1440, 430, 390, 360]) {
+    await page.setViewportSize({ width, height: 900 })
+    await page.goto(`/patients/${patient.id}?tab=account`)
+    await expect(page.getByRole('heading', { name: patient.fullName })).toBeVisible()
+    await expect(page.getByRole('heading', { name: 'حركة حساب المريض' })).toBeVisible()
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true)
+    await page.screenshot({ path: testInfo.outputPath(`patient-360-account-${width}.png`), fullPage: true, animations: 'disabled' })
+  }
+  await page.setViewportSize({ width: 1280, height: 900 })
   await page.goto(`/patients/${patient.id}`)
   await page.getByRole('button', { name: 'الحساب / إتمام الخروج' }).click()
   const checkoutDialog = page.getByRole('dialog')

@@ -11,8 +11,8 @@ import { orthodonticAgreementApi, type AgreementObligation, type AgreementPrevie
 import { payableObligation } from '../model/payableObligation'
 
 export function OrthodonticAgreementCard({patientId,availableCredit,onPay,onApplyCredit,onRequestAdjustment}:{patientId:string;availableCredit:string;onPay:(chargeId:string)=>void;onApplyCredit:()=>void;onRequestAdjustment:(chargeId:string)=>void}){
-  const{accessToken,can}=useAuth(),client=useQueryClient();const[creating,setCreating]=useState(false);const[rescheduling,setRescheduling]=useState<AgreementObligation|null>(null)
-  const query=useQuery({queryKey:['orthodontic-agreements',patientId],queryFn:()=>orthodonticAgreementApi.list(accessToken!,patientId),enabled:Boolean(accessToken&&(can('patient_accounts.view')||can('payments.view')))})
+  const{accessToken,authorizationScopeKey,can}=useAuth(),client=useQueryClient();const[creating,setCreating]=useState(false);const[rescheduling,setRescheduling]=useState<AgreementObligation|null>(null)
+  const query=useQuery({queryKey:['orthodontic-agreements',patientId,authorizationScopeKey],queryFn:()=>orthodonticAgreementApi.list(accessToken!,patientId),enabled:Boolean(accessToken&&(can('patient_accounts.view')||can('payments.view')))})
   const refresh=async()=>{await Promise.all([client.invalidateQueries({queryKey:['orthodontic-agreements',patientId]}),client.invalidateQueries({queryKey:['patient-account',patientId]}),client.invalidateQueries({queryKey:['patient-journey',patientId]})])}
   if(query.isLoading)return <Card className="mt-5 p-6 text-sm text-ink-500">جاري تحميل اتفاق التقويم…</Card>
   if(query.isError)return <Card className="mt-5 p-6 text-sm text-danger">تعذر تحميل اتفاق التقويم والأقساط.</Card>

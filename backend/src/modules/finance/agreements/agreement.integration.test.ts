@@ -65,6 +65,15 @@ describe.skipIf(!enabled)('Orthodontic agreements PostgreSQL integration', () =>
     expect(collections.dueToday.find((row: any) => row.patientId === patientId)).toMatchObject({ remaining: '5000.00', dueState: 'DUE_TODAY', source: 'AGREEMENT_OBLIGATION' })
   })
 
+  it('keeps patient agreements private after branch authorization is revoked', async () => {
+    const otherBranchId = randomUUID()
+    await db('branches').insert({ id: otherBranchId, clinic_id: clinicId, name: 'Synthetic Agreement Branch B', code: `AGR_B_${randomUUID().slice(0, 8)}`, is_active: true })
+    const restrictedContext = { ...context(), branches: [{ id: otherBranchId, name: 'Synthetic Agreement Branch B' }] }
+
+    await expect(agreementService.patientAgreements(restrictedContext, patientId)).rejects.toMatchObject({ statusCode: 404, code: 'PATIENT_NOT_FOUND' })
+    await expect(agreementService.patientAgreements(context(), patientId)).resolves.toMatchObject({ agreements: expect.arrayContaining([expect.objectContaining({ patientId })]) })
+  })
+
   it('matures one attendance installment and returns the same Visit from cashier', async () => {
     const attendancePatientId = randomUUID(), attendanceCaseId = randomUUID()
     await db('patients').insert({ id: attendancePatientId, clinic_id: clinicId, file_number: `ATT-${randomUUID().slice(0, 8)}`, full_name: 'Synthetic Attendance Agreement Patient', phone: '01000000772', normalized_phone: '201000000772', status: 'ACTIVE', created_by: ownerId, updated_by: ownerId })
@@ -202,6 +211,12 @@ describe.skipIf(!enabled)('Orthodontic agreements PostgreSQL integration', () =>
     const agreement = (await agreementService.patientAgreements(context(), patientId)).agreements[0]
     const installment = agreement.obligations.find((row: any) => row.type === 'MONTHLY_INSTALLMENT' && row.remaining === '1000.00')
     const amendment = await agreementService.requestDueDateAmendment(context(receptionId, ['RECEPTION']), installment.id, { proposedDueDate: '2026-12-15', reason: 'Synthetic approved reschedule', idempotencyKey: 'agreement-date-amendment-fixture' })
+    const otherInstallment = agreement.obligations.find((row: any) => row.type === 'MONTHLY_INSTALLMENT' && row.id !== installment.id && row.remaining === '1000.00')
+    await expect(agreementService.requestDueDateAmendment(context(receptionId, ['RECEPTION']), otherInstallment.id, { proposedDueDate: '2027-01-15', reason: 'Synthetic key reuse rejection', idempotencyKey: 'agreement-date-amendment-fixture' })).rejects.toMatchObject({ statusCode: 409, code: 'IDEMPOTENCY_KEY_REUSE' })
+    const otherBranchId = randomUUID()
+    await db('branches').insert({ id: otherBranchId, clinic_id: clinicId, name: 'Synthetic Amendment Branch B', code: `AMD_B_${randomUUID().slice(0, 8)}`, is_active: true })
+    await expect(agreementService.reviewDueDateAmendment({ ...context(), branches: [{ id: otherBranchId, name: 'Synthetic Amendment Branch B' }] }, amendment.id, {}, true)).rejects.toMatchObject({ statusCode: 403 })
+    expect(await db('orthodontic_due_date_amendments').where({ clinic_id: clinicId, id: amendment.id }).first()).toMatchObject({ status: 'PENDING' })
     await agreementService.reviewDueDateAmendment(context(), amendment.id, {}, true)
     const updated = (await agreementService.patientAgreements(context(), patientId)).agreements[0].obligations.find((row: any) => row.id === installment.id)
     expect(updated.originalDueDate).toBe(installment.originalDueDate); expect(updated.dueDate).toBe('2026-12-15')

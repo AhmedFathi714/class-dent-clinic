@@ -1,6 +1,8 @@
 import type { Knex } from "knex";
 import { db } from "../../../shared/database/knex";
+import { doctorCanAccessCurrentPatient } from "../../../shared/authorization/doctor-patient-access";
 import type { PatientRepository } from "../contracts/patient.repository";
+import { patientHasBranchRelationship } from "../../../shared/authorization/patient-branch-access";
 import type {
   DuplicatePatientCandidate,
   DuplicateReason,
@@ -99,8 +101,49 @@ function toColumns(input: PatientUpdateFields): Record<string, unknown> {
 
 export class KnexPatientRepository implements PatientRepository {
   constructor(private readonly knex: Knex = db) {}
-  async healthIntakes(clinicId: string, patientId: string) {
-    const rows = await this.knex("patient_health_intakes as intake").select("intake.*", "capturer.display_name as captured_by_name", "reviewer.display_name as reviewed_by_name").join("users as capturer", function joinCapturer() { this.on("capturer.id", "=", "intake.captured_by").andOn("capturer.clinic_id", "=", "intake.clinic_id"); }).leftJoin("users as reviewer", function joinReviewer() { this.on("reviewer.id", "=", "intake.reviewed_by").andOn("reviewer.clinic_id", "=", "intake.clinic_id"); }).where({ "intake.clinic_id": clinicId, "intake.patient_id": patientId }).orderBy("intake.captured_at", "desc");
+  async lockRegistration(clinicId: string, actorUserId: string, idempotencyKey: string, normalizedPhone: string) {
+    await this.knex.raw("SELECT pg_advisory_xact_lock(hashtextextended(?, 0))", [`patient-registration-key:${clinicId}:${actorUserId}:${idempotencyKey}`]);
+    await this.knex.raw("SELECT pg_advisory_xact_lock(hashtextextended(?, 0))", [`patient-registration-duplicates:${clinicId}`]);
+    await this.knex.raw("SELECT pg_advisory_xact_lock(hashtextextended(?, 0))", [`patient-registration-phone:${clinicId}:${normalizedPhone}`]);
+  }
+  async findByRegistrationKey(clinicId: string, actorUserId: string, idempotencyKey: string) {
+    const row = await this.knex<PatientRow & { registration_branch_id: string }>("patients")
+      .join("patient_registration_origins as origin", function joinOrigin() {
+        this.on("origin.patient_id", "=", "patients.id").andOn("origin.clinic_id", "=", "patients.clinic_id");
+      })
+      .select("patients.*", "origin.branch_id as registration_branch_id")
+      .where({ "origin.clinic_id": clinicId, "origin.registered_by": actorUserId, "origin.idempotency_key": idempotencyKey })
+      .first();
+    return row ? { patient: toPatient(row), branchId: row.registration_branch_id } : null;
+  }
+  async recordRegistrationOrigin(clinicId: string, patientId: string, branchId: string, actorUserId: string, idempotencyKey: string) {
+    await this.knex("patient_registration_origins").insert({
+      clinic_id: clinicId,
+      patient_id: patientId,
+      branch_id: branchId,
+      registered_by: actorUserId,
+      idempotency_key: idempotencyKey,
+    });
+  }
+  async patientHasBranchRelationship(clinicId: string, patientId: string, branchIds: string[]) {
+    return patientHasBranchRelationship(this.knex, clinicId, patientId, branchIds);
+  }
+  async doctorCanAccessPatient(clinicId: string, userId: string, patientId: string, branchIds: string[]) {
+    return doctorCanAccessCurrentPatient(this.knex, clinicId, userId, patientId, branchIds);
+  }
+
+  async appointmentBelongsToPatientInBranches(clinicId: string, patientId: string, appointmentId: string, branchIds: string[]) {
+    if (branchIds.length === 0) return false;
+    return Boolean(await this.knex("appointments")
+      .select("id")
+      .where({ clinic_id: clinicId, patient_id: patientId, id: appointmentId })
+      .whereIn("branch_id", branchIds)
+      .first());
+  }
+  async healthIntakes(clinicId: string, patientId: string, branchIds?: string[]) {
+    const query = this.knex("patient_health_intakes as intake").select("intake.*", "capturer.display_name as captured_by_name", "reviewer.display_name as reviewed_by_name").join("appointments", function joinAppointment() { this.on("appointments.id", "=", "intake.appointment_id").andOn("appointments.clinic_id", "=", "intake.clinic_id"); }).join("users as capturer", function joinCapturer() { this.on("capturer.id", "=", "intake.captured_by").andOn("capturer.clinic_id", "=", "intake.clinic_id"); }).leftJoin("users as reviewer", function joinReviewer() { this.on("reviewer.id", "=", "intake.reviewed_by").andOn("reviewer.clinic_id", "=", "intake.clinic_id"); }).where({ "intake.clinic_id": clinicId, "intake.patient_id": patientId }).orderBy("intake.captured_at", "desc");
+    if (branchIds) query.whereIn("appointments.branch_id", branchIds.length ? branchIds : ["00000000-0000-0000-0000-000000000000"]);
+    const rows = await query;
     return rows.map((row) => ({ id: row.id, patientId: row.patient_id, appointmentId: row.appointment_id, visitId: row.visit_id, complaint: row.complaint, changeStatus: row.change_status, questionnaire: row.questionnaire ?? {}, source: row.source, reviewState: row.review_state, capturedBy: row.captured_by, capturedByName: row.captured_by_name, capturedAt: row.captured_at, reviewedBy: row.reviewed_by, reviewedByName: row.reviewed_by_name, reviewedAt: row.reviewed_at, officialMedicalHistoryVersion: row.official_medical_history_version }));
   }
   async createHealthIntake(clinicId: string, patientId: string, actorUserId: string, input: { appointmentId: string; complaint: string | null; changeStatus: string; questionnaire: Record<string, { answer: "YES" | "NO" | "UNKNOWN"; details: string | null }> }) {
@@ -108,7 +151,16 @@ export class KnexPatientRepository implements PatientRepository {
     const [row] = await this.knex("patient_health_intakes").insert({ clinic_id: clinicId, patient_id: patientId, appointment_id: input.appointmentId, complaint: input.complaint, change_status: input.changeStatus, questionnaire: JSON.stringify(input.questionnaire), captured_by: actorUserId }).returning("id");
     return (await this.healthIntakes(clinicId, patientId)).find((item) => item.id === row.id) ?? null;
   }
-  async lockHealthIntake(clinicId: string, patientId: string, intakeId: string) { return (await this.knex("patient_health_intakes").where({ clinic_id: clinicId, patient_id: patientId, id: intakeId }).forUpdate().first()) ?? null; }
+  async lockHealthIntake(clinicId: string, patientId: string, intakeId: string, branchIds: string[]) {
+    if (branchIds.length === 0) return null;
+    return (await this.knex("patient_health_intakes as intake")
+      .join("appointments", function joinAppointment() { this.on("appointments.id", "=", "intake.appointment_id").andOn("appointments.clinic_id", "=", "intake.clinic_id"); })
+      .select("intake.*")
+      .where({ "intake.clinic_id": clinicId, "intake.patient_id": patientId, "intake.id": intakeId })
+      .whereIn("appointments.branch_id", branchIds)
+      .forUpdate()
+      .first()) ?? null;
+  }
   async confirmHealthIntake(clinicId: string, patientId: string, intakeId: string, actorUserId: string, officialVersion: number) {
     const [row] = await this.knex("patient_health_intakes").where({ clinic_id: clinicId, patient_id: patientId, id: intakeId, review_state: "PENDING_DOCTOR_REVIEW" }).update({ review_state: "DOCTOR_CONFIRMED", reviewed_by: actorUserId, reviewed_at: this.knex.fn.now(), official_medical_history_version: officialVersion }).returning("id");
     if (!row) return null; return (await this.healthIntakes(clinicId, patientId)).find((item) => item.id === row.id) ?? null;
@@ -138,14 +190,39 @@ export class KnexPatientRepository implements PatientRepository {
     return { allergies: row.allergies, chronicConditions: row.chronic_conditions, currentMedications: row.current_medications, importantMedicalNotes: row.important_medical_notes, questionnaire: row.questionnaire ?? input.questionnaire, version: row.version, updatedAt: row.updated_at, lastReviewedAt: row.reviewed_at, reviewedBy: reviewer?.display_name ?? "", history };
   }
 
-  async dentalChart(clinicId: string, patientId: string): Promise<Array<Record<string, unknown>>> {
-    const rows = await this.knex("dental_chart_events as event")
+  async dentalChart(clinicId: string, patientId: string, branchIds?: string[]): Promise<Array<Record<string, unknown>>> {
+    const query = this.knex("dental_chart_events as event")
       .select("event.*", "users.display_name as recorded_by_name")
       .leftJoin("users", function joinRecorder() {
         this.on("users.id", "=", "event.recorded_by").andOn("users.clinic_id", "=", "event.clinic_id");
       })
-      .where({ "event.clinic_id": clinicId, "event.patient_id": patientId })
-      .orderBy([{ column: "event.tooth_number", order: "asc" }, { column: "event.recorded_at", order: "desc" }]);
+      .where({ "event.clinic_id": clinicId, "event.patient_id": patientId });
+    if (branchIds) {
+      const scopedBranches = branchIds.length ? branchIds : ["00000000-0000-0000-0000-000000000000"];
+      query.andWhere(function authorizedDentalEvent() {
+        this.whereExists(function visitBranch() {
+          this.select(this.client.raw("1")).from("visits")
+            .join("appointments", function joinAppointment() {
+              this.on("appointments.id", "=", "visits.appointment_id").andOn("appointments.clinic_id", "=", "visits.clinic_id");
+            })
+            .whereRaw("visits.id = event.visit_id")
+            .whereIn("appointments.branch_id", scopedBranches);
+        }).orWhereExists(function planBranch() {
+          this.select(this.client.raw("1")).from("treatment_plan_items as item")
+            .join("treatment_plans as plan", "plan.id", "item.treatment_plan_id")
+            .leftJoin("visits as source_visit", "source_visit.id", "plan.source_visit_id")
+            .leftJoin("appointments as source_appointment", "source_appointment.id", "source_visit.appointment_id")
+            .leftJoin("orthodontic_cases as source_case", function joinSourceCase() {
+              this.on("source_case.treatment_plan_id", "=", "plan.id").andOn("source_case.clinic_id", "=", "plan.clinic_id");
+            })
+            .whereRaw("item.id = event.treatment_plan_item_id")
+            .andWhere(function sourceBranch() {
+              this.whereIn("source_appointment.branch_id", scopedBranches).orWhereIn("source_case.origin_branch_id", scopedBranches);
+            });
+        });
+      });
+    }
+    const rows = await query.orderBy([{ column: "event.tooth_number", order: "asc" }, { column: "event.recorded_at", order: "desc" }]);
     return rows.map((row) => ({
       id: row.id,
       toothNumber: row.tooth_number,
@@ -161,7 +238,8 @@ export class KnexPatientRepository implements PatientRepository {
     }));
   }
 
-  async addDentalChartEvent(clinicId: string, patientId: string, actorUserId: string, input: { toothNumber: number; eventType: string; condition: string; surfaces: string[]; notes: string | null; visitId: string | null; treatmentPlanItemId: string | null }): Promise<Record<string, unknown> | null> {
+  async addDentalChartEvent(clinicId: string, patientId: string, actorUserId: string, branchIds: string[], input: { toothNumber: number; eventType: string; condition: string; surfaces: string[]; notes: string | null; visitId: string | null; treatmentPlanItemId: string | null }): Promise<Record<string, unknown> | null> {
+    if (branchIds.length === 0) return null;
     if (input.visitId) {
       const visit = await this.knex("visits as visit")
         .select("visit.id")
@@ -172,6 +250,7 @@ export class KnexPatientRepository implements PatientRepository {
           this.on("employee.id", "=", "doctor.employee_id").andOn("employee.clinic_id", "=", "doctor.clinic_id");
         })
         .where({ "visit.clinic_id": clinicId, "visit.patient_id": patientId, "visit.id": input.visitId, "visit.status": "DRAFT", "employee.user_id": actorUserId })
+        .whereIn("visit.branch_id", branchIds)
         .first();
       if (!visit) return null;
     }
@@ -181,7 +260,10 @@ export class KnexPatientRepository implements PatientRepository {
         .join("treatment_plans as plan", function joinPlan() {
           this.on("plan.id", "=", "item.treatment_plan_id").andOn("plan.clinic_id", "=", "item.clinic_id");
         })
+        .leftJoin("visits as source_visit", function joinSourceVisit() { this.on("source_visit.id", "=", "plan.source_visit_id").andOn("source_visit.clinic_id", "=", "plan.clinic_id"); })
+        .leftJoin("orthodontic_cases as source_case", function joinSourceCase() { this.on("source_case.treatment_plan_id", "=", "plan.id").andOn("source_case.clinic_id", "=", "plan.clinic_id"); })
         .where({ "item.clinic_id": clinicId, "item.id": input.treatmentPlanItemId, "plan.patient_id": patientId })
+        .andWhere(function sourceBranch() { this.whereIn("source_visit.branch_id", branchIds).orWhereIn("source_case.origin_branch_id", branchIds); })
         .first();
       if (!item) return null;
     }

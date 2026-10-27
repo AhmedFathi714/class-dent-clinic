@@ -43,7 +43,7 @@ export class DocumentService {
     if (!(await this.repository.patient(context.clinic.id, patientId))) throw this.notFound("PATIENT_NOT_FOUND");
     const categories = await this.allowedCategories(context, patientId, "download");
     if (!categories.length) throw this.forbidden();
-    return (await this.repository.listAttachments(context.clinic.id, patientId, categories)).map((row) => this.project(row));
+    return (await this.repository.listAttachments(context.clinic.id, patientId, categories, context.branches.map((branch) => branch.id))).map((row) => this.project(row));
   }
 
   async agreementVersions(context: AuthContext, patientValue: string) {
@@ -68,7 +68,9 @@ export class DocumentService {
     const links = await this.links(context, patientId, branchId, category, metadataInput);
     let row = await this.repository.attachmentByRetry(context.clinic.id, context.user.id, idempotencyKey);
     if (row) {
+      this.assertBranch(context, row.branch_id);
       if (row.patient_id !== patientId || row.category !== category || row.original_filename !== originalFilename) throw this.conflict("DOCUMENT_UPLOAD_IDEMPOTENCY_CONFLICT");
+      if (row.branch_id !== branchId) throw this.conflict("DOCUMENT_UPLOAD_IDEMPOTENCY_CONFLICT");
       if (row.availability_status === "AVAILABLE") return this.project(row);
       if (["FAILED", "QUARANTINED"].includes(row.availability_status)) throw this.conflict("DOCUMENT_UPLOAD_NOT_RETRYABLE");
     } else {
@@ -118,8 +120,8 @@ export class DocumentService {
     const id = this.uuid(attachmentValue, "attachmentId");
     const row = await this.repository.attachment(context.clinic.id, id);
     if (!row) throw this.notFound("DOCUMENT_NOT_FOUND");
-    await this.assertCategoryAccess(context, row.patient_id, row.category, "download");
     this.assertBranch(context, row.branch_id);
+    await this.assertCategoryAccess(context, row.patient_id, row.category, "download");
     if (row.availability_status !== "AVAILABLE") throw this.conflict("DOCUMENT_NOT_AVAILABLE");
     let bytes: Buffer;
     try { bytes = await this.storage.read(row.storage_key); } catch { throw new AppError("Private file is unavailable", 503, "DOCUMENT_OBJECT_MISSING"); }
@@ -132,12 +134,13 @@ export class DocumentService {
   async quarantine(context: AuthContext, attachmentValue: string, reasonValue: unknown) {
     this.require(context, "patient_documents.quarantine");
     const id = this.uuid(attachmentValue, "attachmentId"), reason = this.text(reasonValue, "reason", 1000);
-    const row = await this.repository.attachment(context.clinic.id, id);
-    if (!row) throw this.notFound("DOCUMENT_NOT_FOUND");
-    await this.assertCategoryAccess(context, row.patient_id, row.category, "download");
-    if (row.availability_status === "QUARANTINED") return this.project(row);
-    if (row.availability_status !== "AVAILABLE") throw this.conflict("DOCUMENT_NOT_AVAILABLE");
     const updated = await this.repository.transaction(async (repo) => {
+      const row = await repo.lockAttachment(context.clinic.id, id);
+      if (!row) throw this.notFound("DOCUMENT_NOT_FOUND");
+      this.assertBranch(context, row.branch_id);
+      await this.assertCategoryAccess(context, row.patient_id, row.category, "download", repo);
+      if (row.availability_status === "QUARANTINED") return row;
+      if (row.availability_status !== "AVAILABLE") throw this.conflict("DOCUMENT_NOT_AVAILABLE");
       const changed = await repo.updateAttachment(context.clinic.id, id, { availability_status: "QUARANTINED", quarantined_by: context.user.id, quarantined_at: this.now(), quarantine_reason: reason });
       await repo.audit(context.clinic.id, context.user.id, "PATIENT_ATTACHMENT_QUARANTINED", "PATIENT_ATTACHMENT", id, { patientId: row.patient_id, category: row.category, reason });
       return changed;
@@ -159,6 +162,7 @@ export class DocumentService {
       const caseId = input.caseId ? this.uuid(input.caseId, "caseId") : undefined;
       const data = await this.repository.orthodonticPrintData(context.clinic.id, patientId, caseId);
       if (!data) throw this.notFound("ORTHODONTIC_CASE_NOT_FOUND");
+      this.assertBranch(context, data.orthodonticCase.origin_branch_id);
       if (!context.roles.includes("OWNER")) {
         const doctorId = await this.repository.doctorIdForUser(context.clinic.id, context.user.id);
         if (!doctorId || doctorId !== data.orthodonticCase.responsible_doctor_id) throw this.forbidden();
@@ -206,7 +210,8 @@ export class DocumentService {
       agreementId && agreementVersionId ? this.repository.linkedAgreementVersion(context.clinic.id, agreementId, agreementVersionId) : null,
       supersedes ? this.repository.attachment(context.clinic.id, supersedes) : null,
     ]);
-    if ((visitId && (!visit || visit.branch_id !== branchId)) || (caseId && !orthodonticCase) || (agreementId && (!agreement || agreement.branch_id !== branchId)) || (agreementVersionId && !version) || (supersedes && (!prior || prior.patient_id !== patientId || prior.category !== category))) throw this.invalid("linkedRecord");
+    if (prior) this.assertBranch(context, prior.branch_id);
+    if ((visitId && (!visit || visit.branch_id !== branchId)) || (caseId && (!orthodonticCase || orthodonticCase.origin_branch_id !== branchId)) || (agreementId && (!agreement || agreement.branch_id !== branchId)) || (agreementVersionId && !version) || (supersedes && (!prior || prior.branch_id !== branchId || prior.patient_id !== patientId || prior.category !== category))) throw this.invalid("linkedRecord");
     if (category === "SIGNED_AGREEMENT" && (!agreement || !version)) throw this.invalid("agreementVersionId");
     return { visit_id: visitId, orthodontic_case_id: caseId, agreement_id: agreementId, agreement_version_id: agreementVersionId, supersedes_attachment_id: supersedes, supersession_reason: reason };
   }
@@ -220,17 +225,17 @@ export class DocumentService {
     return { mime, checksum: createHash("sha256").update(bytes).digest("hex") };
   }
 
-  private async allowedCategories(context: AuthContext, patientId: string, operation: "upload" | "download") {
+  private async allowedCategories(context: AuthContext, patientId: string, operation: "upload" | "download", repository = this.repository) {
     const categories: string[] = [];
     if (context.permissions.includes(`patient_documents.${operation}_administrative`)) categories.push("PATIENT_DOCUMENT", "SIGNED_AGREEMENT", "ADMINISTRATIVE_OTHER");
     const authorizedClinicalReader = operation === "download" && context.roles.includes("OWNER")
       ? true
-      : await this.repository.doctorCanAccessPatient(context.clinic.id, context.user.id, patientId);
+      : await repository.doctorCanAccessPatient(context.clinic.id, context.user.id, patientId, context.branches.map((branch) => branch.id));
     if (context.permissions.includes(`patient_documents.${operation}_clinical`) && context.permissions.includes("patients.view_clinical") && authorizedClinicalReader) categories.push(...CLINICAL_CATEGORIES);
     return categories;
   }
-  private async assertCategoryAccess(context: AuthContext, patientId: string, category: Category, operation: "upload" | "download") { if (!(await this.allowedCategories(context, patientId, operation)).includes(category)) throw this.forbidden(); }
-  private async assertClinicalPrint(context: AuthContext, patientId: string) { this.require(context, "patient_documents.print_clinical"); this.require(context, "patients.view_clinical"); if (!context.roles.includes("OWNER") && !(await this.repository.doctorCanAccessPatient(context.clinic.id, context.user.id, patientId))) throw this.forbidden(); }
+  private async assertCategoryAccess(context: AuthContext, patientId: string, category: Category, operation: "upload" | "download", repository = this.repository) { if (!(await this.allowedCategories(context, patientId, operation, repository)).includes(category)) throw this.forbidden(); }
+  private async assertClinicalPrint(context: AuthContext, patientId: string) { this.require(context, "patient_documents.print_clinical"); this.require(context, "patients.view_clinical"); if (!context.roles.includes("OWNER") && !(await this.repository.doctorCanAccessPatient(context.clinic.id, context.user.id, patientId, context.branches.map((branch) => branch.id)))) throw this.forbidden(); }
   private project(row: Row) { return { id: row.id, patientId: row.patient_id, branchId: row.branch_id, visitId: row.visit_id, relatedVisitAt: row.related_visit_at ?? null, orthodonticCaseId: row.orthodontic_case_id, relatedCaseStage: row.related_case_stage ?? null, agreementId: row.agreement_id, agreementVersionId: row.agreement_version_id, relatedAgreementNumber: row.related_agreement_number ?? null, relatedAgreementVersion: row.related_agreement_version == null ? null : Number(row.related_agreement_version), category: row.category, title: row.title, originalFilename: row.original_filename, detectedMimeType: row.detected_mime_type, byteSize: row.byte_size == null ? null : Number(row.byte_size), checksum: row.sha256_checksum, documentDate: row.document_date ? this.dateOnly(row.document_date) : null, status: row.availability_status, scanStatus: row.malware_scan_status, uploadedBy: row.uploaded_by, uploadedByName: row.uploaded_by_name ?? null, uploadedAt: row.uploaded_at, availableAt: row.available_at, supersedesAttachmentId: row.supersedes_attachment_id, supersessionReason: row.supersession_reason, failureCode: row.failure_code }; }
   private filename(value: unknown) { const name = this.text(value, "originalFilename", 180); if (path.basename(name) !== name || /[\u0000-\u001f\u007f]/.test(name) || !/^[^/\\]+$/.test(name)) throw this.invalid("originalFilename"); return name; }
   private branch(context: AuthContext, value: unknown) { const id = this.uuid(value, "branchId"); this.assertBranch(context, id); return id; }

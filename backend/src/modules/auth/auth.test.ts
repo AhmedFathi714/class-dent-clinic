@@ -61,6 +61,12 @@ class MemoryAuthRepository implements AuthRepository {
     };
   }
 
+  async getAuthorizationStatus(userId: string, sessionId: string, now: Date) {
+    const session = this.sessions.get(sessionId);
+    if (!session || session.userId !== userId || session.revokedAt || session.expiresAt <= now) return null;
+    return this.getAuthContext(userId);
+  }
+
   async createRefreshSession(session: RefreshSessionRecord) { this.sessions.set(session.id, session); }
   async findRefreshSession(sessionId: string) { return this.sessions.get(sessionId) ?? null; }
 
@@ -336,6 +342,18 @@ describe("complete auth lifecycle", () => {
     expect((await request(app).get("/api/auth/me")).status).toBe(401);
     const session = await login();
     expect((await request(app).get("/api/auth/me").set("Authorization", `Bearer ${session.body.data.accessToken}`)).status).toBe(200);
+  });
+
+  it("checks current authorization without touching session activity", async () => {
+    const session = await login();
+    const accessToken = session.body.data.accessToken;
+    const sessionId = accessToken.split(":")[2];
+    const lastActiveAt = repository.sessions.get(sessionId)?.lastActiveAt;
+    const response = await request(app).get("/api/auth/status").set("Authorization", `Bearer ${accessToken}`);
+    expect(response.status).toBe(200);
+    expect(response.headers["cache-control"]).toBe("private, no-store, max-age=0");
+    expect(response.body.data.roles).toEqual(["RECEPTION"]);
+    expect(repository.sessions.get(sessionId)?.lastActiveAt).toBe(lastActiveAt);
   });
 
   it("rotates refresh credentials and rejects reuse", async () => {

@@ -3,6 +3,7 @@ import { db } from "../../../shared/database/knex";
 import { centsToMoney, moneyToCents, normalizeMoney } from "../../../shared/money";
 import { nextFinanceReference, type FinanceReferenceType } from "../../../shared/finance-reference";
 import { calendarDate } from "../../../shared/time/calendar-date";
+import { patientHasBranchRelationship } from "../../../shared/authorization/patient-branch-access";
 
 type Connection = Knex | Knex.Transaction;
 type Row = Record<string, any>;
@@ -17,6 +18,40 @@ export class KnexFinanceRepository {
 
   async clinicTimezone(clinicId: string) {
     return (await this.connection("clinics").select("timezone").where({ id: clinicId }).first())?.timezone as string | undefined;
+  }
+
+  patientHasBranchRelationship(clinicId: string, patientId: string, branchIds: string[]) {
+    return patientHasBranchRelationship(this.connection, clinicId, patientId, branchIds);
+  }
+
+  idempotencyCommand(clinicId: string, operationType: string, key: string) {
+    return this.connection("finance_idempotency_commands")
+      .where({ clinic_id: clinicId, operation_type: operationType, idempotency_key: key })
+      .first();
+  }
+
+  async claimIdempotencyCommand(
+    clinicId: string,
+    operationType: string,
+    key: string,
+    requestFingerprint: string,
+  ) {
+    const inserted = await this.connection("finance_idempotency_commands")
+      .insert({
+        clinic_id: clinicId,
+        operation_type: operationType,
+        idempotency_key: key,
+        canonical_version: 1,
+        request_fingerprint: requestFingerprint,
+      })
+      .onConflict(["clinic_id", "operation_type", "idempotency_key"])
+      .ignore()
+      .returning("*");
+    const row = inserted[0] ?? await this.connection("finance_idempotency_commands")
+      .where({ clinic_id: clinicId, operation_type: operationType, idempotency_key: key })
+      .forUpdate()
+      .first();
+    return { created: inserted.length === 1, row };
   }
 
   async recognizeMatureTreatmentTerms(clinicId: string, branchId: string, today: string, now: Date, actorUserId: string) {
@@ -73,6 +108,14 @@ export class KnexFinanceRepository {
 
   async paymentByKey(clinicId: string, key: string) {
     return this.connection("payments").where({ clinic_id: clinicId, idempotency_key: key }).first();
+  }
+
+  patientChargeIds(clinicId: string, patientId: string, chargeIds: string[]) {
+    if (chargeIds.length === 0) return Promise.resolve([] as string[]);
+    return this.connection("charges")
+      .where({ clinic_id: clinicId, patient_id: patientId })
+      .whereIn("id", [...new Set(chargeIds)])
+      .pluck("id") as Promise<string[]>;
   }
 
   async patientBalance(clinicId: string, patientId: string) {
@@ -171,6 +214,8 @@ export class KnexFinanceRepository {
   }
 
   creditByKey(clinicId: string, key: string) { return this.connection("patient_credits").where({ clinic_id: clinicId, idempotency_key: key }).first(); }
+  creditById(clinicId: string, id: string) { return this.connection("patient_credits").where({ clinic_id: clinicId, id }).first(); }
+  patientCreditIds(clinicId: string, patientId: string, creditIds: string[]) { if (!creditIds.length) return Promise.resolve([] as string[]); return this.connection("patient_credits").where({ clinic_id: clinicId, patient_id: patientId }).whereIn("id", [...new Set(creditIds)]).pluck("id") as Promise<string[]>; }
   async createCredit(input: Row) { const [row] = await this.connection("patient_credits").insert(input).returning("*"); await this.audit(input.clinic_id, input.created_by, "PATIENT_PREPAYMENT_RECEIVED", "PATIENT_CREDIT", row.id, { referenceNumber: row.reference_number, patientId: row.patient_id, branchId: row.branch_id, amount: money(row.amount), method: row.method }); return row; }
   creditApplicationByKey(clinicId: string, key: string) { return this.connection("patient_credit_applications").where({ clinic_id: clinicId, idempotency_key: key }).first(); }
   creditRefundByKey(clinicId: string, key: string) { return this.connection("patient_credit_refunds").where({ clinic_id: clinicId, idempotency_key: key }).first(); }

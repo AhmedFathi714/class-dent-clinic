@@ -82,6 +82,38 @@ button, a { -webkit-tap-highlight-color: transparent; }
   *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; }
 }
 
+@media (max-width: 639px) {
+  .patient-ledger-summary,
+  .patient-ledger-full { display: block; min-width: 0; width: 100%; }
+  .patient-ledger-summary thead,
+  .patient-ledger-full thead { display: none; }
+  .patient-ledger-summary tbody,
+  .patient-ledger-full tbody { display: grid; gap: .75rem; padding: .75rem; }
+  .patient-ledger-summary tr,
+  .patient-ledger-full tr { display: block; overflow: hidden; border: 1px solid rgba(23, 23, 23, .07); border-radius: .75rem; background: #fff; }
+  .patient-ledger-summary td,
+  .patient-ledger-full td { display: grid; grid-template-columns: minmax(6.5rem, 40%) minmax(0, 1fr); gap: .75rem; padding: .65rem .75rem; border-bottom: 1px solid rgba(23, 23, 23, .05); overflow-wrap: anywhere; }
+  .patient-ledger-summary td:last-child,
+  .patient-ledger-full td:last-child { border-bottom: 0; }
+  .patient-ledger-summary td::before,
+  .patient-ledger-full td::before { color: #77736b; font-size: .72rem; font-weight: 700; }
+  .patient-ledger-summary td:nth-child(1)::before,
+  .patient-ledger-full td:nth-child(1)::before { content: "التاريخ"; }
+  .patient-ledger-summary td:nth-child(2)::before,
+  .patient-ledger-full td:nth-child(2)::before { content: "النوع"; }
+  .patient-ledger-summary td:nth-child(3)::before,
+  .patient-ledger-full td:nth-child(3)::before { content: "رقم العملية"; }
+  .patient-ledger-summary td:nth-child(4)::before,
+  .patient-ledger-full td:nth-child(4)::before { content: "التفاصيل"; }
+  .patient-ledger-summary td:nth-child(5)::before,
+  .patient-ledger-full td:nth-child(5)::before { content: "المطلوب"; }
+  .patient-ledger-summary td:nth-child(6)::before { content: "المدفوع / التخفيض"; }
+  .patient-ledger-full td:nth-child(6)::before { content: "المدفوع"; }
+  .patient-ledger-summary td:nth-child(7)::before { content: "المتبقي"; }
+  .patient-ledger-full td:nth-child(7)::before { content: "الرصيد"; }
+  .patient-ledger-summary td:nth-child(8)::before { content: "المستخدم"; }
+}
+
 .print-document { width: 210mm; min-height: 297mm; margin: 0 auto; background: #fff; color: #171717; padding: 14mm 15mm 18mm; font-size: 10.5pt; line-height: 1.7; }
 .print-toolbar { position: sticky; top: 0; z-index: 10; display: flex; align-items: center; justify-content: space-between; gap: 1rem; margin: -8mm -8mm 8mm; padding: 10px 14px; border: 1px solid rgba(23,23,23,.09); background: #fcfaf5; font-size: 12px; }
 .document-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 12mm; padding-bottom: 6mm; border-bottom: 2px solid #171717; }

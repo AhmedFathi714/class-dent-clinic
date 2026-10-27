@@ -15,7 +15,7 @@ async function json(page: Page, pattern: string, body: unknown, status = 200) {
 
 async function authenticated(page: Page, session = ownerSession) {
   await json(page, '**/api/auth/refresh', { success: true, data: session })
-  await json(page, '**/api/auth/me', { success: true, data: session })
+  await json(page, '**/api/auth/{me,status}', { success: true, data: session })
   await json(page, '**/api/operations/today-summary', { success: true, data: { date: '2026-10-12', appointments: { total: 0 }, doctors: [], callCenter: [], latestTransactions: [], finance: { charges: '0.00', payments: '0.00', outstanding: '0.00', paymentMethods: { CASH: '0.00', CARD: '0.00', INSTAPAY: '0.00', BANK_TRANSFER: '0.00' }, expenses: '0.00', cashExpenses: '0.00', nonCashExpenses: '0.00', openingCash: null, cashMovementIn: '0.00', cashMovementOut: '0.00', expectedPhysicalCash: null, actualCountedCash: null, variance: null }, alerts: { waitingTooLong: 0, noShowEligible: 0, readyForCheckout: 0 } } })
 }
 

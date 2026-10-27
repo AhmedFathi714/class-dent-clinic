@@ -23,7 +23,7 @@ const PATIENT_FIELDS = [
   "referralSource",
   "referralSourceNote",
 ];
-const CREATE_PATIENT_FIELDS = [...PATIENT_FIELDS, "allowPossibleDuplicate"];
+const CREATE_PATIENT_FIELDS = [...PATIENT_FIELDS, "allowPossibleDuplicate", "registrationBranchId", "idempotencyKey"];
 
 export class PatientController {
   constructor(private readonly service: PatientService) {}

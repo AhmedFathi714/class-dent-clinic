@@ -86,6 +86,10 @@ export const authApi = {
   me: (accessToken: string) => request<Omit<AuthResponse, 'accessToken'>>('/me', {
     headers: { Authorization: `Bearer ${accessToken}` },
   }),
+  status: (accessToken: string, signal?: AbortSignal) => request<Omit<AuthResponse, 'accessToken'>>('/status', {
+    headers: { Authorization: `Bearer ${accessToken}` },
+    signal,
+  }),
   logout: (accessToken: string) => request<void>('/logout', { method: 'POST', headers: { Authorization: `Bearer ${accessToken}` } }),
   acceptInvitation: (token: string, password: string) => request<void>('/invitations/accept', {
     method: 'POST',

@@ -10,7 +10,7 @@ const session=(role:'OWNER'|'RECEPTION')=>({user:{id:`${role.toLowerCase()}-1`,u
 
 async function authenticate(page:Page,role:'OWNER'|'RECEPTION'){
   await page.route('**/api/auth/refresh',route=>fulfill(route,session(role)))
-  await page.route('**/api/auth/me',route=>fulfill(route,session(role)))
+  await page.route('**/api/auth/{me,status}',route=>fulfill(route,session(role)))
 }
 
 test.beforeAll(()=>fs.mkdirSync(evidenceDirectory,{recursive:true}))

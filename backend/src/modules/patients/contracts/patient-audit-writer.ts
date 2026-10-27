@@ -2,6 +2,7 @@ import type { PatientStatus } from "../patient.types";
 
 export type PatientAuditAction =
   | "PATIENT_CREATED"
+  | "PATIENT_FILE_ISSUED"
   | "PATIENT_UPDATED"
   | "PATIENT_MEDICAL_SAFETY_UPDATED"
   | "PATIENT_HEALTH_INTAKE_CAPTURED"
@@ -12,6 +13,7 @@ export type PatientAuditAction =
 
 export interface PatientAuditEvent {
   clinicId: string;
+  branchId?: string;
   actorUserId: string;
   patientId: string;
   action: PatientAuditAction;

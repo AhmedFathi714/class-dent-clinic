@@ -22,6 +22,7 @@ describe.skipIf(!enabled)("Treatment billing and clinical execution PostgreSQL i
   let doctorUserId = "";
   let doctorId = "";
   let serviceId = "";
+  let sourceVisitSequence = 0;
 
   const doctorContext = (): AuthContext => ({
     user: { id: doctorUserId, username: "synthetic.doctor", email: "synthetic.doctor@example.invalid", name: "Synthetic Doctor", initials: "SD", status: "ACTIVE" },
@@ -50,12 +51,15 @@ describe.skipIf(!enabled)("Treatment billing and clinical execution PostgreSQL i
 
   afterAll(async () => { await db.destroy(); });
 
-  async function createApprovedTreatment(toothNumber: number) {
+  async function createApprovedTreatment(toothNumber: number, sourceBranchId = branchId) {
     const patientId = randomUUID();
     await db("patients").insert({ id: patientId, clinic_id: clinicId, file_number: `TRT-${randomUUID().slice(0, 8)}`, full_name: "Synthetic Treatment Patient", phone: "01000000661", normalized_phone: `201${randomUUID().replaceAll("-", "").slice(0, 9)}`, status: "ACTIVE", created_by: ownerId, updated_by: ownerId });
-    const [plan] = await db("treatment_plans").insert({ clinic_id: clinicId, patient_id: patientId, doctor_id: doctorId, status: "PROPOSED", version: 1, created_by: doctorUserId }).returning("*");
+    const startsAt = new Date(new Date("2035-01-01T08:00:00.000Z").getTime() + sourceVisitSequence++ * 60 * 60_000);
+    const [appointment] = await db("appointments").insert({ clinic_id: clinicId, branch_id: sourceBranchId, patient_id: patientId, doctor_id: doctorId, planned_start_at: startsAt, planned_end_at: new Date(startsAt.getTime() + 30 * 60_000), planned_duration_minutes: 30, source: "RECEPTION", purpose: "TREATMENT_SESSION", journey_state: "COMPLETED", idempotency_key: `treatment-source-${randomUUID()}`, created_by: ownerId }).returning("*");
+    const [sourceVisit] = await db("visits").insert({ clinic_id: clinicId, branch_id: sourceBranchId, patient_id: patientId, appointment_id: appointment.id, doctor_id: doctorId, status: "COMPLETED", version: 1, started_at: startsAt, ended_at: new Date(startsAt.getTime() + 30 * 60_000) }).returning("*");
+    const [plan] = await db("treatment_plans").insert({ clinic_id: clinicId, patient_id: patientId, doctor_id: doctorId, source_visit_id: sourceVisit.id, status: "PROPOSED", version: 1, created_by: doctorUserId }).returning("*");
     const [item] = await db("treatment_plan_items").insert({ clinic_id: clinicId, treatment_plan_id: plan.id, service_id: serviceId, description: `Synthetic treatment tooth ${toothNumber}`, sequence: 1, status: "PROPOSED", tooth_number: toothNumber, surfaces: [], priority: "NORMAL", estimated_cost: "2500.00", approval_status: "APPROVED", execution_status: "PLANNED" }).returning("*");
-    return { patientId, plan, item };
+    return { patientId, plan, item, sourceVisit };
   }
 
   async function createDraftVisit(patientId: string, offsetHours: number) {
@@ -178,7 +182,7 @@ describe.skipIf(!enabled)("Treatment billing and clinical execution PostgreSQL i
     expect(account.ordinaryTreatmentAgreements).toHaveLength(2);
     expect(account.ordinaryTreatmentAgreements.find((unit: any) => unit.id === first.id)).toMatchObject({ agreementRemaining: "1700.00" });
     expect(account.ordinaryTreatmentAgreements.find((unit: any) => unit.id === second.id)).toMatchObject({ agreementRemaining: "500.00", currentlyCollectible: "500.00" });
-    expect((await finance.patientAccount({ ...receptionContext(), branches: [] }, fixture.patientId) as any).ordinaryTreatmentAgreements).toEqual([]);
+    await expect(finance.patientAccount({ ...receptionContext(), branches: [] }, fixture.patientId)).rejects.toMatchObject({ statusCode: 404, code: "PATIENT_NOT_FOUND" });
     await expect(finance.patientAccount(doctorContext(), fixture.patientId)).rejects.toMatchObject({ statusCode: 403 });
     await expect(finance.patientAccount({ ...doctorContext(), roles: ["CALL_CENTER"], permissions: ["patients.view"] }, fixture.patientId)).rejects.toMatchObject({ statusCode: 403 });
   });
@@ -202,12 +206,60 @@ describe.skipIf(!enabled)("Treatment billing and clinical execution PostgreSQL i
 
     const otherBranchId = randomUUID();
     await db("branches").insert({ id: otherBranchId, clinic_id: clinicId, name: "Synthetic Other Branch", code: `TB_${randomUUID().slice(0, 8)}`, is_active: true });
-    const other = await createApprovedTreatment(25);
+    const other = await createApprovedTreatment(25, otherBranchId);
     const multiBranchReception = { ...receptionContext(), branches: [...receptionContext().branches, { id: otherBranchId, name: "Synthetic Other Branch" }] };
     await billing.activate(multiBranchReception, other.item.id, { branchId: otherBranchId, expectedPlanVersion: other.plan.version, agreedTotal: "2500.00", acceptanceMethod: "IN_PERSON_ADMINISTRATIVE_RECORD", idempotencyKey: `date-${other.item.id}`, terms: [{ label: "Down payment", amount: "1000.00", triggerType: "UPFRONT" }, { label: "Agreed date", amount: "1500.00", triggerType: "FIXED_DATE", dueDate: "2026-10-21" }] });
     await atCairoDate.recognizeFixedDateTerms(financeContext(), { branchId });
     const otherTerm = await db("treatment_payment_terms as term").join("treatment_billing_units as unit", "unit.id", "term.billing_unit_id").where({ "unit.treatment_plan_item_id": other.item.id, "term.trigger_type": "FIXED_DATE" }).first("term.status");
     expect(otherTerm.status).toBe("PLANNED");
+  });
+
+  it("fails closed for direct Plan Item IDs outside the attributable source branch", async () => {
+    const billing = new TreatmentBillingService(new TreatmentBillingRepository(db), () => now);
+    const otherBranchId = randomUUID();
+    await db("branches").insert({ id: otherBranchId, clinic_id: clinicId, name: "Synthetic Billing Scope Branch", code: `TB_${randomUUID().slice(0, 8)}`, is_active: true });
+    const fixture = await createApprovedTreatment(29, otherBranchId);
+    const activation = { branchId, expectedPlanVersion: fixture.plan.version, agreedTotal: "2500.00", acceptanceMethod: "IN_PERSON_ADMINISTRATIVE_RECORD", idempotencyKey: `scoped-${fixture.item.id}`, terms: [{ label: "Scoped upfront", amount: "2500.00", triggerType: "UPFRONT" }] };
+    const bothBranches = { ...receptionContext(), branches: [...receptionContext().branches, { id: otherBranchId, name: "Synthetic Billing Scope Branch" }] };
+    const otherBranchOnly = { ...receptionContext(), branches: [{ id: otherBranchId, name: "Synthetic Billing Scope Branch" }] };
+    const financialSnapshot = async () => ({
+      units: Number((await db("treatment_billing_units").where({ treatment_plan_item_id: fixture.item.id }).count({ count: "*" }).first())?.count ?? 0),
+      terms: Number((await db("treatment_payment_terms as term").join("treatment_billing_units as unit", "unit.id", "term.billing_unit_id").where({ "unit.treatment_plan_item_id": fixture.item.id }).count({ count: "*" }).first())?.count ?? 0),
+      charges: Number((await db("charges").where({ patient_id: fixture.patientId, source: "TREATMENT_PAYMENT_TERM" }).count({ count: "*" }).first())?.count ?? 0),
+      audits: Number((await db("audit_logs").where({ entity_type: "TREATMENT_BILLING_UNIT" }).whereRaw("metadata->>'treatmentPlanItemId' = ?", [fixture.item.id]).count({ count: "*" }).first())?.count ?? 0),
+    });
+
+    const beforeDenied = await financialSnapshot();
+    await expect(billing.get(receptionContext(), fixture.item.id)).rejects.toMatchObject({ statusCode: 403, code: "BRANCH_FORBIDDEN" });
+    await expect(billing.activate(receptionContext(), fixture.item.id, activation)).rejects.toMatchObject({ statusCode: 403, code: "BRANCH_FORBIDDEN" });
+    await expect(billing.activate(bothBranches, fixture.item.id, activation)).rejects.toMatchObject({ statusCode: 403, code: "BRANCH_FORBIDDEN" });
+    expect(await financialSnapshot()).toEqual(beforeDenied);
+
+    const authorizedInput = { ...activation, branchId: otherBranchId };
+    const [unit, retry] = await Promise.all([
+      billing.activate(bothBranches, fixture.item.id, authorizedInput),
+      billing.activate(bothBranches, fixture.item.id, authorizedInput),
+    ]) as any[];
+    expect(retry.id).toBe(unit.id);
+    await expect(billing.activate(receptionContext(), fixture.item.id, activation)).rejects.toMatchObject({ statusCode: 403, code: "BRANCH_FORBIDDEN" });
+    await expect(billing.get(receptionContext(), fixture.item.id)).rejects.toMatchObject({ statusCode: 403, code: "BRANCH_FORBIDDEN" });
+    expect((await billing.get(otherBranchOnly, fixture.item.id) as any).id).toBe(unit.id);
+    expect(await financialSnapshot()).toEqual({ units: 1, terms: 1, charges: 1, audits: 1 });
+    await expect(billing.get({ ...otherBranchOnly, clinic: { id: randomUUID(), name: "Other clinic" } }, fixture.item.id)).rejects.toMatchObject({ statusCode: 404, code: "TREATMENT_PLAN_ITEM_NOT_FOUND" });
+
+    const visitPriority = await createApprovedTreatment(30, otherBranchId);
+    await db("orthodontic_cases").insert({ clinic_id: clinicId, patient_id: visitPriority.patientId, origin_branch_id: branchId, responsible_doctor_id: doctorId, treatment_plan_id: visitPriority.plan.id, diagnosis_summary: "Synthetic conflicting branch attribution", status: "ACTIVE", created_by: doctorUserId });
+    expect(await billing.get(otherBranchOnly, visitPriority.item.id)).toBeNull();
+    await expect(billing.get(receptionContext(), visitPriority.item.id)).rejects.toMatchObject({ statusCode: 403, code: "BRANCH_FORBIDDEN" });
+
+    const fallback = await createApprovedTreatment(31, otherBranchId);
+    await db("treatment_plans").where({ id: fallback.plan.id }).update({ source_visit_id: null });
+    await db("orthodontic_cases").insert({ clinic_id: clinicId, patient_id: fallback.patientId, origin_branch_id: otherBranchId, responsible_doctor_id: doctorId, treatment_plan_id: fallback.plan.id, diagnosis_summary: "Synthetic attributable orthodontic plan", status: "ACTIVE", created_by: doctorUserId });
+    expect(await billing.get(otherBranchOnly, fallback.item.id)).toBeNull();
+
+    const legacy = await createApprovedTreatment(32, branchId);
+    await db("treatment_plans").where({ id: legacy.plan.id }).update({ source_visit_id: null });
+    await expect(billing.get(receptionContext(), legacy.item.id)).rejects.toMatchObject({ statusCode: 409, code: "TREATMENT_BRANCH_UNATTRIBUTABLE" });
   });
 
   it("denies unauthorized activation while allowing only independently accepted orthodontic add-ons", async () => {

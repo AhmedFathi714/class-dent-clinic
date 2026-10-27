@@ -12,7 +12,7 @@ import { PatientStatusBadge } from './PatientStatusBadge'
 import { patientFileLabel } from '../model/patientFile'
 
 export function PatientQuickSearch({directoryPath='/patients',contextLabel='استقبال اليوم'}:{directoryPath?:string;contextLabel?:string}={}) {
-  const { accessToken, can } = useAuth()
+  const { accessToken, authorizationScopeKey, can } = useAuth()
   const navigate = useNavigate()
   const location = useLocation()
   const returnTo = `${location.pathname}${location.search}`
@@ -24,7 +24,7 @@ export function PatientQuickSearch({directoryPath='/patients',contextLabel='اس
   const ready = searchEligible && debouncedSearch === normalizedSearch
   const isDebouncing = searchEligible && debouncedSearch !== normalizedSearch
   const query = useQuery({
-    queryKey: ['patients', { q: debouncedSearch, page: 1, source: 'reception-quick-search' }],
+    queryKey: ['patients', { q: debouncedSearch, page: 1, source: 'reception-quick-search' }, authorizationScopeKey],
     queryFn: () => patientApi.list(accessToken!, { q: debouncedSearch, page: 1, limit: 5 }),
     enabled: Boolean(accessToken) && ready,
   })

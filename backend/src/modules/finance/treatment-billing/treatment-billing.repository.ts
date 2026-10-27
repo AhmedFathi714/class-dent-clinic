@@ -12,12 +12,43 @@ export class TreatmentBillingRepository {
     return (this.connection as Knex).transaction((trx) => work(new TreatmentBillingRepository(trx)));
   }
 
-  planItemForUpdate(clinicId: string, itemId: string) {
+  private planItemScopeQuery(clinicId: string, itemId: string) {
     return this.connection("treatment_plan_items as item")
-      .select("item.*", "plan.patient_id", "plan.doctor_id", "plan.status as plan_status", "plan.version as plan_version", "service.name as service_name")
+      .select(
+        "item.*", "plan.patient_id", "plan.doctor_id", "plan.status as plan_status", "plan.version as plan_version",
+        "plan.source_visit_id", "source_visit.branch_id as source_visit_branch_id",
+        "source_case.origin_branch_id as source_case_branch_id", "service.name as service_name",
+        this.connection.raw(`(
+          select count(*)::int
+          from orthodontic_cases as linked_case
+          where linked_case.clinic_id = plan.clinic_id
+            and linked_case.patient_id = plan.patient_id
+            and linked_case.treatment_plan_id = plan.id
+            and linked_case.status = 'ACTIVE'
+        ) as active_source_case_count`),
+      )
       .join("treatment_plans as plan", function () { this.on("plan.id", "=", "item.treatment_plan_id").andOn("plan.clinic_id", "=", "item.clinic_id"); })
+      .leftJoin("visits as source_visit", function () {
+        this.on("source_visit.id", "=", "plan.source_visit_id")
+          .andOn("source_visit.clinic_id", "=", "plan.clinic_id")
+          .andOn("source_visit.patient_id", "=", "plan.patient_id");
+      })
+      .leftJoin("orthodontic_cases as source_case", function () {
+        this.on("source_case.treatment_plan_id", "=", "plan.id")
+          .andOn("source_case.clinic_id", "=", "plan.clinic_id")
+          .andOn("source_case.patient_id", "=", "plan.patient_id")
+          .andOnVal("source_case.status", "=", "ACTIVE");
+      })
       .leftJoin("services as service", function () { this.on("service.id", "=", "item.service_id").andOn("service.clinic_id", "=", "item.clinic_id"); })
-      .where({ "item.clinic_id": clinicId, "item.id": itemId }).forUpdate("item").first();
+      .where({ "item.clinic_id": clinicId, "item.id": itemId });
+  }
+
+  planItemScope(clinicId: string, itemId: string) {
+    return this.planItemScopeQuery(clinicId, itemId).first();
+  }
+
+  planItemForUpdate(clinicId: string, itemId: string) {
+    return this.planItemScopeQuery(clinicId, itemId).forUpdate("item").first();
   }
 
   orthodonticBillingContextForPlan(clinicId: string, planId: string, serviceId: string) {

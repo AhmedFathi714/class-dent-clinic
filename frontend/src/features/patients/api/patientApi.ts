@@ -61,7 +61,7 @@ export const patientApi = {
     return request<PatientPage>(accessToken, `?${query}`)
   },
   get: (accessToken: string, patientId: string) => request<Patient>(accessToken, `/${patientId}`),
-  create: (accessToken: string, input: PatientFormInput & { allowPossibleDuplicate?: boolean }) => request<{
+  create: (accessToken: string, input: PatientFormInput & { registrationBranchId?: string; idempotencyKey?: string; allowPossibleDuplicate?: boolean }) => request<{
     patient: Patient
     duplicateCandidates: DuplicateCandidate[]
   }>(accessToken, '', { method: 'POST', body: JSON.stringify(input) }),

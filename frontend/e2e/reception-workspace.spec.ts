@@ -19,7 +19,7 @@ const receptionSession = {
 async function authenticate(page: Page, permissions = receptionSession.permissions) {
   const response = { success: true, data: { ...receptionSession, permissions } }
   await page.route('**/api/auth/refresh', (route) => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(response) }))
-  await page.route('**/api/auth/me', (route) => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(response) }))
+  await page.route('**/api/auth/{me,status}', (route) => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(response) }))
   await page.route('**/api/appointments?*', (route) => fulfill(route, {
     date: '2026-10-12', items: [], counts: {}, doctors: [{ id: 'doctor-1', name: 'د. أحمد فتحي', specialty: 'أسنان', waiting: 0, withDoctor: 0, ready: 0, completed: 0, total: 1 }],
   }))

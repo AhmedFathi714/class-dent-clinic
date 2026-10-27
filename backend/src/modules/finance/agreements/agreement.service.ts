@@ -19,6 +19,8 @@ export class AgreementService {
   async patientAgreements(context: AuthContext, patientIdValue: string) {
     this.requireView(context)
     const patientId = this.uuid(patientIdValue, 'patientId')
+    const allowed = await this.repository.patientHasBranchRelationship(context.clinic.id, patientId, context.branches.map((branch) => branch.id))
+    if (!allowed) throw this.notFound('PATIENT_NOT_FOUND')
     if (!(await this.repository.patient(context.clinic.id, patientId))) throw this.notFound('PATIENT_NOT_FOUND')
     const [caseRow, records] = await Promise.all([this.repository.activeCaseForPatient(context.clinic.id, patientId), this.repository.patientAgreements(context.clinic.id, patientId)])
     const today = localDateAt(this.now(), 'Africa/Cairo')
@@ -85,8 +87,12 @@ export class AgreementService {
   async activate(context: AuthContext, idValue: string, input: Record<string, unknown>) {
     this.requireOwner(context); const id = this.uuid(idValue, 'agreementId'), expected = this.integer(input.expectedVersion, 'expectedVersion', 1, 10000), key = this.idempotency(input.idempotencyKey)
     return this.repository.transaction(async (repo) => {
-      const retry = await repo.agreementByKey(context.clinic.id, key); if (retry) return { id: retry.id, status: retry.status, version: retry.current_version }
       const agreement = await repo.lockAgreement(context.clinic.id, id); if (!agreement) throw this.notFound('ORTHODONTIC_AGREEMENT_NOT_FOUND'); this.assertBranch(context, agreement.branch_id)
+      const retry = await repo.agreementByKey(context.clinic.id, key)
+      if (retry) {
+        if (retry.id !== id) throw this.conflict('IDEMPOTENCY_KEY_REUSE')
+        return { id: retry.id, status: retry.status, version: retry.current_version }
+      }
       if (agreement.status === 'ACTIVE') return { id, status: 'ACTIVE', version: agreement.current_version }
       if (agreement.status !== 'REVIEW' || agreement.current_version !== expected) throw this.conflict('ORTHODONTIC_AGREEMENT_VERSION_CONFLICT')
       const version = await repo.version(context.clinic.id, id, expected); if (!version?.accepted_at) throw this.conflict('ORTHODONTIC_AGREEMENT_ACCEPTANCE_REQUIRED')
@@ -100,8 +106,12 @@ export class AgreementService {
   async requestDueDateAmendment(context: AuthContext, obligationIdValue: string, input: Record<string, unknown>) {
     this.requireDraft(context); const obligationId = this.uuid(obligationIdValue, 'obligationId'), proposed = this.date(input.proposedDueDate, 'proposedDueDate'), reason = this.text(input.reason, 'reason', 1000), key = this.idempotency(input.idempotencyKey)
     return this.repository.transaction(async (repo) => {
-      const retry = await repo.amendmentByKey(context.clinic.id, key); if (retry) return retry
       const obligation = await repo.lockObligation(context.clinic.id, obligationId); if (!obligation) throw this.notFound('ORTHODONTIC_OBLIGATION_NOT_FOUND'); this.assertBranch(context, obligation.branch_id)
+      const retry = await repo.amendmentByKey(context.clinic.id, key)
+      if (retry) {
+        if (retry.obligation_id !== obligationId) throw this.conflict('IDEMPOTENCY_KEY_REUSE')
+        return retry
+      }
       if (!obligation.due_date || moneyToCents(obligation.outstanding_amount) <= 0n) throw this.conflict('ORTHODONTIC_OBLIGATION_NOT_RESCHEDULABLE')
       const original = this.date(obligation.due_date, 'dueDate'); if (original === proposed) throw this.invalid('proposedDueDate')
       const row = await repo.createAmendment({ clinic_id: context.clinic.id, obligation_id: obligationId, original_due_date: original, proposed_due_date: proposed, reason, status: 'PENDING', requested_by: context.user.id, idempotency_key: key })
@@ -114,6 +124,7 @@ export class AgreementService {
     this.requireOwner(context); const id = this.uuid(amendmentIdValue, 'amendmentId'), note = this.optionalText(input.note, 'note', 1000)
     return this.repository.transaction(async (repo) => {
       const row = await repo.lockAmendment(context.clinic.id, id); if (!row) throw this.notFound('ORTHODONTIC_AMENDMENT_NOT_FOUND')
+      this.assertBranch(context, row.branch_id)
       if (row.status !== 'PENDING') return row
       if (row.requested_by === context.user.id) throw this.conflict('ORTHODONTIC_AMENDMENT_SELF_APPROVAL_FORBIDDEN')
       const updated = await repo.updateAmendment(context.clinic.id, id, { status: approved ? 'APPROVED' : 'REJECTED', reviewed_by: context.user.id, reviewed_at: this.now(), reviewer_note: note })

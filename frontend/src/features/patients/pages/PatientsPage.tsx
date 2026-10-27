@@ -19,7 +19,7 @@ const FILTERS: Array<{ value: PatientStatus | ''; label: string }> = [
 ]
 
 export function PatientsPage() {
-  const { accessToken, can } = useAuth()
+  const { accessToken, authorizationScopeKey, can } = useAuth()
   const navigate = useNavigate()
   const [search, setSearch] = useState('')
   const debouncedSearch = useDebouncedValue(search.trim(), 320)
@@ -28,7 +28,7 @@ export function PatientsPage() {
   const [createOpen, setCreateOpen] = useState(false)
   useEffect(() => setPage(1), [debouncedSearch, status])
   const query = useQuery({
-    queryKey: ['patients', { q: debouncedSearch, status, page }],
+    queryKey: ['patients', { q: debouncedSearch, status, page }, authorizationScopeKey],
     queryFn: () => patientApi.list(accessToken!, { q: debouncedSearch || undefined, status: status || undefined, page, limit: 15 }),
     enabled: Boolean(accessToken),
   })

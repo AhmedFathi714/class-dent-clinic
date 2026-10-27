@@ -4,16 +4,6 @@ import type { PatientHistoryReader } from "../contracts/patient-history-reader";
 import type { PatientAuditAction } from "../contracts/patient-audit-writer";
 import type { PatientHistoryItem, PatientHistoryPage } from "../patient.types";
 
-const PATIENT_ACTIONS: PatientAuditAction[] = [
-  "PATIENT_CREATED",
-  "PATIENT_UPDATED",
-  "PATIENT_DEACTIVATED",
-  "PATIENT_REACTIVATED",
-  "PATIENT_MEDICAL_SAFETY_UPDATED",
-  "PATIENT_HEALTH_INTAKE_CAPTURED",
-  "PATIENT_HEALTH_INTAKE_CONFIRMED",
-];
-
 type HistoryRow = {
   id: string;
   action: PatientAuditAction;
@@ -56,7 +46,7 @@ function historyItem(row: HistoryRow): PatientHistoryItem {
 export class PostgresPatientHistoryReader implements PatientHistoryReader {
   constructor(private readonly knex: Knex = db) {}
 
-  async list(clinicId: string, patientId: string, page: number, limit: number): Promise<PatientHistoryPage> {
+  async list(clinicId: string, patientId: string, page: number, limit: number, actions: PatientAuditAction[]): Promise<PatientHistoryPage> {
     const base = this.knex("audit_logs as a")
       .leftJoin("users as u", function joinActor() {
         this.on("u.id", "=", "a.actor_user_id").andOn("u.clinic_id", "=", "a.clinic_id");
@@ -64,7 +54,7 @@ export class PostgresPatientHistoryReader implements PatientHistoryReader {
       .where("a.clinic_id", clinicId)
       .where("a.entity_type", "PATIENT")
       .where("a.entity_id", patientId)
-      .whereIn("a.action", PATIENT_ACTIONS);
+      .whereIn("a.action", actions);
     const countQuery = base.clone().clearSelect().clearOrder().count<{ count: string }[]>({ count: "a.id" }).first();
     const rowsQuery = base.clone().select<HistoryRow[]>(
       "a.id",

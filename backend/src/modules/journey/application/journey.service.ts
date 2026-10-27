@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { AppError } from "../../../shared/errors/appError";
 import { calendarDate } from "../../../shared/time/calendar-date";
+import { financialCommandFingerprint } from "../../../shared/financial-command-identity";
 import {
   centsToMoney as formatCents,
   moneyToCents as cents,
@@ -1311,6 +1312,10 @@ export class JourneyService {
       this.uuid(appointmentId, "appointmentId"),
     );
     if (!visit) throw this.notFound("VISIT_NOT_FOUND");
+    this.assertBranch(context, visit.branchId);
+    if (context.roles.includes("DOCTOR") && !context.roles.includes("OWNER")) {
+      await this.assertAssignedDoctor(context, visit.doctorId);
+    }
     return this.visitProjection(context, visit);
   }
   async orthodonticFiles(context: AuthContext, input: Record<string, unknown>) {
@@ -1962,9 +1967,28 @@ export class JourneyService {
 
   async patientJourney(context: AuthContext, patientId: string) {
     this.require(context, "patients.view");
+    const id = this.uuid(patientId, "patientId");
+    const branchIds = context.branches.map((branch) => branch.id);
+    if (context.roles.includes("DOCTOR") && !context.roles.includes("OWNER")) {
+      const allowed = await this.repository.doctorCanAccessPatient(
+        context.clinic.id,
+        context.user.id,
+        id,
+        branchIds,
+      );
+      if (!allowed) throw new AppError("Patient clinical record is not assigned to this Doctor", 403, "PATIENT_CLINICAL_ACCESS_FORBIDDEN");
+    }
+    const hasBranchRelationship = await this.repository.patientHasBranchRelationship(context.clinic.id, id, branchIds);
+    const minimalCallCenterBooking = context.roles.includes("CALL_CENTER")
+      && !context.roles.some((role) => role === "OWNER" || role === "RECEPTION" || role === "DOCTOR")
+      && context.permissions.includes("appointments.create");
+    if (!hasBranchRelationship && !minimalCallCenterBooking) {
+      throw this.notFound("PATIENT_NOT_FOUND");
+    }
     const data = await this.repository.patientJourney(
       context.clinic.id,
-      this.uuid(patientId, "patientId"),
+      id,
+      branchIds,
     );
     if (!data) throw this.notFound("PATIENT_NOT_FOUND");
     const canViewVisits =
@@ -2827,14 +2851,53 @@ export class JourneyService {
       const amount = this.money(input.amount);
       const method = this.method(input.method);
       const key = this.idempotency(input.idempotencyKey);
-      const existing = await repo.expenseByKey(context.clinic.id, key);
-      if (existing) return existing;
       const paidTo = this.optionalText(input.paidTo, 160);
       const description =
         category.name === "أخرى"
           ? this.requiredText(input.description, 240)
           : this.optionalText(input.description, 240);
       const note = this.optionalText(input.note, 1000);
+      const fingerprint = financialCommandFingerprint("EXPENSE", {
+        clinicId: context.clinic.id,
+        branchId,
+        categoryId,
+        currency: "EGP",
+        amount,
+        method,
+        paidTo,
+        description,
+        note,
+      });
+      const [existing, existingCommand] = await Promise.all([
+        repo.expenseByKey(context.clinic.id, key),
+        repo.idempotencyCommand(context.clinic.id, "EXPENSE", key),
+      ]);
+      if (existing || existingCommand) {
+        if (
+          !existing ||
+          !existingCommand ||
+          Number(existingCommand.canonical_version) !== 1 ||
+          existingCommand.request_fingerprint !== fingerprint
+        )
+          throw this.conflict("IDEMPOTENCY_KEY_REUSE");
+        return existing;
+      }
+      const claim = await repo.claimIdempotencyCommand(
+        context.clinic.id,
+        "EXPENSE",
+        key,
+        fingerprint,
+      );
+      if (
+        Number(claim.row?.canonical_version) !== 1 ||
+        claim.row?.request_fingerprint !== fingerprint
+      )
+        throw this.conflict("IDEMPOTENCY_KEY_REUSE");
+      if (!claim.created) {
+        const replay = await repo.expenseByKey(context.clinic.id, key);
+        if (!replay) throw this.conflict("IDEMPOTENCY_KEY_REUSE");
+        return replay;
+      }
       await this.assertFinanceWritable(
         repo,
         context.clinic.id,

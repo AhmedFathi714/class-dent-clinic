@@ -1,7 +1,7 @@
-import { expect, test, type APIRequestContext, type Browser, type Page } from '@playwright/test'
+import { expect, test, type APIRequestContext, type Browser, type Locator, type Page } from '@playwright/test'
 import path from 'node:path'
 
-type Fixture = { branchId:string;patientId:string;draftPatientId:string;caseId:string;draftCaseId:string;serviceIds:string[] }
+type Fixture = { branchId:string;safeBranchId:string;ownerUserId:string;receptionUserId:string;patientId:string;draftPatientId:string;caseId:string;draftCaseId:string;planNote:string;serviceIds:string[] }
 const fixture=JSON.parse(process.env.FULLSTACK_FIXTURE??'{}') as Fixture
 const outputDir=process.env.DOCUMENT_PDF_OUTPUT!
 const ownerPassword=process.env.DEV_OWNER_PASSWORD!
@@ -102,4 +102,103 @@ test('private patient documents and A4 output survive a real restart',async({pag
   const draftVersions=await api(receptionSession.page.request,receptionToken,'get',`/api/documents/patients/${fixture.draftPatientId}/agreement-versions`),draft=draftVersions[0]
   await render(receptionSession.page,fixture.draftPatientId,`type=ORTHODONTIC_AGREEMENT&agreementId=${draft.agreementId}&version=1`,'05-draft-agreement-watermark.pdf','اتفاق التقويم والجدول المالي')
   await receptionSession.context.close()
+})
+
+test('normal-token live authorization revocation clears every Patient 360 sensitive surface',async({page,browser,request})=>{
+  test.skip(process.env.FULLSTACK_PHASE!=='VERIFY','runs after the isolated document fixture is fully populated')
+  await login(page.request,'owner',ownerPassword)
+  const token=await login(request,'owner',ownerPassword)
+  const payload=JSON.parse(Buffer.from(token.split('.')[1],'base64url').toString('utf8')) as {iat:number;exp:number}
+  expect(payload.exp-payload.iat).toBe(15*60)
+
+  const setBranches=async(branchIds:string[])=>{
+    const response=await request.put(`/api/auth/users/${fixture.ownerUserId}/branches`,{headers:{Authorization:`Bearer ${token}`},data:{branchIds}})
+    expect(response.ok(),await response.text()).toBeTruthy()
+  }
+  const restore=async()=>{
+    await setBranches([fixture.branchId,fixture.safeBranchId])
+    await page.evaluate(()=>window.dispatchEvent(new Event('focus')))
+    await expect(page.getByRole('heading',{name:'مريض تجريبي للمستندات'})).toBeVisible({timeout:3_000})
+  }
+  const revoke=async(label:string,marker:()=>Locator,attachmentId?:string)=>{
+    const startedAt=Date.now()
+    await setBranches([fixture.safeBranchId])
+    const revokedAt=Date.now()
+    const patientResponse=await request.get(`/api/patients/${fixture.patientId}`,{headers:{Authorization:`Bearer ${token}`}})
+    expect(patientResponse.status()).toBe(404)
+    if(label==='Finance'){
+      const financeResponse=await request.get(`/api/finance/patient-accounts/${fixture.patientId}`,{headers:{Authorization:`Bearer ${token}`}})
+      expect(financeResponse.status()).toBe(404)
+      const financeBody=await financeResponse.text()
+      expect(financeBody).not.toContain(fixture.patientId)
+      expect(financeBody).not.toContain('summary')
+    }
+    if(attachmentId){const download=await request.get(`/api/documents/attachments/${attachmentId}/content`,{headers:{Authorization:`Bearer ${token}`}});expect(download.status()).toBe(403)}
+    await expect(marker()).toHaveCount(0,{timeout:3_000})
+    await expect(page.getByRole('heading',{name:'مريض تجريبي للمستندات'})).toHaveCount(0)
+    const removedAt=Date.now(),detectionMs=removedAt-revokedAt
+    expect(detectionMs,`${label} revocation detection exceeded three seconds`).toBeLessThan(3_000)
+    console.log(JSON.stringify({surface:label,requestStartedAt:new Date(startedAt).toISOString(),serverRevokedAt:new Date(revokedAt).toISOString(),uiRemovedAt:new Date(removedAt).toISOString(),detectionMs}))
+  }
+  const open=async(tab:string,marker:()=>Locator)=>{
+    await page.goto(`/patients/${fixture.patientId}?tab=${tab}`)
+    await expect(page.getByRole('heading',{name:'مريض تجريبي للمستندات'})).toBeVisible()
+    await expect(marker()).toBeVisible()
+  }
+
+  await page.goto(`/patients/${fixture.patientId}?tab=documents`)
+  const attachments=await api(request,token,'get',`/api/documents/patients/${fixture.patientId}/attachments`) as Array<{id:string;title:string;status:string}>
+  const attachment=attachments.find(row=>row.status==='AVAILABLE')
+  expect(attachment).toBeTruthy()
+  await expect(page.getByText(attachment!.title)).toBeVisible()
+  await revoke('Documents',()=>page.getByText(attachment!.title),attachment!.id)
+
+  await restore();await open('account',()=>page.getByText('حركة حساب المريض'));await revoke('Finance',()=>page.getByText('حركة حساب المريض'))
+  await restore();await open('health-history',()=>page.getByText('حساسية تجريبية من البنسلين'));await revoke('Medical History',()=>page.getByText('حساسية تجريبية من البنسلين'))
+  await restore();await page.goto(`/patients/${fixture.patientId}?tab=dental-chart`);await page.getByRole('button',{name:/السن رقم 32/}).click();await expect(page.getByText('ملاحظة تجريبية على السن 32')).toBeVisible();await revoke('Dental Chart',()=>page.getByText('ملاحظة تجريبية على السن 32'))
+  await restore();await open('treatment-plan',()=>page.getByText(fixture.planNote));await revoke('Treatment Plans',()=>page.getByText(fixture.planNote))
+  await restore();await open('visits',()=>page.getByText('تشخيص تجريبي موثق'));await revoke('Patient Journey',()=>page.getByText('تشخيص تجريبي موثق'))
+
+  await restore();await open('documents',()=>page.getByText(attachment!.title))
+  const statusRoute='**/api/auth/status'
+  await page.route(statusRoute,async route=>{const response=await route.fetch();await new Promise(resolve=>setTimeout(resolve,500));try{await route.fulfill({response})}catch{/* a newer foreground check may abort the obsolete request */}})
+  const cover=await page.context().newPage();await cover.goto('about:blank');await cover.bringToFront()
+  await setBranches([fixture.safeBranchId]);const backgroundRevokedAt=Date.now();await page.bringToFront();await page.evaluate(()=>window.dispatchEvent(new Event('focus')))
+  await expect(page.getByLabel('جاري التحقق من صلاحية الوصول')).toBeVisible({timeout:500})
+  await expect(page.getByText(attachment!.title)).toHaveCount(0)
+  await expect(page.getByRole('heading',{name:'مريض تجريبي للمستندات'})).toHaveCount(0,{timeout:3_000})
+  const focusRemovedAt=Date.now();expect(focusRemovedAt-backgroundRevokedAt).toBeLessThan(3_000);console.log(JSON.stringify({surface:'Browser Focus',serverRevokedAt:new Date(backgroundRevokedAt).toISOString(),uiRemovedAt:new Date(focusRemovedAt).toISOString(),detectionMs:focusRemovedAt-backgroundRevokedAt}));await cover.close();await page.unroute(statusRoute)
+
+  await restore()
+  let releaseDelayed:()=>void=()=>undefined,markStarted:()=>void=()=>undefined
+  const delayedRelease=new Promise<void>(resolve=>{releaseDelayed=resolve}),requestStarted=new Promise<void>(resolve=>{markStarted=resolve})
+  const attachmentsRoute=`**/api/documents/patients/${fixture.patientId}/attachments`
+  await page.route(attachmentsRoute,async route=>{const response=await route.fetch();markStarted();await delayedRelease;try{await route.fulfill({response})}catch{/* the authorization boundary may abort the obsolete request */}})
+  await page.goto(`/patients/${fixture.patientId}?tab=documents`);await requestStarted
+  await setBranches([fixture.safeBranchId]);const inFlightRevokedAt=Date.now()
+  await expect(page.getByRole('heading',{name:'مريض تجريبي للمستندات'})).toHaveCount(0,{timeout:3_000})
+  releaseDelayed();await page.waitForTimeout(500)
+  await expect(page.getByText(attachment!.title)).toHaveCount(0)
+  console.log(JSON.stringify({surface:'In-flight response',serverRevokedAt:new Date(inFlightRevokedAt).toISOString(),verifiedAt:new Date().toISOString(),staleDataReappeared:false}))
+  await page.unroute(attachmentsRoute)
+
+  await restore()
+  const statusRequests:string[]=[];page.on('request',request=>{if(request.url().endsWith('/api/auth/status'))statusRequests.push(request.url())})
+  await page.waitForTimeout(4_500)
+  expect(statusRequests.length).toBeGreaterThanOrEqual(2)
+  expect(statusRequests.length).toBeLessThanOrEqual(3)
+
+  const receptionContext=await browser.newContext(),receptionPage=await receptionContext.newPage()
+  await login(receptionPage.request,'reception',receptionPassword)
+  await receptionPage.goto('/reception/today');await expect(receptionPage).not.toHaveURL(/\/login$/)
+  const disable=await request.patch(`/api/auth/users/${fixture.receptionUserId}/status`,{headers:{Authorization:`Bearer ${token}`},data:{enabled:false}});expect(disable.ok(),await disable.text()).toBeTruthy()
+  await expect(receptionPage).toHaveURL(/\/login$/,{timeout:3_000})
+  const reactivate=await request.patch(`/api/auth/users/${fixture.receptionUserId}/status`,{headers:{Authorization:`Bearer ${token}`},data:{enabled:true}});expect(reactivate.ok(),await reactivate.text()).toBeTruthy()
+  await login(receptionPage.request,'reception',receptionPassword);await receptionPage.goto('/reception/today');await expect(receptionPage).not.toHaveURL(/\/login$/)
+  const receptionToken=await login(request,'reception',receptionPassword)
+  const changedPassword='SyntheticReceptionChanged1!';const change=await request.post('/api/auth/change-password',{headers:{Authorization:`Bearer ${receptionToken}`},data:{currentPassword:receptionPassword,newPassword:changedPassword}});expect(change.ok(),await change.text()).toBeTruthy()
+  await expect(receptionPage).toHaveURL(/\/login$/,{timeout:3_000})
+  const relogin=await request.post('/api/auth/login',{data:{identifier:'reception',password:changedPassword}});expect(relogin.ok(),await relogin.text()).toBeTruthy()
+  await receptionContext.close()
+  await setBranches([fixture.branchId,fixture.safeBranchId])
 })

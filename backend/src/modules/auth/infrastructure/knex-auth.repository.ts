@@ -50,7 +50,7 @@ export class KnexAuthRepository implements AuthRepository {
     const user = await db<UserRow>("users").where({ id: userId }).first();
     if (!user) return null;
 
-    const clinic = await db("clinics").select("id", "name").where({ id: user.clinic_id }).first();
+    const clinic = await db("clinics").select("id", "name").where({ id: user.clinic_id, is_active: true }).first();
     if (!clinic) return null;
 
     const [branches, roleRows, permissionRows] = await Promise.all([
@@ -92,6 +92,70 @@ export class KnexAuthRepository implements AuthRepository {
       roles: roleRows.map((row) => row.code),
       permissions: permissionRows.map((row) => row.code),
       isActive: user.status === "ACTIVE",
+    };
+  }
+
+  async getAuthorizationStatus(userId: string, sessionId: string, now: Date): Promise<(AuthContext & { isActive: boolean }) | null> {
+    const result = await db.raw(`
+      SELECT
+        users.id,
+        users.username,
+        users.email,
+        users.display_name,
+        users.status,
+        clinics.id AS clinic_id,
+        clinics.name AS clinic_name,
+        COALESCE((
+          SELECT jsonb_agg(
+            jsonb_build_object('id', branch.id, 'name', branch.name)
+            ORDER BY CASE WHEN branch.code = 'MAIN' THEN 0 ELSE 1 END, branch.name
+          )
+          FROM user_branches
+          JOIN branches AS branch ON branch.id = user_branches.branch_id AND branch.is_active = TRUE
+          WHERE user_branches.user_id = users.id
+        ), '[]'::jsonb) AS branches,
+        COALESCE((
+          SELECT jsonb_agg(role.code ORDER BY role.code)
+          FROM user_roles
+          JOIN roles AS role ON role.id = user_roles.role_id AND role.is_active = TRUE
+          WHERE user_roles.user_id = users.id
+        ), '[]'::jsonb) AS roles,
+        COALESCE((
+          SELECT jsonb_agg(permission.code ORDER BY permission.code)
+          FROM (
+            SELECT DISTINCT permissions.code
+            FROM user_roles
+            JOIN roles ON roles.id = user_roles.role_id AND roles.is_active = TRUE
+            JOIN role_permissions ON role_permissions.role_id = roles.id
+            JOIN permissions ON permissions.id = role_permissions.permission_id AND permissions.is_active = TRUE
+            WHERE user_roles.user_id = users.id
+          ) AS permission
+        ), '[]'::jsonb) AS permissions
+      FROM users
+      JOIN clinics ON clinics.id = users.clinic_id AND clinics.is_active = TRUE
+      JOIN auth_sessions ON auth_sessions.id = ?
+        AND auth_sessions.user_id = users.id
+        AND auth_sessions.revoked_at IS NULL
+        AND auth_sessions.expires_at > ?
+      WHERE users.id = ?
+      LIMIT 1
+    `, [sessionId, now, userId]);
+    const row = result.rows?.[0];
+    if (!row) return null;
+    return {
+      user: {
+        id: row.id,
+        username: row.username,
+        email: row.email ?? "",
+        name: row.display_name,
+        initials: String(row.display_name).trim().charAt(0),
+        status: row.status,
+      },
+      clinic: { id: row.clinic_id, name: row.clinic_name },
+      branches: row.branches ?? [],
+      roles: row.roles ?? [],
+      permissions: row.permissions ?? [],
+      isActive: row.status === "ACTIVE",
     };
   }
 
