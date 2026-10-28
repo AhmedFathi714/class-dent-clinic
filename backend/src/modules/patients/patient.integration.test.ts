@@ -20,6 +20,7 @@ describe.skipIf(!runDatabaseTests)("Patient PostgreSQL integration", () => {
   const createdAppointmentIds: string[] = [];
   let clinicId: string | undefined;
   let initialCounter: string | undefined;
+  let syntheticBranchId: string | undefined;
 
   afterAll(async () => {
     if (createdAppointmentIds.length > 0) await db("appointments").whereIn("id", createdAppointmentIds).delete();
@@ -28,6 +29,7 @@ describe.skipIf(!runDatabaseTests)("Patient PostgreSQL integration", () => {
     if (createdPatientIds.length > 0) await db("patient_medical_safety").whereIn("patient_id", createdPatientIds).delete();
     if (createdPatientIds.length > 0) await db("audit_logs").whereIn("entity_id", createdPatientIds).delete();
     if (createdPatientIds.length > 0) await db("patients").whereIn("id", createdPatientIds).delete();
+    if (syntheticBranchId) await db("branches").where("id", syntheticBranchId).delete();
     if (clinicId) {
       if (initialCounter === undefined) await db("patient_file_counters").where("clinic_id", clinicId).delete();
       else await db("patient_file_counters").where("clinic_id", clinicId).update({ last_value: initialCounter });
@@ -65,6 +67,28 @@ describe.skipIf(!runDatabaseTests)("Patient PostgreSQL integration", () => {
     });
     createdAppointmentIds.push(id);
     return { user, branch, doctor };
+  }
+
+  async function twoActiveBranches(targetClinicId: string) {
+    let branches = await db("branches")
+      .where({ clinic_id: targetClinicId, is_active: true })
+      .orderBy("created_at")
+      .limit(2);
+    if (branches.length === 1) {
+      syntheticBranchId = randomUUID();
+      await db("branches").insert({
+        id: syntheticBranchId,
+        clinic_id: targetClinicId,
+        name: "Synthetic Patient Privacy Branch",
+        code: `PAT-${syntheticBranchId.slice(0, 8)}`,
+        is_active: true,
+      });
+      branches = await db("branches")
+        .where({ clinic_id: targetClinicId, is_active: true })
+        .orderBy("created_at")
+        .limit(2);
+    }
+    return branches;
   }
 
   it("registers concurrent patient identities without issuing clinic file numbers", async () => {
@@ -207,7 +231,7 @@ describe.skipIf(!runDatabaseTests)("Patient PostgreSQL integration", () => {
 
   it("fails closed for a branch-only patient and exposes mixed patients only through authorized branches", async () => {
     const user = await db("users").select("id", "clinic_id", "username", "email", "display_name").where("status", "ACTIVE").first<any>();
-    const branches = await db("branches").where({ clinic_id: user.clinic_id, is_active: true }).orderBy("created_at").limit(2);
+    const branches = await twoActiveBranches(user.clinic_id);
     expect(branches).toHaveLength(2);
     const repository = new KnexPatientRepository(db);
     const service = new PatientService(repository, new KnexPatientUnitOfWork(db), new PostgresPatientHistoryReader(db));
@@ -242,10 +266,7 @@ describe.skipIf(!runDatabaseTests)("Patient PostgreSQL integration", () => {
       .select("id", "clinic_id", "username", "email", "display_name")
       .where("status", "ACTIVE")
       .first<any>();
-    const branches = await db("branches")
-      .where({ clinic_id: user.clinic_id, is_active: true })
-      .orderBy("created_at")
-      .limit(2);
+    const branches = await twoActiveBranches(user.clinic_id);
     expect(branches).toHaveLength(2);
 
     const ownerA: AuthContext = {

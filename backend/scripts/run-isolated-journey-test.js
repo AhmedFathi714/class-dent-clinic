@@ -14,9 +14,16 @@ function quoteIdentifier(value) {
 
 function runSuite(environment) {
   const vitestCli = path.join(path.dirname(require.resolve("vitest/package.json")), "vitest.mjs");
-  const testTargets = process.argv.includes("--all")
-    ? ["--dir", "src"]
-    : ["src/modules/journey/journey.integration.test.ts", "src/modules/finance/treatment-billing/treatment-billing.integration.test.ts", "src/modules/inventory/inventory.integration.test.ts"];
+  const targetIndex = process.argv.indexOf("--target");
+  const explicitTarget = targetIndex >= 0 ? process.argv[targetIndex + 1] : undefined;
+  if (targetIndex >= 0 && (!explicitTarget || explicitTarget.startsWith("-"))) {
+    throw new Error("--target requires a repository-relative Vitest target");
+  }
+  const testTargets = explicitTarget
+    ? [explicitTarget]
+    : process.argv.includes("--all")
+      ? ["--dir", "src"]
+      : ["src/modules/journey/journey.integration.test.ts", "src/modules/finance/treatment-billing/treatment-billing.integration.test.ts", "src/modules/inventory/inventory.integration.test.ts"];
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [vitestCli, "run", "--no-file-parallelism", ...testTargets], {
       cwd: path.resolve(__dirname, ".."),

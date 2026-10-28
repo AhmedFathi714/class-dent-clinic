@@ -44,7 +44,7 @@ function historyItem(row: HistoryRow): PatientHistoryItem {
 }
 
 export class PostgresPatientHistoryReader implements PatientHistoryReader {
-  constructor(private readonly knex: Knex = db) {}
+  constructor(private readonly knex: Knex | Knex.Transaction = db) {}
 
   async list(clinicId: string, patientId: string, page: number, limit: number, actions: PatientAuditAction[]): Promise<PatientHistoryPage> {
     const base = this.knex("audit_logs as a")

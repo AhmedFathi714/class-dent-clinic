@@ -3,7 +3,7 @@ import { db } from "../../../shared/database/knex";
 import type { PatientAuditEvent, PatientAuditWriter } from "../contracts/patient-audit-writer";
 
 export class PostgresPatientAuditWriter implements PatientAuditWriter {
-  constructor(private readonly knex: Knex = db) {}
+  constructor(private readonly knex: Knex | Knex.Transaction = db) {}
 
   async record(event: PatientAuditEvent): Promise<void> {
     await this.knex("audit_logs").insert({

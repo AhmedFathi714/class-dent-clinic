@@ -126,6 +126,13 @@ export const PERMISSIONS = [
   'laboratory.manage',
   'laboratory.review',
   'patient_links.manage',
+  'leads.view',
+  'leads.create',
+  'leads.update',
+  'leads.communicate',
+  'leads.close',
+  'leads.reopen',
+  'leads.convert',
 ] as const
 
 export type Permission = (typeof PERMISSIONS)[number]

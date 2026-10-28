@@ -30,6 +30,7 @@ const CallCenterAppointmentsPage=lazy(()=>import('../../features/call-center/pag
 const BookingWorkspacePage=lazy(()=>import('../../features/call-center/pages/BookingWorkspacePage').then(module=>({default:module.BookingWorkspacePage})))
 const WaitlistPage=lazy(()=>import('../../features/call-center/pages/WaitlistPage').then(module=>({default:module.WaitlistPage})))
 const CallCenterPatientsPage=lazy(()=>import('../../features/call-center/pages/CallCenterPatientsPage').then(module=>({default:module.CallCenterPatientsPage})))
+const CallCenterLeadsPage=lazy(()=>import('../../features/call-center/pages/CallCenterLeadsPage').then(module=>({default:module.CallCenterLeadsPage})))
 const DoctorSchedulePage=lazy(()=>import('../../features/clinical/pages/DoctorSchedulePage').then(module=>({default:module.DoctorSchedulePage})))
 const InventoryPage=lazy(()=>import('../../features/inventory/pages/InventoryPage').then(module=>({default:module.InventoryPage})))
 const DailySuppliesPage=lazy(()=>import('../../features/inventory/pages/DailySuppliesPage').then(module=>({default:module.DailySuppliesPage})))
@@ -86,6 +87,7 @@ export function AppRouter() {
         <Route path="call-center/followups" element={<RequirePermission permissions={['followups.manage']}><CallCenterWorkspacePage view="followups" /></RequirePermission>} />
         <Route path="call-center/confirmations" element={<RequirePermission permissions={['appointments.communication.manage']}><CallCenterWorkspacePage view="confirmations" /></RequirePermission>} />
         <Route path="call-center/patients" element={<RequirePermission permissions={['patients.view', 'patients.search']} requireAll><CallCenterPatientsPage /></RequirePermission>} />
+        <Route path="call-center/leads" element={<RequirePermission permissions={['leads.view']}><CallCenterLeadsPage /></RequirePermission>} />
         <Route path="call-center/booking" element={<RequirePermission permissions={['appointments.create']}><BookingWorkspacePage /></RequirePermission>} />
         <Route path="call-center/waitlist" element={<RequirePermission permissions={['waitlist.view']}><WaitlistPage /></RequirePermission>} />
         <Route path="call-center/schedule" element={<RequirePermission permissions={['doctor_schedules.view']}><CallCenterSchedulePage /></RequirePermission>} />

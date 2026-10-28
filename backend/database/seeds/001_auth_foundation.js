@@ -104,6 +104,13 @@ const permissions = [
   "patient_documents.print_clinical",
   "payments.external_reference.correct",
   "audit.view",
+  "leads.view",
+  "leads.create",
+  "leads.update",
+  "leads.communicate",
+  "leads.close",
+  "leads.reopen",
+  "leads.convert",
 ];
 
 const receptionPermissions = [
@@ -193,6 +200,13 @@ const callCenterPermissions = [
   "services.view",
   "doctor_schedules.view",
   "notifications.view",
+  "leads.view",
+  "leads.create",
+  "leads.update",
+  "leads.communicate",
+  "leads.close",
+  "leads.reopen",
+  "leads.convert",
 ];
 const confirmationAgentPermissions = [
   "appointments.view",

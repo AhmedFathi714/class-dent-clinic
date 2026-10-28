@@ -1,0 +1,131 @@
+import { expect, test, type APIRequestContext, type Page } from '@playwright/test'
+
+const teamPassword = process.env.DEV_TEAM_PASSWORD!
+const ownerPassword = process.env.DEV_OWNER_PASSWORD!
+
+async function loginUi(page: Page, identifier: string, password: string) {
+  await page.goto('/login')
+  await page.getByLabel('اسم المستخدم أو البريد الإلكتروني').fill(identifier)
+  await page.locator('input[type="password"]').fill(password)
+  await page.getByRole('button', { name: 'دخول إلى مساحة العمل' }).click()
+  await expect(page).not.toHaveURL(/\/login$/)
+}
+
+async function token(request: APIRequestContext, identifier: string, password: string) {
+  const response = await request.post('/api/auth/login', { data: { identifier, password } })
+  expect(response.ok(), await response.text()).toBeTruthy()
+  return (await response.json()).data.accessToken as string
+}
+
+test('Call Center creates, follows up, converts, and books a Lead through the real UI', async ({ page, request }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  await loginUi(page, 'callcenter', teamPassword)
+  await page.goto('/call-center/leads')
+  await expect(page.getByRole('heading', { name: 'العملاء المحتملون' })).toBeVisible()
+  await page.getByRole('button', { name: 'عميل محتمل جديد' }).click()
+  await page.getByLabel('الاسم الكامل').fill('عميل CRM تجريبي')
+  await page.getByLabel('رقم الهاتف').fill('01000007771')
+  await page.getByLabel('مصدر التواصل').fill('حملة اختبار معزولة')
+  await page.getByLabel('المسؤول عن المتابعة').selectOption({ index: 1 })
+  await page.getByRole('checkbox', { name: /تم تأكيد أن البيانات تخص الشخص المقصود/ }).check()
+  await page.getByRole('button', { name: 'حفظ العميل المحتمل' }).click()
+  await expect(page.getByRole('heading', { name: 'عميل CRM تجريبي' })).toBeVisible()
+  await expect(page.getByText(/المسؤول: (?!غير مسند)/)).toBeVisible()
+
+  await page.getByRole('button', { name: 'تسجيل تواصل' }).click()
+  await page.getByRole('button', { name: 'متابعة لاحقة' }).click()
+  await page.getByLabel('سبب المتابعة').fill('مراجعة قرار الحجز')
+  await page.getByLabel('موعد المتابعة').fill('2030-01-10T12:00')
+  await page.getByRole('button', { name: 'حفظ المحاولة' }).click()
+  await expect(page.getByText('متابعة مطلوبة', { exact: true })).toBeVisible()
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true)
+  await page.screenshot({ path: '/tmp/class-dent-crm-leads-mobile.png', fullPage: true })
+
+  await page.getByRole('button', { name: 'حجز وتحويل تلقائي' }).click()
+  await expect(page).toHaveURL(/\/call-center\/booking/)
+  await expect(page.getByRole('heading', { name: 'حجز موعد جديد' })).toBeVisible()
+  await expect(page.getByText('عميل CRM تجريبي')).toBeVisible()
+  const nearest = page
+    .locator('section')
+    .filter({ has: page.getByRole('heading', { name: 'أقرب المواعيد المتاحة' }) })
+    .getByRole('button')
+  await expect(nearest.first()).toBeVisible({ timeout: 15_000 })
+  await nearest.first().click()
+  await expect(page.getByText('الموعد المختار لم يعد متاحًا للمدة المطلوبة.')).toHaveCount(0)
+  await page.getByRole('checkbox', { name: /وافق صراحة/ }).check()
+  const confirmBooking = page.getByRole('button', { name: 'تأكيد الحجز' })
+  await expect(confirmBooking).toBeEnabled()
+  await confirmBooking.click()
+  await expect(page).toHaveURL(/\/call-center\/appointments/)
+
+  const callCenterToken = await token(request, 'callcenter', teamPassword)
+  const list = await request.get('/api/crm/leads?search=01000007771&page=1&limit=20', { headers: { Authorization: `Bearer ${callCenterToken}` } })
+  expect(list.ok(), await list.text()).toBeTruthy()
+  const lead = (await list.json()).data.items[0]
+  expect(lead).toMatchObject({ status: 'CONVERTED', patientId: expect.any(String) })
+  const detail = await request.get(`/api/crm/leads/${lead.id}`, { headers: { Authorization: `Bearer ${callCenterToken}` } })
+  expect(detail.ok(), await detail.text()).toBeTruthy()
+  expect((await detail.json()).data.communications.map((item: { outcome: string }) => item.outcome)).toEqual(expect.arrayContaining(['FOLLOW_UP_REQUIRED', 'BOOKED']))
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true)
+  await page.screenshot({ path: '/tmp/class-dent-crm-booking-complete.png', fullPage: true })
+})
+
+test('Confirmation Agent cannot access Lead APIs or navigation', async ({ page, request }) => {
+  const confirmationToken = await token(request, 'confirmation', teamPassword)
+  const response = await request.get('/api/crm/leads?page=1&limit=20', { headers: { Authorization: `Bearer ${confirmationToken}` } })
+  expect(response.status()).toBe(403)
+  await loginUi(page, 'confirmation', teamPassword)
+  await page.goto('/call-center/leads')
+  await expect(page).toHaveURL(/\/unauthorized/)
+  await expect(page.getByText('العملاء المحتملون')).toHaveCount(0)
+})
+
+test('same-phone opt-out needs Owner consent review before outbound contact', async ({ page }) => {
+  await loginUi(page, 'callcenter', teamPassword)
+  await page.goto('/call-center/leads')
+
+  await page.getByRole('button', { name: 'عميل محتمل جديد' }).click()
+  await page.getByLabel('الاسم الكامل').fill('هوية أوقفت التواصل')
+  await page.getByLabel('رقم الهاتف').fill('01000007778')
+  await page.getByLabel('مصدر التواصل').fill('اختبار منع التواصل')
+  await page.getByRole('checkbox', { name: /تم تأكيد أن البيانات تخص الشخص المقصود/ }).check()
+  await page.getByRole('button', { name: 'حفظ العميل المحتمل' }).click()
+  await page.getByRole('button', { name: 'تسجيل تواصل' }).click()
+  await page.getByRole('button', { name: 'لا يرغب في التواصل' }).click()
+  await page.getByLabel('سبب إيقاف التواصل').fill('طلب صريح بعدم التواصل')
+  await page.getByRole('button', { name: 'حفظ المحاولة' }).click()
+  await expect(page.getByText('ممنوع التواصل', { exact: true })).toBeVisible()
+
+  await page.getByRole('button', { name: 'عميل محتمل جديد' }).click()
+  await page.getByLabel('الاسم الكامل').fill('هوية مستقلة على نفس الرقم')
+  await page.getByLabel('رقم الهاتف').fill('+20 100 000 7778')
+  await page.getByLabel('مصدر التواصل').fill('اختبار رقم مشترك')
+  await page.getByRole('checkbox', { name: /تم تأكيد أن البيانات تخص الشخص المقصود/ }).check()
+  await page.getByRole('button', { name: 'حفظ العميل المحتمل' }).click()
+  await page.getByRole('button', { name: 'راجعت النتائج — فتح السجل' }).click()
+  await expect(page.getByText('الرقم مرتبط بطلب عدم تواصل — مراجعة Owner مطلوبة')).toBeVisible()
+  await page.getByRole('button', { name: 'تسجيل تواصل' }).click()
+  await expect(page.getByRole('button', { name: 'اتصال صادر' })).toBeDisabled()
+  await page.getByRole('button', { name: 'إلغاء' }).click()
+  await expect(page.getByRole('button', { name: 'توثيق موافقة جديدة' })).toHaveCount(0)
+
+  await page.getByRole('button', { name: 'تسجيل الخروج', exact: true }).first().click()
+  await page.getByRole('button', { name: 'تسجيل الخروج', exact: true }).last().click()
+  await loginUi(page, 'owner', ownerPassword)
+  await page.goto('/call-center/leads')
+  await page.getByLabel('بحث سريع').fill('هوية مستقلة على نفس الرقم')
+  const leadList = page.locator('section[aria-label="قائمة العملاء المحتملين"]')
+  await leadList.getByRole('button').filter({ hasText: 'هوية مستقلة على نفس الرقم' }).click()
+  await page.getByRole('button', { name: 'توثيق موافقة جديدة' }).click()
+  const consentDialog = page.getByRole('dialog')
+  await expect(consentDialog).toBeVisible()
+  await consentDialog.getByLabel('غرض التواصل').fill('متابعة طلب حجز وارد')
+  await consentDialog.getByLabel('طريقة التحقق').fill('اتصال وارد ومراجعة الهوية')
+  await consentDialog.getByLabel('سبب إعادة الموافقة').fill('تم التحقق من أن صاحب الطلب شخص مستقل')
+  const documentConsent = consentDialog.getByRole('button', { name: 'توثيق الموافقة' })
+  await expect(documentConsent).toBeEnabled()
+  await documentConsent.click()
+  await expect(page.getByText('الرقم مرتبط بطلب عدم تواصل — مراجعة Owner مطلوبة')).toHaveCount(0)
+  await page.getByRole('button', { name: 'تسجيل تواصل' }).click()
+  await expect(page.getByRole('button', { name: 'اتصال صادر' })).toBeEnabled()
+})

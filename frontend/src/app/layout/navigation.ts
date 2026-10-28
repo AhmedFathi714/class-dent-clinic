@@ -76,6 +76,7 @@ export const NAVIGATION_ITEMS: NavigationItem[] = [
     section: 'workspace',
   },
   { label: 'شغل اليوم', path: '/call-center', icon: Headphones, allPermissions: ['followups.manage', 'appointments.create'], roles: ['CALL_CENTER'], section: 'workspace' },
+  { label: 'العملاء المحتملون', path: '/call-center/leads', icon: ContactRound, permissions: ['leads.view'], roles: ['OWNER', 'CALL_CENTER'], section: 'workspace' },
   { label: 'الحجوزات', path: '/call-center/appointments', icon: CalendarDays, permissions: ['appointments.view'], roles: ['CALL_CENTER'], section: 'workspace' },
   { label: 'التأكيدات', path: '/call-center/confirmations', icon: CalendarCheck2, permissions: ['appointments.communication.manage'], roles: ['CALL_CENTER', 'CONFIRMATION_AGENT'], section: 'workspace' },
   { label: 'المتابعات', path: '/call-center/followups', icon: ContactRound, permissions: ['followups.manage'], roles: ['CALL_CENTER'], section: 'workspace' },
