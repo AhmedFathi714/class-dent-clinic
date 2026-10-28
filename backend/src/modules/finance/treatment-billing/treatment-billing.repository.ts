@@ -77,6 +77,31 @@ export class TreatmentBillingRepository {
     return this.connection("treatment_billing_units").where({ clinic_id: clinicId, activation_idempotency_key: key }).first();
   }
 
+  idempotencyCommand(clinicId: string, operationType: string, key: string) {
+    return this.connection("finance_idempotency_commands")
+      .where({ clinic_id: clinicId, operation_type: operationType, idempotency_key: key })
+      .first();
+  }
+
+  async claimIdempotencyCommand(clinicId: string, operationType: string, key: string, requestFingerprint: string) {
+    const inserted = await this.connection("finance_idempotency_commands")
+      .insert({
+        clinic_id: clinicId,
+        operation_type: operationType,
+        idempotency_key: key,
+        canonical_version: 1,
+        request_fingerprint: requestFingerprint,
+      })
+      .onConflict(["clinic_id", "operation_type", "idempotency_key"])
+      .ignore()
+      .returning("*");
+    const row = inserted[0] ?? await this.connection("finance_idempotency_commands")
+      .where({ clinic_id: clinicId, operation_type: operationType, idempotency_key: key })
+      .forUpdate()
+      .first();
+    return { created: inserted.length === 1, row };
+  }
+
   billingUnitByItem(clinicId: string, itemId: string) {
     return this.connection("treatment_billing_units").where({ clinic_id: clinicId, treatment_plan_item_id: itemId }).first();
   }

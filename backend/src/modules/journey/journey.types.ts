@@ -44,6 +44,6 @@ export interface VisitDraftInput {
   followUpSpecialization: FollowUpSpecialization | null; followUpBookingPurpose: AppointmentPurpose | null; followUpPreferredTimeMinutes: number | null;
   outcome: "PERFORMED_SERVICES" | "CONSULTATION_NO_PROCEDURE" | null;
   serviceLines: ServiceLineInput[];
-  treatmentPlan: null | { notes: string | null; items: Array<{ id: string | null; serviceId: string | null; description: string; sequence: number; notes: string | null; toothNumber: number | null; surfaces: string[]; priority: "LOW" | "NORMAL" | "HIGH" | "URGENT"; estimatedCost: string | null; approvalStatus: "PENDING" | "APPROVED" | "DECLINED"; executionStatus: "PLANNED" | "IN_PROGRESS" | "COMPLETED" | "SKIPPED" }> };
+  treatmentPlan: null | { expectedVersion: number | null; notes: string | null; items: Array<{ id: string | null; serviceId: string | null; description: string; sequence: number; notes: string | null; toothNumber: number | null; surfaces: string[]; priority: "LOW" | "NORMAL" | "HIGH" | "URGENT"; estimatedCost: string | null; approvalStatus: "PENDING" | "APPROVED" | "DECLINED"; executionStatus: "PLANNED" | "IN_PROGRESS" | "COMPLETED" | "SKIPPED" }> };
   orthodonticNote?: { mainNote: string | null; upperArchNote: string | null; lowerArchNote: string | null; patientInstructions: string | null; nextStepNote: string | null };
 }

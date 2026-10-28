@@ -1,9 +1,11 @@
 import { AppError } from "../../../shared/errors/appError";
+import { financialCommandFingerprint } from "../../../shared/financial-command-identity";
 import { centsToMoney, moneyToCents } from "../../../shared/money";
 import type { AuthContext } from "../../auth/auth.types";
 import { TreatmentBillingRepository } from "./treatment-billing.repository";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const ACTIVATION_OPERATION = "TREATMENT_BILLING_ACTIVATION";
 
 export class TreatmentBillingService {
   constructor(private readonly repository = new TreatmentBillingRepository(), private readonly now = () => new Date()) {}
@@ -27,17 +29,40 @@ export class TreatmentBillingService {
       const triggerType = this.oneOf(value.triggerType, ["UPFRONT", "FIXED_DATE", "PLAN_ITEM_COMPLETION"] as const, `terms.${index}.triggerType`);
       const dueDate = triggerType === "FIXED_DATE" ? this.date(value.dueDate, `terms.${index}.dueDate`) : null;
       if (triggerType !== "FIXED_DATE" && value.dueDate != null && value.dueDate !== "") throw this.invalid(`terms.${index}.dueDate`);
-      return { label: this.text(value.label, `terms.${index}.label`, 180), amount: this.money(value.amount, `terms.${index}.amount`), trigger_type: triggerType, due_date: dueDate };
+      return { sequence: index + 1, label: this.text(value.label, `terms.${index}.label`, 180), amount: this.money(value.amount, `terms.${index}.amount`), trigger_type: triggerType, due_date: dueDate };
     });
     if (terms.reduce((sum, term) => sum + moneyToCents(term.amount), 0n) !== moneyToCents(agreedTotal)) throw this.invalid("terms.total");
+    const overrideReason = input.priceOverrideReason == null || input.priceOverrideReason === "" ? null : this.text(input.priceOverrideReason, "priceOverrideReason", 500);
+    const requestFingerprint = financialCommandFingerprint(ACTIVATION_OPERATION, {
+      treatmentPlanItemId: id,
+      branchId,
+      expectedPlanVersion,
+      agreedTotal,
+      acceptanceMethod,
+      acceptanceReference,
+      terms: terms.map((term) => ({
+        sequence: term.sequence,
+        label: term.label,
+        amount: term.amount,
+        triggerType: term.trigger_type,
+        dueDate: term.due_date,
+      })),
+      restoration,
+      priceOverrideReason: overrideReason,
+    });
     return this.repository.transaction(async (repo) => {
       const item = await repo.planItemForUpdate(context.clinic.id, id);
       if (!item) throw new AppError("Treatment plan item not found", 404, "TREATMENT_PLAN_ITEM_NOT_FOUND");
       const sourceBranchId = this.sourceBranch(item);
       if (sourceBranchId !== branchId) throw new AppError("Branch access denied", 403, "BRANCH_FORBIDDEN");
-      const existingByKey = await repo.billingUnitByKey(context.clinic.id, key);
-      if (existingByKey) {
-        if (existingByKey.treatment_plan_item_id !== id) throw new AppError("Idempotency key conflict", 409, "IDEMPOTENCY_KEY_CONFLICT");
+      const [existingByKey, existingCommand] = await Promise.all([
+        repo.billingUnitByKey(context.clinic.id, key),
+        repo.idempotencyCommand(context.clinic.id, ACTIVATION_OPERATION, key),
+      ]);
+      if (existingByKey || existingCommand) {
+        if (!existingByKey || !existingCommand) throw this.idempotencyConflict();
+        this.assertCommandFingerprint(existingCommand, requestFingerprint);
+        if (existingByKey.treatment_plan_item_id !== id) throw this.idempotencyConflict();
         if (existingByKey.branch_id !== sourceBranchId) throw new AppError("Treatment billing branch requires review", 409, "TREATMENT_BRANCH_SCOPE_MISMATCH");
         return repo.unitWithTerms(context.clinic.id, id);
       }
@@ -48,13 +73,15 @@ export class TreatmentBillingService {
       if (orthodonticContext?.billing_relationship === "INCLUDED_IN_AGREEMENT" || await repo.includedInActiveAgreement(context.clinic.id, item.patient_id, item.service_id)) throw new AppError("Treatment is included in the active agreement", 409, "TREATMENT_INCLUDED_IN_ACTIVE_AGREEMENT");
       if (item.estimated_cost == null || moneyToCents(item.estimated_cost) <= 0n) throw new AppError("Doctor-approved price is required", 409, "TREATMENT_PRICE_REQUIRED");
       const priceChanged = moneyToCents(agreedTotal) !== moneyToCents(item.estimated_cost);
-      const overrideReason = input.priceOverrideReason == null || input.priceOverrideReason === "" ? null : this.text(input.priceOverrideReason, "priceOverrideReason", 500);
       if (priceChanged && (!context.roles.includes("OWNER") || !overrideReason)) throw new AppError("Owner price override is required", 403, "TREATMENT_PRICE_OVERRIDE_REQUIRED");
       if (!priceChanged && overrideReason) throw this.invalid("priceOverrideReason");
       const restorationCatalog = await repo.restorationCatalog(context.clinic.id, item.service_id);
       if (Boolean(restorationCatalog) !== Boolean(restoration)) throw this.invalid("restoration");
       if (restorationCatalog && restoration && (restoration.mode !== restorationCatalog.restoration_mode || restoration.materialCode !== restorationCatalog.material_code || restoration.priceVersionId !== restorationCatalog.price_version_id || !(restorationCatalog.supported_modes as string[]).includes(restoration.mode))) throw this.invalid("restoration");
       if (await repo.billingUnitByItem(context.clinic.id, id)) throw new AppError("Billing unit already exists", 409, "TREATMENT_BILLING_UNIT_EXISTS");
+      const claim = await repo.claimIdempotencyCommand(context.clinic.id, ACTIVATION_OPERATION, key, requestFingerprint);
+      this.assertCommandFingerprint(claim.row, requestFingerprint);
+      if (!claim.created) throw this.idempotencyConflict();
       const now = this.now();
       await repo.recordPatientAcceptance(context.clinic.id, id);
       return repo.activate({ clinic_id: context.clinic.id, branch_id: branchId, patient_id: item.patient_id, treatment_plan_item_id: id, service_id: item.service_id, agreed_total: agreedTotal, acceptance_method: acceptanceMethod, acceptance_reference: acceptanceReference, accepted_by: context.user.id, accepted_at: now, activation_idempotency_key: key, created_by: context.user.id, ...(restoration ? { restoration_mode: restoration.mode, restoration_material_code: restoration.materialCode, catalog_price_version_id: restoration.priceVersionId, prosthetic_unit_count: restoration.prostheticUnitCount } : {}) }, terms, now, { planVersion: expectedPlanVersion, doctorApprovedPrice: centsToMoney(moneyToCents(item.estimated_cost)), priceOverride: priceChanged, priceOverrideReason: overrideReason, orthodonticAdditionalTreatment: Boolean(orthodonticContext?.case_id), orthodonticCaseId: orthodonticContext?.case_id ?? null });
@@ -82,10 +109,19 @@ export class TreatmentBillingService {
     return String(item.source_case_branch_id);
   }
 
+  private assertCommandFingerprint(command: Record<string, unknown> | undefined, requestFingerprint: string) {
+    if (!command || Number(command.canonical_version) !== 1 || command.request_fingerprint !== requestFingerprint)
+      throw this.idempotencyConflict();
+  }
+
+  private idempotencyConflict() {
+    return new AppError("Idempotency key was reused with a different financial intent", 409, "IDEMPOTENCY_KEY_REUSE");
+  }
+
   private require(context: AuthContext, permission: string) { if (!context.permissions.includes(permission)) throw new AppError("Permission denied", 403, "AUTH_FORBIDDEN"); }
   private requireAny(context: AuthContext, permissions: string[]) { if (!permissions.some((permission) => context.permissions.includes(permission))) throw new AppError("Permission denied", 403, "AUTH_FORBIDDEN"); }
   private invalid(field: string) { return new AppError(`Invalid ${field}`, 400, "TREATMENT_BILLING_INVALID_INPUT", { field }); }
-  private uuid(value: unknown, field: string) { if (typeof value !== "string" || !UUID.test(value)) throw this.invalid(field); return value; }
+  private uuid(value: unknown, field: string) { if (typeof value !== "string" || !UUID.test(value)) throw this.invalid(field); return value.toLowerCase(); }
   private text(value: unknown, field: string, max: number) { if (typeof value !== "string" || !value.trim() || value.trim().length > max) throw this.invalid(field); return value.trim(); }
   private money(value: unknown, field: string) { try { const normalized = centsToMoney(moneyToCents(value)); if (moneyToCents(normalized) <= 0n) throw new Error(); return normalized; } catch { throw this.invalid(field); } }
   private date(value: unknown, field: string) { if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value) || Number.isNaN(Date.parse(`${value}T00:00:00Z`))) throw this.invalid(field); return value; }

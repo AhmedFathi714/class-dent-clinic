@@ -143,7 +143,7 @@ test('persistent UAT proves confirmed billing journeys without consuming manual 
       followUpSpecialization: 'ORTHODONTICS',
       followUpBookingPurpose: 'ORTHODONTIC_FOLLOW_UP',
       serviceLines: [{ serviceId: fixture.downPayment.serviceId, actualCharge: '900.00', toothNumbers: [], surfaces: [], note: 'عمل تقويم فعلي صناعي', zeroChargeReason: null }],
-      treatmentPlan: { notes: 'خطة تقويم طولية صناعية', items: [{ serviceId: fixture.downPayment.serviceId, description: 'متابعة وضبط التقويم', notes: null, toothNumber: null, surfaces: [], priority: 'NORMAL', estimatedCost: '900.00', approvalStatus: 'APPROVED', executionStatus: 'IN_PROGRESS' }] },
+      treatmentPlan: { expectedVersion: visit.treatmentPlan?.version ?? null, notes: 'خطة تقويم طولية صناعية', items: [{ serviceId: fixture.downPayment.serviceId, description: 'متابعة وضبط التقويم', notes: null, toothNumber: null, surfaces: [], priority: 'NORMAL', estimatedCost: '900.00', approvalStatus: 'APPROVED', executionStatus: 'PLANNED' }] },
       orthodonticNote: { mainNote: 'تم ضبط الجهاز ومراجعة الاستجابة في الاختبار المعزول', upperArchNote: 'استجابة مستقرة', lowerArchNote: 'تحتاج متابعة', patientInstructions: 'الالتزام بالنظافة', nextStepNote: 'مراجعة شهرية' },
     })
     const reloaded = await api(request, doctor, 'get', `/api/appointments/${fixture.downPayment.appointmentId}/visit`)

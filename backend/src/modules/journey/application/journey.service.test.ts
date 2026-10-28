@@ -257,7 +257,7 @@ describe("JourneyService clinic operations rules", () => {
     const context = contextWith(["visits.complete"], ["DOCTOR"]); const visitId = randomUUID(); const appointmentId = randomUUID(); const doctorId = randomUUID();
     const repository: any = {
       transaction: async (work: (repo: typeof repository) => Promise<unknown>) => work(repository),
-      lockVisit: vi.fn().mockResolvedValue({ id: visitId, appointment_id: appointmentId, doctor_id: doctorId, status: "DRAFT" }),
+      lockAuthorizedDoctorVisitMutation: vi.fn().mockResolvedValue({ id: visitId, appointment_id: appointmentId, doctor_id: doctorId, status: "DRAFT" }),
       doctorContext: vi.fn().mockResolvedValue({ user_id: context.user.id }),
       lockAppointment: vi.fn().mockResolvedValue({ id: appointmentId, version: 2, journey_state: "WITH_DOCTOR", purpose: "CONSULTATION" }),
       visitById: vi.fn().mockResolvedValue({ id: visitId, diagnosis: null, outcome: "CONSULTATION_NO_PROCEDURE", serviceLines: [] }),
@@ -272,7 +272,7 @@ describe("JourneyService clinic operations rules", () => {
     const context = contextWith(["visits.edit"], ["DOCTOR"]); const appointmentId = randomUUID(); const appointmentDoctorId = randomUUID(); const responsibleDoctorId = randomUUID();
     const repository: any = {
       transaction: async (work: (repo: typeof repository) => Promise<unknown>) => work(repository),
-      orthodonticAppointment: vi.fn().mockResolvedValue({ id: appointmentId, clinic_id: context.clinic.id, branch_id: context.branches[0].id, patient_id: randomUUID(), doctor_id: appointmentDoctorId, purpose: "ORTHODONTIC_FOLLOW_UP" }),
+      lockAuthorizedDoctorAppointmentMutation: vi.fn().mockResolvedValue({ id: appointmentId, clinic_id: context.clinic.id, branch_id: context.branches[0].id, patient_id: randomUUID(), doctor_id: appointmentDoctorId, purpose: "ORTHODONTIC_FOLLOW_UP" }),
       doctorContext: vi.fn().mockResolvedValue({ user_id: context.user.id }),
       createOrthodonticCase: vi.fn().mockResolvedValue({ id: randomUUID(), responsible_doctor_id: responsibleDoctorId }),
     };
@@ -285,7 +285,7 @@ describe("JourneyService clinic operations rules", () => {
     const completed = { id: visitId, status: "COMPLETED", serviceLines: [], needsFollowUp: false };
     const repository: any = {
       transaction: async (work: (repo: typeof repository) => Promise<unknown>) => work(repository),
-      lockVisit: vi.fn().mockResolvedValue({ id: visitId, appointment_id: appointmentId, patient_id: randomUUID(), doctor_id: doctorId, status: "DRAFT" }),
+      lockAuthorizedDoctorVisitMutation: vi.fn().mockResolvedValue({ id: visitId, appointment_id: appointmentId, patient_id: randomUUID(), doctor_id: doctorId, status: "DRAFT" }),
       doctorContext: vi.fn().mockResolvedValue({ user_id: context.user.id }),
       lockAppointment: vi.fn().mockResolvedValue({ id: appointmentId, version: 2, journey_state: "WITH_DOCTOR", purpose: "ORTHODONTIC_FOLLOW_UP" }),
       visitById: vi.fn().mockResolvedValue({ id: visitId, diagnosis: null, outcome: null, serviceLines: [], needsFollowUp: false, reviewedCaseId: caseId, reviewedCaseVersion: 3, reviewedPlanId: null, reviewedPlanVersion: null }),
@@ -303,7 +303,7 @@ describe("JourneyService clinic operations rules", () => {
     const context = contextWith(["visits.complete"], ["DOCTOR"]); const visitId = randomUUID(); const appointmentId = randomUUID(); const doctorId = randomUUID();
     const repository: any = {
       transaction: async (work: (repo: typeof repository) => Promise<unknown>) => work(repository),
-      lockVisit: vi.fn().mockResolvedValue({ id: visitId, appointment_id: appointmentId, patient_id: randomUUID(), doctor_id: doctorId, status: "DRAFT" }),
+      lockAuthorizedDoctorVisitMutation: vi.fn().mockResolvedValue({ id: visitId, appointment_id: appointmentId, patient_id: randomUUID(), doctor_id: doctorId, status: "DRAFT" }),
       doctorContext: vi.fn().mockResolvedValue({ user_id: context.user.id }),
       lockAppointment: vi.fn().mockResolvedValue({ id: appointmentId, version: 2, journey_state: "WITH_DOCTOR", purpose: "ORTHODONTIC_FOLLOW_UP" }),
       visitById: vi.fn().mockResolvedValue({ id: visitId, serviceLines: [], needsFollowUp: false, reviewedCaseId: null, reviewedCaseVersion: null, reviewedPlanId: null, reviewedPlanVersion: null }),
@@ -319,8 +319,8 @@ describe("JourneyService clinic operations rules", () => {
   it("adds a general addendum only through the authenticated Doctor identity", async () => {
     const context = contextWith(["visits.edit"], ["DOCTOR"]); const visitId = randomUUID(); const doctorId = randomUUID();
     const repository: any = {
-      doctorIdForUser: vi.fn().mockResolvedValue(doctorId),
       transaction: async (work: (repo: typeof repository) => Promise<unknown>) => work(repository),
+      lockAuthorizedDoctorVisitMutation: vi.fn().mockResolvedValue({ id: visitId, doctor_id: doctorId, status: "COMPLETED" }),
       addVisitAddendum: vi.fn().mockResolvedValue({ id: randomUUID(), visit_id: visitId, author_doctor_id: doctorId }),
     };
     const service = new JourneyService(repository as never, {} as never);
@@ -347,7 +347,7 @@ describe("JourneyService clinic operations rules", () => {
   it("keeps cashier collection inside the same draft Visit and refuses a return while money is still due", async () => {
     const doctor = contextWith(["visits.edit"], ["DOCTOR"]); const reception = { ...doctor, roles:["RECEPTION"] as AuthContext["roles"],permissions:["payments.create"] }; const appointmentId=randomUUID();const visitId=randomUUID();const doctorId=randomUUID();const patientId=randomUUID();
     let state="WITH_DOCTOR",version=3,remaining="900.00";
-    const repository:any={transaction:async(work:any)=>work(repository),lockVisit:vi.fn().mockResolvedValue({id:visitId,appointment_id:appointmentId,patient_id:patientId,doctor_id:doctorId,status:"DRAFT",version:2}),doctorContext:vi.fn().mockResolvedValue({user_id:doctor.user.id}),lockAppointment:vi.fn(async()=>({id:appointmentId,branch_id:doctor.branches[0].id,journey_state:state,version})),cashierPayableAmount:vi.fn(async()=>remaining),updateAppointment:vi.fn(async(_c:string,_id:string,expected:number,fields:any)=>{if(expected!==version)return null;state=fields.journey_state;version+=1;return{id:appointmentId}}),appointment:vi.fn(async()=>({id:appointmentId,journeyState:state,version})),visitById:vi.fn().mockResolvedValue({id:visitId,appointmentId,patientId,doctorId,status:"DRAFT",version:2,serviceLines:[]}),visitByAppointment:vi.fn(async()=>({id:visitId,appointmentId,patientId,doctorId,status:"DRAFT",version:2,serviceLines:[]}))};
+    const repository:any={transaction:async(work:any)=>work(repository),lockAuthorizedDoctorVisitMutation:vi.fn().mockResolvedValue({id:visitId,appointment_id:appointmentId,patient_id:patientId,doctor_id:doctorId,status:"DRAFT",version:2}),doctorContext:vi.fn().mockResolvedValue({user_id:doctor.user.id}),lockAppointment:vi.fn(async()=>({id:appointmentId,branch_id:doctor.branches[0].id,journey_state:state,version})),cashierPayableAmount:vi.fn(async()=>remaining),updateAppointment:vi.fn(async(_c:string,_id:string,expected:number,fields:any)=>{if(expected!==version)return null;state=fields.journey_state;version+=1;return{id:appointmentId}}),appointment:vi.fn(async()=>({id:appointmentId,journeyState:state,version})),visitById:vi.fn().mockResolvedValue({id:visitId,appointmentId,patientId,doctorId,status:"DRAFT",version:2,serviceLines:[]}),visitByAppointment:vi.fn(async()=>({id:visitId,appointmentId,patientId,doctorId,status:"DRAFT",version:2,serviceLines:[]}))};
     const service=new JourneyService(repository as never,{} as never);
     await expect(service.sendVisitToCashier(doctor,visitId,{expectedVisitVersion:2,expectedAppointmentVersion:3})).resolves.toMatchObject({amountDue:"900.00"});
     expect(state).toBe("AWAITING_PAYMENT");
@@ -355,7 +355,7 @@ describe("JourneyService clinic operations rules", () => {
     remaining="0.00";
     await expect(service.confirmCashierPayment(reception,appointmentId,{expectedAppointmentVersion:4})).resolves.toBeTruthy();
     expect(state).toBe("READY_TO_RETURN_TO_DOCTOR");
-    expect(repository.lockVisit).toHaveBeenCalledOnce();
+    expect(repository.lockAuthorizedDoctorVisitMutation).toHaveBeenCalledOnce();
     expect(repository.visitByAppointment).toHaveBeenCalledTimes(2);
   });
 

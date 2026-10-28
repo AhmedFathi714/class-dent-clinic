@@ -1131,13 +1131,13 @@ export class JourneyService {
       "medicalHistoryVersion",
     );
     return this.repository.transaction(async (repo) => {
-      const current = await repo.lockAppointment(
+      const current = await repo.lockAuthorizedDoctorAppointmentMutation(
         context.clinic.id,
         appointmentId,
+        context.user.id,
+        [["visits.start"]],
       );
       if (!current) throw this.notFound("APPOINTMENT_NOT_FOUND");
-      this.assertBranch(context, current.branch_id);
-      await this.assertAssignedDoctor(context, current.doctor_id);
       const existing = await repo.visitByAppointment(
         context.clinic.id,
         appointmentId,
@@ -1227,12 +1227,13 @@ export class JourneyService {
     const expectedVisit = this.version(input.expectedVisitVersion);
     const expectedAppointment = this.version(input.expectedAppointmentVersion);
     return this.repository.transaction(async (repo) => {
-      const visit = await repo.lockVisit(
+      const visit = await repo.lockAuthorizedDoctorVisitMutation(
         context.clinic.id,
         this.uuid(visitId, "visitId"),
+        context.user.id,
+        [["visits.edit"]],
       );
       if (!visit) throw this.notFound("VISIT_NOT_FOUND");
-      await this.assertAssignedDoctor(context, visit.doctor_id);
       const appointment = await repo.lockAppointment(
         context.clinic.id,
         visit.appointment_id,
@@ -1532,9 +1533,11 @@ export class JourneyService {
     )
       throw this.invalid("estimatedDurationMonths");
     return this.repository.transaction(async (repo) => {
-      const appointment = await repo.orthodonticAppointment(
+      const appointment = await repo.lockAuthorizedDoctorAppointmentMutation(
         context.clinic.id,
         id,
+        context.user.id,
+        [["clinical.visit.edit", "visits.edit"]],
       );
       if (
         !appointment ||
@@ -1543,8 +1546,6 @@ export class JourneyService {
         )
       )
         throw this.notFound("ORTHODONTIC_WORKSPACE_NOT_FOUND");
-      this.assertBranch(context, appointment.branch_id);
-      await this.assertAssignedDoctor(context, appointment.doctor_id);
       const orthodonticCase = await repo.createOrthodonticCase({
         clinic_id: context.clinic.id,
         patient_id: appointment.patient_id,
@@ -1572,26 +1573,24 @@ export class JourneyService {
   ) {
     this.requireAny(context, ["clinical.visit.edit", "visits.edit"]);
     this.rejectUnexpected(input, ["clarification", "reason"]);
-    const doctorId = await this.repository.doctorIdForUser(
-      context.clinic.id,
-      context.user.id,
-    );
-    if (!doctorId)
-      throw new AppError(
-        "Doctor profile is required",
-        403,
-        "DOCTOR_PROFILE_REQUIRED",
-      );
-    const row = await this.repository.transaction((repo) =>
-      repo.addOrthodonticAddendum(
+    const id = this.uuid(noteId, "noteId");
+    const row = await this.repository.transaction(async (repo) => {
+      const note = await repo.lockAuthorizedDoctorOrthodonticNoteMutation(
         context.clinic.id,
-        this.uuid(noteId, "noteId"),
-        doctorId,
+        id,
+        context.user.id,
+        [["clinical.visit.edit", "visits.edit"]],
+      );
+      if (!note) throw this.notFound("ORTHODONTIC_NOTE_NOT_FOUND");
+      return repo.addOrthodonticAddendum(
+        context.clinic.id,
+        id,
+        note.authorized_doctor_id,
         context.user.id,
         this.requiredText(input.clarification, 10000),
         this.requiredText(input.reason, 1000),
-      ),
-    );
+      );
+    });
     if (!row) throw this.notFound("ORTHODONTIC_NOTE_NOT_FOUND");
     return row;
   }
@@ -1601,26 +1600,24 @@ export class JourneyService {
     input: Record<string, unknown>,
   ) {
     this.requireAny(context, ["clinical.visit.edit", "visits.edit"]);
-    const doctorId = await this.repository.doctorIdForUser(
-      context.clinic.id,
-      context.user.id,
-    );
-    if (!doctorId)
-      throw new AppError(
-        "Doctor profile is required",
-        403,
-        "DOCTOR_PROFILE_REQUIRED",
-      );
-    const row = await this.repository.transaction((repo) =>
-      repo.addVisitAddendum(
+    const id = this.uuid(visitId, "visitId");
+    const row = await this.repository.transaction(async (repo) => {
+      const visit = await repo.lockAuthorizedDoctorVisitMutation(
         context.clinic.id,
-        this.uuid(visitId, "visitId"),
-        doctorId,
+        id,
+        context.user.id,
+        [["clinical.visit.edit", "visits.edit"]],
+      );
+      if (!visit) throw this.notFound("VISIT_NOT_FOUND");
+      return repo.addVisitAddendum(
+        context.clinic.id,
+        id,
+        visit.doctor_id,
         context.user.id,
         this.requiredText(input.clarification, 10000),
         this.requiredText(input.reason, 1000),
-      ),
-    );
+      );
+    });
     if (!row) throw this.conflict("COMPLETED_VISIT_OWNERSHIP_REQUIRED");
     return row;
   }
@@ -1635,15 +1632,22 @@ export class JourneyService {
         "treatment_plans.manage",
         "treatment_plan.manage",
       ]);
+    const livePermissionGroups = [["visits.edit"]];
+    if (input.treatmentPlan !== undefined)
+      livePermissionGroups.push([
+        "treatment_plans.manage",
+        "treatment_plan.manage",
+      ]);
     const expected = this.version(input.expectedVersion);
     try {
       return await this.repository.transaction(async (repo) => {
-        const existing = await repo.lockVisit(
+        const existing = await repo.lockAuthorizedDoctorVisitMutation(
           context.clinic.id,
           this.uuid(visitId, "visitId"),
+          context.user.id,
+          livePermissionGroups,
         );
         if (!existing) throw this.notFound("VISIT_NOT_FOUND");
-        await this.assertAssignedDoctor(context, existing.doctor_id);
         if (existing.status !== "DRAFT") throw this.conflict("VISIT_READ_ONLY");
         const draft = this.visitDraft(input);
         if (draft.needsFollowUp && draft.followUpBookingPurpose === "TREATMENT_SESSION") {
@@ -1681,6 +1685,9 @@ export class JourneyService {
       });
     } catch (error) {
       const code = (error as { code?: string }).code;
+      const constraint = (error as { constraint?: string }).constraint;
+      if (code === "23505" && constraint === "treatment_plans_one_active_patient_idx")
+        throw this.conflict("TREATMENT_PLAN_VERSION_CONFLICT");
       if (code === "SERVICE_TEETH_REQUIRED") throw this.invalid("toothNumbers");
       if (code === "SERVICE_SINGLE_TOOTH_REQUIRED") throw this.invalid("toothNumber");
       if (code === "HISTORICAL_TREATMENT_SCOPE_REVIEW_REQUIRED") throw this.conflict(code);
@@ -1701,6 +1708,9 @@ export class JourneyService {
         throw this.invalid("restoration.priceVersionId");
       if (code === "RESTORATION_PRICE_VERSION_STALE") throw this.conflict(code);
       if (code === "ORTHODONTIC_CASE_REQUIRED") throw this.conflict(code);
+      if (code === "TREATMENT_PLAN_VERSION_CONFLICT") throw this.conflict(code);
+      if (code === "TREATMENT_PLAN_DOCTOR_MISMATCH") throw this.conflict(code);
+      if (code === "TREATMENT_PLAN_EXECUTION_STATUS_MANAGED") throw this.conflict(code);
       if (["TREATMENT_PLAN_ITEM_NOT_APPROVED", "TREATMENT_PLAN_ITEM_NOT_EXECUTABLE", "TREATMENT_PLAN_ITEM_READ_ONLY", "TREATMENT_BILLING_UNIT_REQUIRED", "TREATMENT_UPFRONT_PAYMENT_REQUIRED"].includes(code ?? "")) throw this.conflict(code!);
       if (code === "TREATMENT_PLAN_ITEM_NOT_FOUND") throw this.notFound(code);
       if (code === "TREATMENT_PLAN_SCOPE_MISMATCH") throw this.invalid("treatmentPlanItemId");
@@ -1733,12 +1743,13 @@ export class JourneyService {
             "expectedPlanVersion",
           );
     return this.repository.transaction(async (repo) => {
-      const existing = await repo.lockVisit(
+      const existing = await repo.lockAuthorizedDoctorVisitMutation(
         context.clinic.id,
         this.uuid(visitId, "visitId"),
+        context.user.id,
+        [["visits.edit"]],
       );
       if (!existing) throw this.notFound("VISIT_NOT_FOUND");
-      await this.assertAssignedDoctor(context, existing.doctor_id);
       const appointment = await repo.lockAppointment(
         context.clinic.id,
         existing.appointment_id,
@@ -1790,12 +1801,13 @@ export class JourneyService {
     const expectedAppointment = this.version(input.expectedAppointmentVersion);
     try {
       return await this.repository.transaction(async (repo) => {
-        const existing = await repo.lockVisit(
+        const existing = await repo.lockAuthorizedDoctorVisitMutation(
           context.clinic.id,
           this.uuid(visitId, "visitId"),
+          context.user.id,
+          [["visits.complete"]],
         );
         if (!existing) throw this.notFound("VISIT_NOT_FOUND");
-        await this.assertAssignedDoctor(context, existing.doctor_id);
         const appointment = await repo.lockAppointment(
           context.clinic.id,
           existing.appointment_id,
@@ -1919,12 +1931,13 @@ export class JourneyService {
     const reason = this.requiredText(input.reason, 1000);
     try {
       return await this.repository.transaction(async (repo) => {
-        const existing = await repo.lockVisit(
+        const existing = await repo.lockAuthorizedDoctorVisitMutation(
           context.clinic.id,
           this.uuid(visitId, "visitId"),
+          context.user.id,
+          [["visits.complete"]],
         );
         if (!existing) throw this.notFound("VISIT_NOT_FOUND");
-        await this.assertAssignedDoctor(context, existing.doctor_id);
         const appointment = await repo.lockAppointment(
           context.clinic.id,
           existing.appointment_id,
@@ -3706,6 +3719,10 @@ export class JourneyService {
       const plan = rawPlan as Record<string, unknown>;
       if (!Array.isArray(plan.items)) throw this.invalid("treatmentPlan.items");
       treatmentPlan = {
+        expectedVersion:
+          plan.expectedVersion === null
+            ? null
+            : this.version(plan.expectedVersion),
         notes: this.optionalText(plan.notes, 5000),
         items: plan.items.map((raw, index) => {
           if (!raw || typeof raw !== "object" || Array.isArray(raw))

@@ -77,6 +77,148 @@ describe.skipIf(!enabled)("Treatment billing and clinical execution PostgreSQL i
     treatmentPlan: null,
   });
 
+  it("binds treatment activation retries to the complete canonical financial intent", async () => {
+    const fixture = await createApprovedTreatment(10);
+    const billing = new TreatmentBillingService(new TreatmentBillingRepository(db), () => now);
+    const key = `canonical-treatment-${fixture.item.id}`;
+    const input = {
+      branchId,
+      expectedPlanVersion: fixture.plan.version,
+      agreedTotal: "2500.00",
+      acceptanceMethod: "IN_PERSON_ADMINISTRATIVE_RECORD",
+      acceptanceReference: "Synthetic signed acceptance A",
+      idempotencyKey: key,
+      terms: [
+        { label: "Down payment", amount: "1000.00", triggerType: "UPFRONT" },
+        { label: "Completion", amount: "1500.00", triggerType: "PLAN_ITEM_COMPLETION" },
+      ],
+    };
+
+    const activated: any = await billing.activate(receptionContext(), fixture.item.id, input);
+    const replay: any = await billing.activate(receptionContext(), fixture.item.id, {
+      ...input,
+      branchId: branchId.toUpperCase(),
+      agreedTotal: "2500",
+      terms: [
+        { ...input.terms[0], amount: "1000" },
+        { ...input.terms[1], amount: "1500" },
+      ],
+    });
+    expect(replay.id).toBe(activated.id);
+
+    const uuidCaseReplay: any = await billing.activate(receptionContext(), fixture.item.id.toUpperCase(), {
+      ...input,
+      branchId: branchId.toUpperCase(),
+    });
+    expect(uuidCaseReplay.id).toBe(activated.id);
+
+    await expect(billing.activate(receptionContext(), fixture.item.id, {
+      ...input,
+      acceptanceReference: "Synthetic signed acceptance B",
+    })).rejects.toMatchObject({ statusCode: 409, code: "IDEMPOTENCY_KEY_REUSE" });
+    await expect(billing.activate(receptionContext(), fixture.item.id, {
+      ...input,
+      terms: [input.terms[1], input.terms[0]],
+    })).rejects.toMatchObject({ statusCode: 409, code: "IDEMPOTENCY_KEY_REUSE" });
+
+    expect(await db("finance_idempotency_commands").where({ clinic_id: clinicId, operation_type: "TREATMENT_BILLING_ACTIVATION", idempotency_key: key }).count({ count: "*" }).first()).toMatchObject({ count: "1" });
+    expect(await db("treatment_billing_units").where({ treatment_plan_item_id: fixture.item.id }).count({ count: "*" }).first()).toMatchObject({ count: "1" });
+    expect(await db("treatment_payment_terms").where({ billing_unit_id: activated.id }).count({ count: "*" }).first()).toMatchObject({ count: "2" });
+    expect(await db("charges").where({ patient_id: fixture.patientId, source: "TREATMENT_PAYMENT_TERM" }).count({ count: "*" }).first()).toMatchObject({ count: "1" });
+  });
+
+  it("allows only one of two concurrent changed-intent treatment activations", async () => {
+    const fixture = await createApprovedTreatment(9);
+    const billing = new TreatmentBillingService(new TreatmentBillingRepository(db), () => now);
+    const key = `canonical-race-${fixture.item.id}`;
+    const base = {
+      branchId,
+      expectedPlanVersion: fixture.plan.version,
+      agreedTotal: "2500.00",
+      acceptanceMethod: "IN_PERSON_ADMINISTRATIVE_RECORD",
+      idempotencyKey: key,
+      terms: [{ label: "Full treatment", amount: "2500.00", triggerType: "UPFRONT" }],
+    };
+    const results = await Promise.allSettled([
+      billing.activate(receptionContext(), fixture.item.id, { ...base, acceptanceReference: "Concurrent intent A" }),
+      billing.activate(receptionContext(), fixture.item.id, { ...base, acceptanceReference: "Concurrent intent B" }),
+    ]);
+
+    expect(results.filter((result) => result.status === "fulfilled")).toHaveLength(1);
+    expect(results.filter((result) => result.status === "rejected")).toEqual([
+      expect.objectContaining({ reason: expect.objectContaining({ statusCode: 409, code: "IDEMPOTENCY_KEY_REUSE" }) }),
+    ]);
+    expect(await db("finance_idempotency_commands").where({ clinic_id: clinicId, operation_type: "TREATMENT_BILLING_ACTIVATION", idempotency_key: key }).count({ count: "*" }).first()).toMatchObject({ count: "1" });
+    expect(await db("treatment_billing_units").where({ treatment_plan_item_id: fixture.item.id }).count({ count: "*" }).first()).toMatchObject({ count: "1" });
+  });
+
+  it("fails closed for partial legacy command state and rolls the command back with activation failure", async () => {
+    const billing = new TreatmentBillingService(new TreatmentBillingRepository(db), () => now);
+    const legacyUnit = await createApprovedTreatment(8);
+    const legacyKey = `legacy-unit-${legacyUnit.item.id}`;
+    await db("treatment_billing_units").insert({
+      clinic_id: clinicId,
+      branch_id: branchId,
+      patient_id: legacyUnit.patientId,
+      treatment_plan_item_id: legacyUnit.item.id,
+      service_id: serviceId,
+      agreed_total: "2500.00",
+      acceptance_method: "IN_PERSON_ADMINISTRATIVE_RECORD",
+      accepted_by: receptionUserId,
+      accepted_at: now,
+      activation_idempotency_key: legacyKey,
+      created_by: receptionUserId,
+    });
+    const inputFor = (fixture: Awaited<ReturnType<typeof createApprovedTreatment>>, key: string) => ({
+      branchId,
+      expectedPlanVersion: fixture.plan.version,
+      agreedTotal: "2500.00",
+      acceptanceMethod: "IN_PERSON_ADMINISTRATIVE_RECORD",
+      idempotencyKey: key,
+      terms: [{ label: "Full treatment", amount: "2500.00", triggerType: "UPFRONT" }],
+    });
+    await expect(billing.activate(receptionContext(), legacyUnit.item.id, inputFor(legacyUnit, legacyKey)))
+      .rejects.toMatchObject({ statusCode: 409, code: "IDEMPOTENCY_KEY_REUSE" });
+
+    const orphanCommand = await createApprovedTreatment(7);
+    const orphanKey = `orphan-command-${orphanCommand.item.id}`;
+    await db("finance_idempotency_commands").insert({
+      clinic_id: clinicId,
+      operation_type: "TREATMENT_BILLING_ACTIVATION",
+      idempotency_key: orphanKey,
+      canonical_version: 1,
+      request_fingerprint: "a".repeat(64),
+    });
+    await expect(billing.activate(receptionContext(), orphanCommand.item.id, inputFor(orphanCommand, orphanKey)))
+      .rejects.toMatchObject({ statusCode: 409, code: "IDEMPOTENCY_KEY_REUSE" });
+
+    const rollback = await createApprovedTreatment(6);
+    const rollbackKey = `rollback-command-${rollback.item.id}`;
+    await db("treatment_plan_items").where({ id: rollback.item.id }).update({ approval_status: "PENDING" });
+    await db.raw(`
+      CREATE FUNCTION prompt07_reject_billing_audit() RETURNS trigger AS $$
+      BEGIN
+        IF NEW.action = 'TREATMENT_BILLING_UNIT_ACTIVATED' THEN
+          RAISE EXCEPTION 'synthetic Prompt 07 audit failure';
+        END IF;
+        RETURN NEW;
+      END;
+      $$ LANGUAGE plpgsql;
+      CREATE TRIGGER prompt07_reject_billing_audit
+      BEFORE INSERT ON audit_logs
+      FOR EACH ROW EXECUTE FUNCTION prompt07_reject_billing_audit();
+    `);
+    try {
+      await expect(billing.activate(receptionContext(), rollback.item.id, inputFor(rollback, rollbackKey))).rejects.toThrow("synthetic Prompt 07 audit failure");
+    } finally {
+      await db.raw("DROP TRIGGER prompt07_reject_billing_audit ON audit_logs; DROP FUNCTION prompt07_reject_billing_audit();");
+    }
+    expect(await db("finance_idempotency_commands").where({ clinic_id: clinicId, operation_type: "TREATMENT_BILLING_ACTIVATION", idempotency_key: rollbackKey })).toHaveLength(0);
+    expect(await db("treatment_billing_units").where({ treatment_plan_item_id: rollback.item.id })).toHaveLength(0);
+    expect(await db("charges").where({ patient_id: rollback.patientId, source: "TREATMENT_PAYMENT_TERM" })).toHaveLength(0);
+    expect(await db("treatment_plan_items").where({ id: rollback.item.id }).first()).toMatchObject({ approval_status: "PENDING" });
+  });
+
   it("recognizes approved terms once and keeps PARTIAL → PARTIAL → COMPLETE separate from billing", async () => {
     const fixture = await createApprovedTreatment(16);
     const billing = new TreatmentBillingService(new TreatmentBillingRepository(db), () => now);

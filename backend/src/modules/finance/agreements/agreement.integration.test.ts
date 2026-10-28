@@ -32,6 +32,9 @@ describe.skipIf(!enabled)('Orthodontic agreements PostgreSQL integration', () =>
     const templateUser = await db('users').where({ id: ownerId }).first()
     doctorUserId = randomUUID()
     await db('users').insert({ ...templateUser, id: doctorUserId, username: `agreement.${doctorUserId}`, email: `${doctorUserId}@example.invalid`, display_name: 'Synthetic agreement doctor' })
+    const doctorRole = await db('roles').where({ clinic_id: clinicId, code: 'DOCTOR', is_active: true }).first()
+    await db('user_roles').insert({ clinic_id: clinicId, user_id: doctorUserId, role_id: doctorRole.id })
+    await db('user_branches').insert({ clinic_id: clinicId, user_id: doctorUserId, branch_id: branchId })
     const [employee] = await db('employees').insert({ clinic_id: clinicId, user_id: doctorUserId, full_name: 'Synthetic agreement doctor', created_by: ownerId }).returning('id')
     const [doctor] = await db('doctor_profiles').insert({ clinic_id: clinicId, employee_id: employee.id, specialty: 'Orthodontics', status: 'ACTIVE' }).returning('id')
     doctorId = doctor.id
