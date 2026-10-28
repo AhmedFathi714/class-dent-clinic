@@ -104,7 +104,9 @@ export class JourneyService {
           ...(insideClinic ? { journeyStates: [...INSIDE_CLINIC_STATES] } : {}),
         },
       ),
-      this.repository.confirmationLeadHours(context.clinic.id),
+      doctorWorkspace
+        ? Promise.resolve(0)
+        : this.repository.confirmationLeadHours(context.clinic.id),
     ]);
     const visible = rows
       .filter((row) =>
@@ -112,6 +114,7 @@ export class JourneyService {
       )
       .map((row) => {
         const appointment = this.appointmentProjection(context, row);
+        if (doctorWorkspace) return appointment;
         const confirmationDueAt = new Date(
           new Date(row.plannedStartAt).getTime() -
             confirmationLeadHours * 60 * 60_000,
@@ -1390,7 +1393,6 @@ export class JourneyService {
           patientId: row.patient_id,
           patientName: row.patient_name,
           fileNumber: row.file_number,
-          phone: row.phone,
           clinicalStage: row.clinical_stage,
           status: row.status,
           actualStartDate: row.actual_start_date
@@ -4114,6 +4116,29 @@ export class JourneyService {
     return date;
   }
   private appointmentProjection(context: AuthContext, appointment: any) {
+    if (
+      appointment &&
+      context.roles.includes("DOCTOR") &&
+      !context.roles.includes("OWNER")
+    ) {
+      const {
+        phone: _phone,
+        communicationStatus: _communicationStatus,
+        communicationNote: _communicationNote,
+        noShowFollowUpStatus: _noShowFollowUpStatus,
+        lastContactResult: _lastContactResult,
+        lastContactAt: _lastContactAt,
+        lastContactActor: _lastContactActor,
+        lastContactNote: _lastContactNote,
+        nextRetryAt: _nextRetryAt,
+        contactAttemptCount: _contactAttemptCount,
+        failedContactAttemptCount: _failedContactAttemptCount,
+        noShowReason: _noShowReason,
+        rebookResult: _rebookResult,
+        ...doctorSafe
+      } = appointment;
+      return doctorSafe;
+    }
     if (
       !appointment ||
       !context.roles.some((role) =>

@@ -248,13 +248,13 @@ export class KnexJourneyRepository {
   }
   async orthodonticCasesForDoctor(clinicId: string, doctorId: string, filters: { search?: string; status?: string; stage?: string }) {
     const query = this.connection("orthodontic_cases as cases")
-      .select("cases.id as case_id", "cases.patient_id", "patients.full_name as patient_name", "patients.file_number", "patients.phone", "cases.clinical_stage", "cases.status", "cases.actual_start_date")
+      .select("cases.id as case_id", "cases.patient_id", "patients.full_name as patient_name", "patients.file_number", "cases.clinical_stage", "cases.status", "cases.actual_start_date")
       .select(this.connection.raw("(SELECT appointment.id FROM appointments appointment WHERE appointment.clinic_id=cases.clinic_id AND appointment.patient_id=cases.patient_id AND appointment.doctor_id=cases.responsible_doctor_id AND appointment.purpose='ORTHODONTIC_FOLLOW_UP' ORDER BY appointment.planned_start_at DESC, appointment.id DESC LIMIT 1) AS appointment_id"))
       .select(this.connection.raw("(SELECT appointment.planned_start_at FROM appointments appointment WHERE appointment.clinic_id=cases.clinic_id AND appointment.patient_id=cases.patient_id AND appointment.doctor_id=cases.responsible_doctor_id AND appointment.purpose='ORTHODONTIC_FOLLOW_UP' AND appointment.outcome IS NULL AND appointment.planned_start_at >= now() ORDER BY appointment.planned_start_at, appointment.id LIMIT 1) AS next_appointment_at"))
       .select(this.connection.raw("(SELECT note.finalized_at FROM orthodontic_follow_up_notes note WHERE note.clinic_id=cases.clinic_id AND note.case_id=cases.id AND note.status='FINALIZED' ORDER BY note.finalized_at DESC, note.id DESC LIMIT 1) AS last_follow_up_at"))
       .join("patients", function joinPatient(){this.on("patients.id","=","cases.patient_id").andOn("patients.clinic_id","=","cases.clinic_id")})
       .where({ "cases.clinic_id": clinicId, "cases.responsible_doctor_id": doctorId })
-      .modify((builder)=>{if(filters.status)builder.where("cases.status",filters.status);if(filters.stage)builder.whereILike("cases.clinical_stage",`%${filters.stage}%`);if(filters.search)builder.where((nested)=>nested.whereILike("patients.full_name",`%${filters.search}%`).orWhereILike("patients.file_number",`%${filters.search}%`).orWhereILike("patients.phone",`%${filters.search}%`))})
+      .modify((builder)=>{if(filters.status)builder.where("cases.status",filters.status);if(filters.stage)builder.whereILike("cases.clinical_stage",`%${filters.stage}%`);if(filters.search)builder.where((nested)=>nested.whereILike("patients.full_name",`%${filters.search}%`).orWhereILike("patients.file_number",`%${filters.search}%`))})
       .orderByRaw("CASE WHEN cases.status='ACTIVE' THEN 0 ELSE 1 END")
       .orderBy("patients.full_name").orderBy("cases.id").limit(100);
     return query;

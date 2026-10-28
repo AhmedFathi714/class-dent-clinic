@@ -644,7 +644,19 @@ test('Call Center sees contact workflow but cannot edit or change patient status
 
 test('Doctor sees the permission-scoped 1–32 dental chart and structured health history', async ({ page }) => {
   await authenticate(page, ['patients.view', 'patients.search', 'patients.view_clinical', 'clinical.visit.edit', 'visits.view'], ['DOCTOR'])
-  await page.route(`**/api/patients/${basePatient.id}`, (route) => fulfill(route, basePatient))
+  const doctorPatient = {
+    id: basePatient.id,
+    clinicId: basePatient.clinicId,
+    fileNumber: basePatient.fileNumber,
+    fileNumberIssuedAt: basePatient.fileNumberIssuedAt,
+    fullName: basePatient.fullName,
+    dateOfBirth: basePatient.dateOfBirth,
+    gender: basePatient.gender,
+    status: basePatient.status,
+    createdAt: basePatient.createdAt,
+    updatedAt: basePatient.updatedAt,
+  }
+  await page.route(`**/api/patients/${basePatient.id}`, (route) => fulfill(route, doctorPatient))
   await page.route(`**/api/patients/${basePatient.id}/dental-chart`, (route) => fulfill(route, [{ id: 'event-1', toothNumber: 32, eventType: 'FINDING', condition: 'CARIES', surfaces: ['OCCLUSAL'], notes: 'Fixture', visitId: null, treatmentPlanItemId: null, recordedBy: 'owner-1', recordedByName: 'د. اختبار', recordedAt: '2026-10-12T10:00:00.000Z' }]))
   await page.route(`**/api/patients/${basePatient.id}/medical-safety`, (route) => fulfill(route, { allergies: null, chronicConditions: null, currentMedications: null, importantMedicalNotes: null, questionnaire: { HAS_ALLERGIES: { answer: 'NO', details: null } }, version: 1, updatedAt: '2026-10-12T10:00:00.000Z', lastReviewedAt: '2026-10-12T10:00:00.000Z', reviewedBy: 'د. اختبار', history: [] }))
   await page.route(`**/api/patients/${basePatient.id}/health-intakes`, (route) => fulfill(route, [{ id: 'intake-1', patientId: basePatient.id, appointmentId: 'appointment-1', visitId: null, complaint: 'ألم عند المضغ', changeStatus: 'CHANGE_REPORTED', questionnaire: { HAS_ALLERGIES: { answer: 'UNKNOWN', details: null } }, source: 'PATIENT_REPORTED', reviewState: 'PENDING_DOCTOR_REVIEW', capturedBy: 'reception-1', capturedByName: 'موظف الاستقبال', capturedAt: '2026-10-12T09:30:00.000Z', reviewedBy: null, reviewedByName: null, reviewedAt: null, officialMedicalHistoryVersion: null }]))
@@ -667,6 +679,7 @@ test('Doctor sees the permission-scoped 1–32 dental chart and structured healt
   await expect(page.getByText('هل توجد حساسية معروفة؟')).toBeVisible()
   await expect(page.getByText('معلومات صحية أفاد بها المريض — تحتاج مراجعة الطبيب')).toBeVisible()
   await expect(page.getByText('السجل الرسمي لا يتغير إلا بعد مراجعة الطبيب.')).toBeVisible()
+  await expect(page.getByText(basePatient.phone, { exact: true })).toHaveCount(0)
   await expect(page.getByRole('button', { name: 'اتصال' })).toHaveCount(0)
   await expect(page.getByRole('tab', { name: 'المواعيد' })).toHaveCount(0)
 })

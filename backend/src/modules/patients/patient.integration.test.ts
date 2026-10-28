@@ -261,6 +261,169 @@ describe.skipIf(!runDatabaseTests)("Patient PostgreSQL integration", () => {
     expect(allowed.body.data.id).toBe(patient.id);
   });
 
+  it("scopes Doctor patient search to current clinical relationships and never searches contact numbers", async () => {
+    const doctor = await db("doctor_profiles as doctor")
+      .select(
+        "doctor.id as doctor_id",
+        "doctor.clinic_id",
+        "employee.user_id",
+        "employee_branch.branch_id",
+        "account.username",
+        "account.email",
+        "account.display_name",
+        "branch.name as branch_name",
+      )
+      .join("employees as employee", function joinEmployee() {
+        this.on("employee.id", "=", "doctor.employee_id").andOn("employee.clinic_id", "=", "doctor.clinic_id");
+      })
+      .join("users as account", function joinAccount() {
+        this.on("account.id", "=", "employee.user_id").andOn("account.clinic_id", "=", "doctor.clinic_id");
+      })
+      .join("employee_branches as employee_branch", function joinEmployeeBranch() {
+        this.on("employee_branch.employee_id", "=", "employee.id").andOn("employee_branch.clinic_id", "=", "doctor.clinic_id");
+      })
+      .join("branches as branch", function joinBranch() {
+        this.on("branch.id", "=", "employee_branch.branch_id").andOn("branch.clinic_id", "=", "doctor.clinic_id");
+      })
+      .where({
+        "doctor.status": "ACTIVE",
+        "employee.employment_status": "ACTIVE",
+        "account.status": "ACTIVE",
+        "branch.is_active": true,
+      })
+      .first<any>();
+    expect(doctor).toBeTruthy();
+
+    const repository = new KnexPatientRepository(db);
+    const common = { secondaryPhone: null, email: null, dateOfBirth: null, gender: null, address: null, emergencyContactName: null, emergencyContactPhone: null, emergencyContactRelationship: null, occupation: null, referralSource: null, referralSourceNote: null } as const;
+    const assigned = await repository.create(doctor.clinic_id, doctor.user_id, {
+      ...common,
+      fullName: "Synthetic Assigned Doctor Search",
+      phone: "01093330001",
+      normalizedPhone: "201093330001",
+    });
+    const unrelated = await repository.create(doctor.clinic_id, doctor.user_id, {
+      ...common,
+      fullName: "Synthetic Unrelated Doctor Search",
+      phone: "01093330002",
+      normalizedPhone: "201093330002",
+    });
+    const crossBranch = await repository.create(doctor.clinic_id, doctor.user_id, {
+      ...common,
+      fullName: "Synthetic Cross Branch Doctor Search",
+      phone: "01093330003",
+      normalizedPhone: "201093330003",
+    });
+    createdPatientIds.push(assigned.id, unrelated.id, crossBranch.id);
+    await connectPatientToBranch(unrelated.id, doctor.branch_id);
+
+    const availableBranches = await twoActiveBranches(doctor.clinic_id);
+    const unauthorizedBranch = availableBranches.find((branch) => branch.id !== doctor.branch_id);
+    expect(unauthorizedBranch).toBeTruthy();
+    const crossBranchAppointmentId = randomUUID();
+    await db("appointments").insert({
+      id: crossBranchAppointmentId,
+      clinic_id: doctor.clinic_id,
+      branch_id: unauthorizedBranch.id,
+      patient_id: crossBranch.id,
+      doctor_id: doctor.doctor_id,
+      planned_start_at: new Date("2097-06-18T08:00:00.000Z"),
+      planned_end_at: new Date("2097-06-18T08:30:00.000Z"),
+      planned_duration_minutes: 30,
+      source: "RECEPTION",
+      purpose: "CONSULTATION",
+      journey_state: "NOT_STARTED",
+      idempotency_key: `doctor-cross-branch-${crossBranchAppointmentId}`,
+      created_by: doctor.user_id,
+    });
+    createdAppointmentIds.push(crossBranchAppointmentId);
+
+    const appointmentId = randomUUID();
+    const plannedStart = new Date("2097-06-17T08:00:00.000Z");
+    await db("appointments").insert({
+      id: appointmentId,
+      clinic_id: doctor.clinic_id,
+      branch_id: doctor.branch_id,
+      patient_id: assigned.id,
+      doctor_id: doctor.doctor_id,
+      planned_start_at: plannedStart,
+      planned_end_at: new Date(plannedStart.getTime() + 30 * 60_000),
+      planned_duration_minutes: 30,
+      source: "RECEPTION",
+      purpose: "CONSULTATION",
+      journey_state: "NOT_STARTED",
+      idempotency_key: `doctor-patient-search-${appointmentId}`,
+      created_by: doctor.user_id,
+    });
+    createdAppointmentIds.push(appointmentId);
+
+    const context: AuthContext = {
+      user: { id: doctor.user_id, username: doctor.username, email: doctor.email, name: doctor.display_name, initials: "D", status: "ACTIVE" },
+      clinic: { id: doctor.clinic_id, name: "Integration Clinic" },
+      branches: [{ id: doctor.branch_id, name: doctor.branch_name }],
+      roles: ["DOCTOR"],
+      permissions: ["patients.search", "patients.view", "patients.view_clinical", "clinical.visit.edit"],
+    };
+    const service = new PatientService(repository, new KnexPatientUnitOfWork(db), new PostgresPatientHistoryReader(db));
+
+    const allowed = await service.search(context, { query: "Synthetic Assigned", page: 1, limit: 20 });
+    const assignedPhone = await service.search(context, { query: "01093330001", normalizedPhoneQuery: "201093330001", page: 1, limit: 20 });
+    const forbiddenPhone = await service.search(context, { query: "01093330002", normalizedPhoneQuery: "201093330002", page: 1, limit: 20 });
+
+    expect(allowed.items).toEqual([expect.objectContaining({ id: assigned.id, fullName: assigned.fullName })]);
+    expect(allowed.items[0]).not.toHaveProperty("phone");
+    expect(assignedPhone).toMatchObject({ items: [], total: 0 });
+    expect(forbiddenPhone).toMatchObject({ items: [], total: 0 });
+
+    const app = express();
+    app.use(express.json());
+    app.use("/api/patients", createPatientRouter({
+      async authenticateRequest() {
+        return { context, sessionId: "session-doctor-privacy" };
+      },
+    }, service));
+    app.use(errorMiddleware);
+    const authorization = { Authorization: "Bearer synthetic-doctor" };
+    const assignedProfile = await request(app).get(`/api/patients/${assigned.id}`).set(authorization);
+    const deniedProfile = await request(app).get(`/api/patients/${unrelated.id}`).set(authorization);
+    const missingProfile = await request(app).get(`/api/patients/${randomUUID()}`).set(authorization);
+
+    expect(assignedProfile.status).toBe(200);
+    expect(assignedProfile.body.data).toMatchObject({ id: assigned.id, fullName: assigned.fullName });
+    expect(assignedProfile.body.data).not.toHaveProperty("phone");
+    expect(deniedProfile.status).toBe(404);
+    expect(deniedProfile.body.error).toEqual(missingProfile.body.error);
+    const deniedCrossBranchProfile = await request(app).get(`/api/patients/${crossBranch.id}`).set(authorization);
+    expect(deniedCrossBranchProfile.status).toBe(404);
+    expect(deniedCrossBranchProfile.body.error).toEqual(missingProfile.body.error);
+    for (const route of ["history", "medical-safety", "health-intakes", "dental-chart"]) {
+      const denied = await request(app).get(`/api/patients/${unrelated.id}/${route}`).set(authorization);
+      const missing = await request(app).get(`/api/patients/${randomUUID()}/${route}`).set(authorization);
+      expect(denied.status, route).toBe(404);
+      expect(denied.body.error, route).toEqual(missing.body.error);
+    }
+    const mutationRequests = [
+      (patientId: string) => request(app).put(`/api/patients/${patientId}/medical-safety`).set(authorization).send({ expectedVersion: 0, questionnaire: {} }),
+      (patientId: string) => request(app).post(`/api/patients/${patientId}/dental-chart/events`).set(authorization).send({ toothNumber: 8, eventType: "FINDING", condition: "CARIES", surfaces: [] }),
+    ];
+    for (const mutation of mutationRequests) {
+      const denied = await mutation(unrelated.id);
+      const missing = await mutation(randomUUID());
+      expect(denied.status).toBe(404);
+      expect(denied.body.error).toEqual(missing.body.error);
+    }
+
+    await db("appointments").where({ id: appointmentId, clinic_id: doctor.clinic_id }).update({
+      outcome: "CANCELLED",
+      cancelled_by: doctor.user_id,
+      cancelled_at: new Date(),
+      cancellation_reason: "Synthetic assignment revocation",
+    });
+    const revokedProfile = await request(app).get(`/api/patients/${assigned.id}`).set(authorization);
+    expect(revokedProfile.status).toBe(404);
+    expect(revokedProfile.body.error).toEqual(missingProfile.body.error);
+  });
+
   it("grants the registration branch immediate profile access without inventing an appointment", async () => {
     const user = await db("users")
       .select("id", "clinic_id", "username", "email", "display_name")

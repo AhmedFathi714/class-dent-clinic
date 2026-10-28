@@ -550,6 +550,78 @@ describe.skipIf(!enabled)("Patient Journey V1 PostgreSQL integration", () => {
     expect(await db("audit_logs").where({ clinic_id: clinicId, entity_id: existingPatientId, action: "PATIENT_FILE_ISSUED" }).count<{ count: string }>("* as count").first()).toMatchObject({ count: "0" });
   });
 
+  it("keeps first Check-in file issuance atomic across concurrency and downstream failures", async () => {
+    const reception = ctx(receptionUserId, ownerPermissions, ["RECEPTION"]);
+    const createUnissuedAppointment = async (name: string, phone: string, purpose: "GENERAL_FOLLOW_UP" | "DENTAL_EXAM", start: string) => {
+      const patient = (await patientService.create(reception, { fullName: name, phone })).patient;
+      const startAt = new Date(start);
+      const [appointmentRow] = await db("appointments").insert({
+        clinic_id: clinicId,
+        branch_id: branchId,
+        patient_id: patient.id,
+        doctor_id: doctorId,
+        planned_start_at: startAt,
+        planned_end_at: new Date(startAt.getTime() + 30 * 60_000),
+        planned_duration_minutes: 30,
+        source: "RECEPTION",
+        purpose,
+        journey_state: "NOT_STARTED",
+        version: 1,
+        idempotency_key: randomUUID(),
+        created_by: receptionUserId,
+      }).returning("*");
+      return { patient, appointment: appointmentRow };
+    };
+
+    const concurrentA = await createUnissuedAppointment("Synthetic Concurrent File A", "01077001001", "GENERAL_FOLLOW_UP", "2098-02-01T08:00:00.000Z");
+    const concurrentB = await createUnissuedAppointment("Synthetic Concurrent File B", "01077001002", "GENERAL_FOLLOW_UP", "2098-02-01T09:00:00.000Z");
+    const [arrivalA, arrivalB] = await Promise.all([
+      journey.checkIn(reception, concurrentA.appointment.id, { expectedVersion: 1 }),
+      journey.checkIn(reception, concurrentB.appointment.id, { expectedVersion: 1 }),
+    ]);
+    expect(arrivalA.fileNumber).toMatch(/^[A-Z0-9]{2,5}-\d{6,}$/);
+    expect(arrivalB.fileNumber).toMatch(/^[A-Z0-9]{2,5}-\d{6,}$/);
+    expect(arrivalA.fileNumber).not.toBe(arrivalB.fileNumber);
+    expect(await db("audit_logs").whereIn("entity_id", [concurrentA.patient.id, concurrentB.patient.id]).where({ action: "PATIENT_FILE_ISSUED" })).toHaveLength(2);
+
+    const auditFailure = await createUnissuedAppointment("Synthetic Audit Rollback", "01077001003", "GENERAL_FOLLOW_UP", "2098-02-01T10:00:00.000Z");
+    const functionName = `fail_patient_file_audit_${randomUUID().replaceAll("-", "")}`;
+    const triggerName = `fail_patient_file_audit_${randomUUID().replaceAll("-", "")}`;
+    const counterBeforeAuditFailure = await db("patient_file_counters").where({ clinic_id: clinicId }).first();
+    try {
+      await db.raw(`
+        CREATE FUNCTION "${functionName}"() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+          RAISE EXCEPTION 'synthetic patient file audit failure';
+        END;
+        $$;
+        CREATE TRIGGER "${triggerName}"
+        BEFORE INSERT ON audit_logs
+        FOR EACH ROW
+        WHEN (NEW.action = 'PATIENT_FILE_ISSUED' AND NEW.entity_id = '${auditFailure.patient.id}'::uuid)
+        EXECUTE FUNCTION "${functionName}"();
+      `);
+      await expect(journey.checkIn(reception, auditFailure.appointment.id, { expectedVersion: 1 })).rejects.toThrow("synthetic patient file audit failure");
+    } finally {
+      await db.raw(`DROP TRIGGER IF EXISTS "${triggerName}" ON audit_logs; DROP FUNCTION IF EXISTS "${functionName}"();`);
+    }
+    expect(await db("patients").where({ id: auditFailure.patient.id }).first()).toMatchObject({ file_number: null });
+    expect(await db("appointments").where({ id: auditFailure.appointment.id }).first()).toMatchObject({ journey_state: "NOT_STARTED", version: 1 });
+    expect(await db("audit_logs").where({ entity_id: auditFailure.patient.id, action: "PATIENT_FILE_ISSUED" })).toHaveLength(0);
+    expect(await db("patient_file_counters").where({ clinic_id: clinicId }).first()).toMatchObject({ last_value: counterBeforeAuditFailure.last_value });
+
+    const laterFailure = await createUnissuedAppointment("Synthetic Later Check-in Rollback", "01077001004", "DENTAL_EXAM", "2098-02-01T11:00:00.000Z");
+    const counterBeforeLaterFailure = await db("patient_file_counters").where({ clinic_id: clinicId }).first();
+    await expect(journey.checkIn(reception, laterFailure.appointment.id, { expectedVersion: 1 })).rejects.toMatchObject({ code: "INITIAL_EXAM_HISTORY_DECISION_REQUIRED" });
+    expect(await db("patients").where({ id: laterFailure.patient.id }).first()).toMatchObject({ file_number: null });
+    expect(await db("appointments").where({ id: laterFailure.appointment.id }).first()).toMatchObject({ journey_state: "NOT_STARTED", version: 1 });
+    expect(await db("patient_initial_examinations").where({ patient_id: laterFailure.patient.id })).toHaveLength(0);
+    expect(await db("audit_logs").where({ entity_id: laterFailure.patient.id, action: "PATIENT_FILE_ISSUED" })).toHaveLength(0);
+    expect(await db("charges").whereIn("patient_id", [auditFailure.patient.id, laterFailure.patient.id])).toHaveLength(0);
+    expect(await db("visits").whereIn("patient_id", [auditFailure.patient.id, laterFailure.patient.id])).toHaveLength(0);
+    expect(await db("patient_file_counters").where({ clinic_id: clinicId }).first()).toMatchObject({ last_value: counterBeforeLaterFailure.last_value });
+  });
+
   it("keeps a booking quote separate, preserves patient-reported intake, and records left-before-seen once", async () => {
     const created = await patientService.create(ctx(receptionUserId, ownerPermissions, ["RECEPTION"]), { fullName: "UAT2- First Visit", phone: "01000000009" });
     expect(created.patient.fileNumber).toBeNull();
@@ -1045,8 +1117,15 @@ describe.skipIf(!enabled)("Patient Journey V1 PostgreSQL integration", () => {
     await expect(journey.checkIn(ctx(ownerId, callCenterPermissions), appointment.id, { expectedVersion: appointment.version })).rejects.toMatchObject({ statusCode: 403 });
     await expect(finance.postPayment(ctx(ownerId, callCenterPermissions), { branchId, patientId, amount: "1.00", method: "CASH", idempotencyKey: `call-center-denied-${patientId}` })).rejects.toMatchObject({ statusCode: 403 });
     await expect(journey.postExpense(ctx(doctorUserId, doctorPermissions), { branchId, amount: "1.00", method: "CASH", paidTo: "Fixture supplier", description: "Denied", idempotencyKey: `doctor-denied-${patientId}` })).rejects.toMatchObject({ statusCode: 403 });
+    const receptionAppointments = await journey.listAppointments(ctx(receptionUserId, ownerPermissions, ["RECEPTION"]), { date: "2026-10-12" });
+    expect(receptionAppointments.items.find((item: any) => item.id === appointment.id)).toMatchObject({ phone: "01000000001" });
     const doctorScoped = await journey.listAppointments(ctx(doctorUserId, [...doctorPermissions, "appointments.view"], ["DOCTOR"]), { date: "2026-10-12", doctorId: randomUUID() });
     expect(doctorScoped.items.every((item: any) => item.doctorId === doctorId)).toBe(true);
+    expect(doctorScoped.items.find((item: any) => item.id === appointment.id)).not.toHaveProperty("phone");
+    const doctorPatient = await patientService.get(ctx(doctorUserId, [...doctorPermissions, "patients.view"], ["DOCTOR"]), patientId);
+    expect(doctorPatient).toMatchObject({ id: patientId, fullName: "Journey Test Patient" });
+    expect(doctorPatient).not.toHaveProperty("phone");
+    expect(doctorPatient).not.toHaveProperty("email");
     const doctorRange = await journey.listAppointments(ctx(ownerId, ownerPermissions), { dateFrom: "2026-10-01", dateTo: "2026-10-31", doctorId });
     expect(doctorRange).toMatchObject({ dateFrom: "2026-10-01", dateTo: "2026-10-31" });
     expect(doctorRange.items.every((item: any) => item.doctorId === doctorId)).toBe(true);

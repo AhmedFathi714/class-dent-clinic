@@ -185,6 +185,38 @@ test('Reception Today separates inside-clinic work from the five upcoming appoin
   await expect(page.getByText('مريض 6')).toHaveCount(0)
 })
 
+test('Reception appointment search keeps shared identities separate and supports file and appointment references', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  await authenticate(page)
+  const shared = [
+    { id: '11111111-1111-4111-8111-111111111111', patientId: 'patient-shared-1', fileNumber: 'CD-000101' },
+    { id: '22222222-2222-4222-8222-222222222222', patientId: 'patient-shared-2', fileNumber: 'CD-000202' },
+  ].map((identity, index) => ({
+    ...identity, branchId: 'branch-1', branchName: 'فيصل', patientName: 'سارة محمد', phone: '0101 234 5678',
+    doctorId: 'doctor-1', doctorName: 'د. أحمد فتحي', doctorSpecialty: 'أسنان',
+    plannedStartAt: `2026-10-12T1${index + 2}:00:00.000Z`, plannedEndAt: `2026-10-12T1${index + 2}:30:00.000Z`,
+    durationMinutes: 30, source: 'RECEPTION', purpose: 'DENTAL_EXAM', journeyState: 'NOT_STARTED', outcome: null, version: 1,
+    cancellationReason: null, noShowAt: null, noShowFollowUpStatus: null, lastContactResult: null, noShowReason: null, rebookResult: null,
+    communicationStatus: 'NOT_CONTACTED', communicationNote: null,
+  }))
+  await page.route('**/api/appointments?*', (route) => fulfill(route, { date: '2026-10-12', items: shared, counts: { NOT_STARTED: 2 }, doctors: [] }))
+  await page.goto('/reception/today')
+
+  const search = page.getByPlaceholder('بحث في مواعيد اليوم: الاسم، الهاتف، رقم الملف أو مرجع الموعد')
+  await search.fill('01012345678')
+  await expect(page.getByText('APT-11111111', { exact: false })).toHaveCount(2)
+  await expect(page.getByText('APT-22222222', { exact: false })).toHaveCount(2)
+
+  await search.fill('CD-000202')
+  await expect(page.getByText('APT-11111111', { exact: false })).toHaveCount(0)
+  await expect(page.getByText('APT-22222222', { exact: false })).toHaveCount(2)
+
+  await search.fill('APT-11111111')
+  await expect(page.getByText('APT-11111111', { exact: false })).toHaveCount(2)
+  await expect(page.getByText('APT-22222222', { exact: false })).toHaveCount(0)
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true)
+})
+
 test('Reception issues the official file only through first Check-in', async ({ page }) => {
   await authenticate(page)
   let appointment = {
@@ -204,10 +236,10 @@ test('Reception issues the official file only through first Check-in', async ({ 
     await fulfill(route, appointment)
   })
   await page.goto('/reception/today')
-  await expect(page.getByText('لم يُفتح ملف بالعيادة بعد', { exact: true })).toBeVisible()
+  await expect(page.getByText('لم يُفتح ملف بالعيادة بعد', { exact: false })).toHaveCount(2)
   await page.getByRole('button', { name: 'فتح الملف وتسجيل الوصول' }).click()
   await expect.poll(() => checkInCount).toBe(1)
-  await expect(page.getByText('CD-000999', { exact: true })).toBeVisible()
+  await expect(page.getByText('CD-000999', { exact: false })).toHaveCount(2)
 })
 
 test('READY_FOR_CHECKOUT opens a privacy-safe Reception Handoff drawer', async ({ page }) => {

@@ -64,6 +64,24 @@ class TestAuthenticator implements RequestAuthenticator {
         sessionId: "session-doctor",
       };
     }
+    if (token === "doctor-expanded") {
+      return {
+        context: {
+          ...context(CLINIC_A, USER_A, ["patients.search", "patients.view", "patients.create", "patients.update", "patients.view_clinical", "clinical.visit.edit"]),
+          roles: ["DOCTOR"] as AuthContext["roles"],
+        },
+        sessionId: "session-doctor-expanded",
+      };
+    }
+    if (token === "doctor-reception-expanded") {
+      return {
+        context: {
+          ...context(CLINIC_A, USER_A, ["patients.search", "patients.view", "patients.create", "patients.update", "patients.view_clinical", "clinical.visit.edit"]),
+          roles: ["DOCTOR", "RECEPTION"] as AuthContext["roles"],
+        },
+        sessionId: "session-doctor-reception-expanded",
+      };
+    }
     throw new Error("bad token");
   }
 }
@@ -118,7 +136,11 @@ class MemoryPatients implements PatientRepository {
   branchAccess = true;
   async patientHasBranchRelationship() { return this.branchAccess; }
   clinicalAccess = true;
+  doctorSearchPatientIds = new Set<string>();
   async doctorCanAccessPatient() { return this.clinicalAccess; }
+  async findByIdForDoctor(clinicId: string, _userId: string, patientId: string) {
+    return this.clinicalAccess ? this.findById(clinicId, patientId) : null;
+  }
   async appointmentBelongsToPatientInBranches() { return true; }
   async healthIntakes() { return []; }
   async createHealthIntake() { return null; }
@@ -165,6 +187,23 @@ class MemoryPatients implements PatientRepository {
         || patient.fullName.toLowerCase().includes(query)
         || patient.fileNumber?.toLowerCase().includes(query)
         || patient.normalizedPhone.includes(criteria.normalizedPhoneQuery ?? query));
+    const start = (criteria.page - 1) * criteria.limit;
+    return {
+      items: filtered.slice(start, start + criteria.limit),
+      page: criteria.page,
+      limit: criteria.limit,
+      total: filtered.length,
+      totalPages: filtered.length ? Math.ceil(filtered.length / criteria.limit) : 0,
+    };
+  }
+
+  async searchForDoctor(clinicId: string, _userId: string, _branchIds: string[], criteria: PatientSearchCriteria): Promise<PatientPage> {
+    const query = criteria.query?.toLowerCase();
+    const filtered = this.patients.filter((patient) => patient.clinicId === clinicId && this.doctorSearchPatientIds.has(patient.id))
+      .filter((patient) => !criteria.status || patient.status === criteria.status)
+      .filter((patient) => !query
+        || patient.fullName.toLowerCase().includes(query)
+        || patient.fileNumber?.toLowerCase().includes(query));
     const start = (criteria.page - 1) * criteria.limit;
     return {
       items: filtered.slice(start, start + criteria.limit),
@@ -255,6 +294,132 @@ describe("Patient core API", () => {
     expect(profile.body.data).not.toHaveProperty("address");
     expect(search.body.data.items[0]).not.toHaveProperty("email");
     expect((await api().patch(`/api/patients/${patient.id}`).set(auth("call-center")).send({ fullName: "غير مسموح" })).status).toBe(403);
+  });
+
+  it("projects an assigned Doctor patient profile without contact or non-clinical personal data", async () => {
+    const patient = (await create(validPatient({
+      secondaryPhone: "01111111111",
+      email: "patient.fixture@example.invalid",
+      dateOfBirth: "1994-04-12",
+      gender: "female",
+      address: "Synthetic address",
+      emergencyContactName: "Synthetic contact",
+      emergencyContactPhone: "01222222222",
+      emergencyContactRelationship: "Relative",
+      occupation: "Synthetic occupation",
+      referralSource: "OTHER",
+      referralSourceNote: "Synthetic referral",
+    }))).body.data.patient;
+
+    const response = await api().get(`/api/patients/${patient.id}`).set(auth("doctor"));
+
+    expect(response.status).toBe(200);
+    expect(response.body.data).toMatchObject({
+      id: patient.id,
+      fileNumber: null,
+      fullName: patient.fullName,
+      dateOfBirth: "1994-04-12",
+      gender: "female",
+      status: "ACTIVE",
+    });
+    for (const field of [
+      "phone",
+      "normalizedPhone",
+      "secondaryPhone",
+      "email",
+      "address",
+      "emergencyContactName",
+      "emergencyContactPhone",
+      "emergencyContactRelationship",
+      "occupation",
+      "referralSource",
+      "referralSourceNote",
+    ]) expect(response.body.data).not.toHaveProperty(field);
+  });
+
+  it("fails closed when a Doctor with expanded permissions searches outside the assigned clinical relationship", async () => {
+    const assigned = (await create(validPatient({ fullName: "مريض مسند", phone: "01011112222" }))).body.data.patient;
+    await create(validPatient({ fullName: "مريض غير مسند", phone: "01099998888" }));
+    repository.doctorSearchPatientIds.add(assigned.id);
+
+    const forbiddenPhoneLookup = await api().get("/api/patients?q=01099998888").set(auth("doctor-expanded"));
+    const assignedPhoneLookup = await api().get("/api/patients?q=01011112222").set(auth("doctor-expanded"));
+    const allowedNameLookup = await api().get("/api/patients?q=مريض مسند").set(auth("doctor-expanded"));
+
+    expect(forbiddenPhoneLookup.status).toBe(200);
+    expect(forbiddenPhoneLookup.body.data.total).toBe(0);
+    expect(assignedPhoneLookup.body.data.total).toBe(0);
+    expect(allowedNameLookup.body.data.items).toHaveLength(1);
+    expect(allowedNameLookup.body.data.items[0]).toMatchObject({ id: assigned.id, fullName: "مريض مسند" });
+    expect(allowedNameLookup.body.data.items[0]).not.toHaveProperty("phone");
+  });
+
+  it("denies Doctor identity creation and mutation even when administrative permissions are added accidentally", async () => {
+    const patient = (await create(validPatient({ fullName: "مريض تعديل", phone: "01033334444" }))).body.data.patient;
+    repository.doctorSearchPatientIds.add(patient.id);
+
+    const duplicate = await create(validPatient({
+      fullName: "مريض آخر",
+      phone: "01033334444",
+      allowPossibleDuplicate: true,
+      idempotencyKey: "doctor-expanded-duplicate",
+    }), "doctor-expanded");
+    const updated = await api().patch(`/api/patients/${patient.id}`).set(auth("doctor-expanded")).send({ fullName: "مريض تعديل آمن" });
+
+    expect(duplicate.status).toBe(403);
+    expect(duplicate.body.error.code).toBe("AUTH_FORBIDDEN");
+    expect(updated.status).toBe(403);
+    expect(updated.body.error.code).toBe("AUTH_FORBIDDEN");
+  });
+
+  it("preserves authorized Patient identity work for a mixed Doctor and Reception account", async () => {
+    repository.clinicalAccess = false;
+    const created = await create(validPatient({
+      fullName: "مريض دور مركب",
+      phone: "01077778888",
+      idempotencyKey: "doctor-reception-create",
+    }), "doctor-reception-expanded");
+    const updated = await api().patch(`/api/patients/${created.body.data.patient.id}`)
+      .set(auth("doctor-reception-expanded"))
+      .send({ fullName: "مريض دور مركب معدل" });
+
+    expect(created.status).toBe(201);
+    expect(created.body.data.patient.phone).toBe("01077778888");
+    expect(updated.status).toBe(200);
+    expect(updated.body.data).toMatchObject({ fullName: "مريض دور مركب معدل", phone: "01077778888" });
+  });
+
+  it("keeps mixed Doctor and Reception clinical reads Doctor-scoped while preserving the Reception profile", async () => {
+    const patient = (await create(validPatient({ fullName: "مريض دور سريري مركب", phone: "01088889999" }))).body.data.patient;
+    await api().post(`/api/patients/${patient.id}/dental-chart/events`).set(auth()).send({ toothNumber: 8, eventType: "FINDING", condition: "CARIES", surfaces: [] });
+    repository.clinicalAccess = false;
+
+    const profile = await api().get(`/api/patients/${patient.id}`).set(auth("doctor-reception-expanded"));
+    const medical = await api().get(`/api/patients/${patient.id}/medical-safety`).set(auth("doctor-reception-expanded"));
+    const intakes = await api().get(`/api/patients/${patient.id}/health-intakes`).set(auth("doctor-reception-expanded"));
+    const chart = await api().get(`/api/patients/${patient.id}/dental-chart`).set(auth("doctor-reception-expanded"));
+    const history = await api().get(`/api/patients/${patient.id}/history`).set(auth("doctor-reception-expanded"));
+
+    expect(profile.status).toBe(200);
+    expect(profile.body.data.phone).toBe("01088889999");
+    expect(medical.status).toBe(403);
+    expect(medical.body.error.code).toBe("PATIENT_CLINICAL_ACCESS_FORBIDDEN");
+    expect(intakes.status).toBe(403);
+    expect(intakes.body.error.code).toBe("PATIENT_CLINICAL_ACCESS_FORBIDDEN");
+    expect(chart.status).toBe(403);
+    expect(chart.body.error.code).toBe("PATIENT_CLINICAL_ACCESS_FORBIDDEN");
+    expect(history.status).toBe(200);
+    expect(history.body.data.items.map((item: { type: string }) => item.type)).toEqual(["PATIENT_CREATED"]);
+  });
+
+  it("rejects a Doctor mutation outside the assigned clinical relationship", async () => {
+    const patient = (await create(validPatient({ fullName: "مريض غير مسند", phone: "01055556666" }))).body.data.patient;
+    repository.clinicalAccess = false;
+
+    const response = await api().patch(`/api/patients/${patient.id}`).set(auth("doctor-expanded")).send({ fullName: "تعديل غير مسموح" });
+
+    expect(response.status).toBe(403);
+    expect(response.body.error.code).toBe("AUTH_FORBIDDEN");
   });
 
   it("registers a patient without issuing an official clinic file", async () => {
@@ -487,8 +652,14 @@ describe("Patient core API", () => {
   it("denies a Doctor direct clinical access when the patient is not assigned in an allowed branch", async () => {
     const patient = (await create()).body.data.patient;
     repository.clinicalAccess = false;
-    expect((await api().get(`/api/patients/${patient.id}/medical-safety`).set(auth("doctor"))).status).toBe(403);
-    expect((await api().get(`/api/patients/${patient.id}/dental-chart`).set(auth("doctor"))).status).toBe(403);
+    const deniedMedical = await api().get(`/api/patients/${patient.id}/medical-safety`).set(auth("doctor"));
+    const missingMedical = await api().get("/api/patients/99999999-9999-4999-8999-999999999999/medical-safety").set(auth("doctor"));
+    const deniedChart = await api().get(`/api/patients/${patient.id}/dental-chart`).set(auth("doctor"));
+    const missingChart = await api().get("/api/patients/99999999-9999-4999-8999-999999999999/dental-chart").set(auth("doctor"));
+    expect(deniedMedical.status).toBe(404);
+    expect(deniedMedical.body.error).toEqual(missingMedical.body.error);
+    expect(deniedChart.status).toBe(404);
+    expect(deniedChart.body.error).toEqual(missingChart.body.error);
   });
 
   it("filters clinical audit events out of the Call Center patient history projection", async () => {
@@ -497,6 +668,19 @@ describe("Patient core API", () => {
     const response = await api().get(`/api/patients/${patient.id}/history`).set(auth("call-center"));
     expect(response.status).toBe(200);
     expect(response.body.data.items.map((item: { type: string }) => item.type)).toEqual(["PATIENT_CREATED"]);
+  });
+
+  it("filters contact-bearing administrative audit events out of Doctor history", async () => {
+    const patient = (await create()).body.data.patient;
+    await api().patch(`/api/patients/${patient.id}`).set(auth()).send({ phone: "01099999999", address: "Synthetic changed address" });
+    await api().post(`/api/patients/${patient.id}/dental-chart/events`).set(auth()).send({ toothNumber: 8, eventType: "FINDING", condition: "CARIES", surfaces: [] });
+
+    const response = await api().get(`/api/patients/${patient.id}/history`).set(auth("doctor"));
+
+    expect(response.status).toBe(200);
+    expect(response.body.data.items.map((item: { type: string }) => item.type)).toEqual(["DENTAL_CHART_EVENT_ADDED"]);
+    expect(JSON.stringify(response.body.data)).not.toContain("01099999999");
+    expect(JSON.stringify(response.body.data)).not.toContain("Synthetic changed address");
   });
 
   it("returns paginated frontend-friendly administrative history", async () => {

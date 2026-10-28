@@ -25,7 +25,9 @@ export interface PatientRepository {
   deactivationBlockers(clinicId: string, patientId: string, now: Date): Promise<{ inProgressVisits: number; futureAppointments: number; activeTreatmentPlans: number; financialBalance: string; openFollowUps: number }>;
   create(clinicId: string, actorUserId: string, input: PatientWriteFields): Promise<Patient>;
   search(clinicId: string, criteria: PatientSearchCriteria): Promise<PatientPage>;
+  searchForDoctor(clinicId: string, userId: string, branchIds: string[], criteria: PatientSearchCriteria): Promise<PatientPage>;
   findById(clinicId: string, patientId: string): Promise<Patient | null>;
+  findByIdForDoctor(clinicId: string, userId: string, patientId: string, branchIds: string[]): Promise<Patient | null>;
   update(clinicId: string, patientId: string, actorUserId: string, input: PatientUpdateFields): Promise<Patient | null>;
   setActiveState(
     clinicId: string,

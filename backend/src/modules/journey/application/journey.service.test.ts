@@ -104,6 +104,86 @@ function contextWith(permissions: string[], roles: AuthContext["roles"] = ["OWNE
 }
 
 describe("JourneyService clinic operations rules", () => {
+  it("omits patient contact data from an assigned Doctor appointment worklist", async () => {
+    const context = contextWith(["visits.view"], ["DOCTOR"]);
+    const doctorId = randomUUID();
+    const repository: any = {
+      clinicTimezone: vi.fn().mockResolvedValue("Africa/Cairo"),
+      doctorIdForUser: vi.fn().mockResolvedValue(doctorId),
+      confirmationLeadHours: vi.fn().mockResolvedValue(24),
+      listAppointments: vi.fn().mockResolvedValue([{
+        id: randomUUID(),
+        branchId: context.branches[0].id,
+        patientId: randomUUID(),
+        patientName: "Synthetic Patient",
+        fileNumber: "CD-000001",
+        phone: "01000000000",
+        doctorId,
+        doctorName: "Synthetic Doctor",
+        plannedStartAt: "2026-10-14T11:00:00.000Z",
+        journeyState: "WAITING",
+        outcome: null,
+        communicationStatus: "NOT_CONTACTED",
+        communicationNote: "Private contact note",
+        lastContactResult: "CONTACTED",
+        lastContactAt: "2026-10-14T09:00:00.000Z",
+        lastContactActor: "Synthetic Caller",
+        lastContactNote: "Private call note",
+        nextRetryAt: "2026-10-15T09:00:00.000Z",
+        contactAttemptCount: 2,
+        failedContactAttemptCount: 0,
+      }]),
+    };
+    const service = new JourneyService(repository as never, {} as never, () => new Date("2026-10-14T10:00:00.000Z"));
+
+    const result = await service.listAppointments(context, { date: "2026-10-14" });
+
+    expect(result.items).toHaveLength(1);
+    expect(result.items[0]).toMatchObject({ patientName: "Synthetic Patient", fileNumber: "CD-000001", doctorId });
+    for (const field of [
+      "phone",
+      "communicationStatus",
+      "communicationNote",
+      "lastContactResult",
+      "lastContactAt",
+      "lastContactActor",
+      "lastContactNote",
+      "nextRetryAt",
+      "contactAttemptCount",
+      "failedContactAttemptCount",
+      "confirmationLeadHours",
+      "confirmationDueAt",
+      "confirmationQueueBucket",
+    ]) expect(result.items[0]).not.toHaveProperty(field);
+  });
+
+  it("omits patient contact data from the Doctor orthodontic case directory", async () => {
+    const context = contextWith(["visits.view"], ["DOCTOR"]);
+    const doctorId = randomUUID();
+    const repository: any = {
+      doctorIdForUser: vi.fn().mockResolvedValue(doctorId),
+      orthodonticCasesForDoctor: vi.fn().mockResolvedValue([{
+        case_id: randomUUID(),
+        appointment_id: randomUUID(),
+        patient_id: randomUUID(),
+        patient_name: "Synthetic Orthodontic Patient",
+        file_number: "CD-000002",
+        phone: "01111111111",
+        clinical_stage: "ALIGNMENT",
+        status: "ACTIVE",
+        actual_start_date: "2026-10-01",
+        next_appointment_at: null,
+        last_follow_up_at: null,
+      }]),
+    };
+    const service = new JourneyService(repository as never, {} as never);
+
+    const result = await service.orthodonticFiles(context, { scope: "all" });
+
+    expect(result.items[0]).toMatchObject({ patientName: "Synthetic Orthodontic Patient", fileNumber: "CD-000002" });
+    expect(result.items[0]).not.toHaveProperty("phone");
+  });
+
   it("uses the clinic confirmation lead time and keeps future appointments outside the actionable queue", async () => {
     const context = contextWith(["appointments.view"], ["CALL_CENTER"]);
     const base = { id: randomUUID(), branchId: context.branches[0].id, doctorId: randomUUID(), doctorName: "Doctor Fixture", journeyState: "NOT_STARTED", outcome: null, communicationStatus: "NOT_CONTACTED", failedContactAttemptCount: 0, quotedAmount: "750.00", quotedAt: new Date(), quoteSource: "SERVICE_CATALOG_REFERENCE" };

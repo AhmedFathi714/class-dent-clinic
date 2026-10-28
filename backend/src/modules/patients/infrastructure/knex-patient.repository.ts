@@ -1,6 +1,6 @@
 import type { Knex } from "knex";
 import { db } from "../../../shared/database/knex";
-import { doctorCanAccessCurrentPatient } from "../../../shared/authorization/doctor-patient-access";
+import { doctorCanAccessCurrentPatient, scopePatientQueryToCurrentDoctor } from "../../../shared/authorization/doctor-patient-access";
 import type { PatientRepository } from "../contracts/patient.repository";
 import { patientHasBranchRelationship } from "../../../shared/authorization/patient-branch-access";
 import type {
@@ -318,21 +318,33 @@ export class KnexPatientRepository implements PatientRepository {
   }
 
   async search(clinicId: string, criteria: PatientSearchCriteria): Promise<PatientPage> {
-    const base = this.knex<PatientRow>("patients").where("clinic_id", clinicId);
-    if (criteria.status) base.andWhere("status", criteria.status);
+    const base = this.knex<PatientRow>("patients as patient").where("patient.clinic_id", clinicId);
+    return this.searchPage(base, criteria, true);
+  }
+
+  async searchForDoctor(clinicId: string, userId: string, branchIds: string[], criteria: PatientSearchCriteria): Promise<PatientPage> {
+    const base = this.knex<PatientRow>("patients as patient").where("patient.clinic_id", clinicId);
+    await scopePatientQueryToCurrentDoctor(this.knex, base, clinicId, userId, branchIds);
+    return this.searchPage(base, criteria, false);
+  }
+
+  private async searchPage(base: Knex.QueryBuilder<PatientRow, PatientRow[]>, criteria: PatientSearchCriteria, includePhone: boolean): Promise<PatientPage> {
+    if (criteria.status) base.andWhere("patient.status", criteria.status);
     if (criteria.query) {
       const like = `%${criteria.query}%`;
       const phoneLike = `%${criteria.normalizedPhoneQuery ?? criteria.query}%`;
       base.andWhere((builder) => builder
-        .whereILike("full_name", like)
-        .orWhereILike("file_number", like)
-        .orWhere("normalized_phone", "like", phoneLike));
+        .whereILike("patient.full_name", like)
+        .orWhereILike("patient.file_number", like)
+        .modify((phoneQuery) => {
+          if (includePhone) phoneQuery.orWhere("patient.normalized_phone", "like", phoneLike);
+        }));
     }
 
-    const countQuery = base.clone().clearSelect().clearOrder().count<{ count: string }[]>({ count: "id" }).first();
+    const countQuery = base.clone().clearSelect().clearOrder().count<{ count: string }[]>({ count: "patient.id" }).first();
     const rowsQuery = base.clone()
-      .select("*")
-      .orderBy("created_at", "desc")
+      .select("patient.*")
+      .orderBy("patient.created_at", "desc")
       .offset((criteria.page - 1) * criteria.limit)
       .limit(criteria.limit);
     const [countRow, rows] = await Promise.all([countQuery, rowsQuery]);
@@ -348,6 +360,16 @@ export class KnexPatientRepository implements PatientRepository {
 
   async findById(clinicId: string, patientId: string): Promise<Patient | null> {
     const row = await this.knex<PatientRow>("patients").where({ clinic_id: clinicId, id: patientId }).first();
+    return row ? toPatient(row) : null;
+  }
+
+  async findByIdForDoctor(clinicId: string, userId: string, patientId: string, branchIds: string[]): Promise<Patient | null> {
+    const query = this.knex<PatientRow>("patients as patient")
+      .select("patient.*")
+      .where("patient.clinic_id", clinicId)
+      .andWhere("patient.id", patientId);
+    await scopePatientQueryToCurrentDoctor(this.knex, query, clinicId, userId, branchIds);
+    const row = await query.first();
     return row ? toPatient(row) : null;
   }
 
