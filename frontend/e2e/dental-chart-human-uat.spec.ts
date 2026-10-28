@@ -117,6 +117,7 @@ test('separates condition, active plan and performed work without duplicate fina
   await expect(reloadedChart.getByText(findingNote)).toBeVisible()
   await expect(reloadedChart.getByText(planDescription)).toBeVisible()
   await reloadedChart.getByText('تسجيل إجراء تم اليوم', { exact: true }).click()
+  await reloadedChart.locator(`[data-service-id="${service.id}"]`).click()
   const actualCharge = reloadedChart.getByLabel('السعر الفعلي').last()
   if (!await actualCharge.inputValue()) await actualCharge.fill('350')
   await page.getByRole('button', { name: 'حفظ المسودة', exact: true }).click()

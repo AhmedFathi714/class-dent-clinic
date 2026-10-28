@@ -6,6 +6,20 @@ const SURFACE_RELEVANT_CONDITIONS = new Set<DentalChartEvent['condition']>(['CAR
 
 export const EMPTY_FINDING_DRAFT = { condition: '' as const, surfaces: [] as DentalSurface[], notes: '' }
 
+export function createContextualPerformedServiceDraft(toothNumbers: number[], clientLineId: string) {
+  return {
+    clientLineId,
+    serviceId: '',
+    serviceName: '',
+    actualCharge: '',
+    priceSource: 'MANUAL' as const,
+    toothNumbers: [...toothNumbers],
+    surfaces: [],
+    note: null,
+    zeroChargeReason: null,
+  }
+}
+
 export function isToothSpecificService(category?: string) {
   return TOOTH_SPECIFIC_SERVICE_CATEGORIES.has(category ?? '')
 }

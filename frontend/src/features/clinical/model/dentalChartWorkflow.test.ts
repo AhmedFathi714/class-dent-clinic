@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { clinicalSurfaces, conditionSupportsSurfaces, EMPTY_FINDING_DRAFT, isToothSpecificService } from './dentalChartWorkflow'
+import { clinicalSurfaces, conditionSupportsSurfaces, createContextualPerformedServiceDraft, EMPTY_FINDING_DRAFT, isToothSpecificService } from './dentalChartWorkflow'
 
 describe('dental chart workflow rules', () => {
   it('does not assume a blank tooth is healthy', () => {
@@ -17,5 +17,21 @@ describe('dental chart workflow rules', () => {
     expect(isToothSpecificService('GENERAL')).toBe(false)
     expect(isToothSpecificService('ORTHODONTICS')).toBe(false)
     expect(isToothSpecificService('RESTORATIVE')).toBe(true)
+  })
+
+  it('keeps tooth context without inventing a performed service or price', () => {
+    const draft = createContextualPerformedServiceDraft([16], 'line-1')
+
+    expect(draft).toEqual({
+      clientLineId: 'line-1',
+      serviceId: '',
+      serviceName: '',
+      actualCharge: '',
+      priceSource: 'MANUAL',
+      toothNumbers: [16],
+      surfaces: [],
+      note: null,
+      zeroChargeReason: null,
+    })
   })
 })
