@@ -190,12 +190,42 @@ describe.skipIf(!enabled)("Patient Journey V1 PostgreSQL integration", () => {
   it("creates idempotently and prevents concurrent Doctor overlap", async () => {
     const input = { branchId, patientId, doctorId, startsLocal: "2026-10-12T16:00", durationMinutes: 30, source: "RECEPTION", purpose: "GENERAL_FOLLOW_UP", idempotencyKey: `appointment-${patientId}` };
     appointment = await journey.createAppointment(ctx(ownerId, ownerPermissions), input);
+    const storedRequestIdentity = await db("appointments")
+      .select("request_canonical_version", "request_fingerprint")
+      .where({ clinic_id: clinicId, id: appointment.id })
+      .first();
+    expect(storedRequestIdentity).toMatchObject({ request_canonical_version: 1 });
+    expect(storedRequestIdentity.request_fingerprint).toMatch(/^[a-f0-9]{64}$/);
+    await expect(db("appointments").where({ id: appointment.id }).update({ request_fingerprint: null }))
+      .rejects.toMatchObject({ constraint: "appointments_request_identity_pair_check" });
+    const historyAfterCreate = await db("appointment_history").where({ clinic_id: clinicId, appointment_id: appointment.id }).count<{ count: string }>("* as count").first();
+    const auditAfterCreate = await db("audit_logs").where({ clinic_id: clinicId, entity_id: appointment.id, action: "APPOINTMENT_CREATED" }).count<{ count: string }>("* as count").first();
     const [authorizationAppointment] = await db("appointments").insert({ clinic_id: clinicId, branch_id: branchId, patient_id: patientId, doctor_id: doctorId, planned_start_at: "2098-01-01T10:00:00.000Z", planned_end_at: "2098-01-01T10:10:00.000Z", planned_duration_minutes: 10, source: "RECEPTION", purpose: "GENERAL_FOLLOW_UP", journey_state: "NOT_STARTED", idempotency_key: randomUUID(), created_by: receptionUserId }).returning("id");
     await patientService.saveMedicalSafety(ctx(doctorUserId, doctorPermissions, ["DOCTOR"]), patientId, { expectedVersion: 0, allergies: "No known allergies", questionnaire: {} });
     await db("appointments").where({ id: authorizationAppointment.id }).delete();
     expect(appointment.durationMinutes).toBe(10);
     expect((await journey.patientJourney(ctx(ownerId, ["patients.view"]), patientId)).bookingContext).toMatchObject({ classification: "NEW", lastCompletedVisit: null });
     expect((await journey.createAppointment(ctx(ownerId, ownerPermissions), input))?.id).toBe(appointment.id);
+    expect(await db("appointment_history").where({ clinic_id: clinicId, appointment_id: appointment.id }).count<{ count: string }>("* as count").first()).toEqual(historyAfterCreate);
+    expect(await db("audit_logs").where({ clinic_id: clinicId, entity_id: appointment.id, action: "APPOINTMENT_CREATED" }).count<{ count: string }>("* as count").first()).toEqual(auditAfterCreate);
+    expect(await db("appointment_communications").where({ clinic_id: clinicId, appointment_id: appointment.id })).toHaveLength(0);
+    await expect(journey.createAppointment(ctx(ownerId, ownerPermissions), { ...input, patientAgreed: true })).rejects.toMatchObject({ code: "IDEMPOTENCY_KEY_REUSED", statusCode: 409 });
+    await expect(journey.createAppointment(ctx(ownerId, ownerPermissions), { ...input, followUpTaskId: randomUUID() })).rejects.toMatchObject({ code: "IDEMPOTENCY_KEY_REUSED", statusCode: 409 });
+    await expect(journey.createAppointment(ctx(ownerId, ownerPermissions), { ...input, waitlistRequestId: randomUUID() })).rejects.toMatchObject({ code: "IDEMPOTENCY_KEY_REUSED", statusCode: 409 });
+    await expect(journey.createAppointment(ctx(ownerId, ownerPermissions), { ...input, slotExceptionId: randomUUID() })).rejects.toMatchObject({ code: "IDEMPOTENCY_KEY_REUSED", statusCode: 409 });
+    await expect(journey.createAppointment({ ...ctx(ownerId, ownerPermissions), branches: [] }, input)).rejects.toMatchObject({ code: "AUTH_FORBIDDEN", statusCode: 403 });
+    await expect(journey.createAppointment(ctx(ownerId, ownerPermissions), { ...input, patientId: randomUUID() })).rejects.toMatchObject({ code: "IDEMPOTENCY_KEY_REUSED", statusCode: 409 });
+    await expect(journey.createAppointment(ctx(ownerId, ownerPermissions), { ...input, doctorId: randomUUID() })).rejects.toMatchObject({ code: "IDEMPOTENCY_KEY_REUSED", statusCode: 409 });
+    await expect(journey.createAppointment(ctx(ownerId, ownerPermissions), { ...input, startsLocal: "2026-10-12T16:20" })).rejects.toMatchObject({ code: "IDEMPOTENCY_KEY_REUSED", statusCode: 409 });
+    await expect(journey.createAppointment(ctx(ownerId, ownerPermissions), { ...input, purpose: "DENTAL_EXAM" })).rejects.toMatchObject({ code: "IDEMPOTENCY_KEY_REUSED", statusCode: 409 });
+    await expect(journey.createAppointment(ctx(ownerId, ownerPermissions), { ...input, serviceId })).rejects.toMatchObject({ code: "IDEMPOTENCY_KEY_REUSED", statusCode: 409 });
+    await expect(journey.createAppointment(ctx(ownerId, ownerPermissions), { ...input, source: "CALL_CENTER" })).rejects.toMatchObject({ code: "IDEMPOTENCY_KEY_REUSED", statusCode: 409 });
+    await db("appointments").where({ id: appointment.id }).update({ planned_duration_minutes: 15, planned_end_at: new Date(appointment.plannedStartAt.getTime() + 15 * 60_000) });
+    await expect(journey.createAppointment(ctx(ownerId, ownerPermissions), input)).rejects.toMatchObject({ code: "IDEMPOTENCY_KEY_REUSED", statusCode: 409 });
+    await db("appointments").where({ id: appointment.id }).update({ planned_duration_minutes: 10, planned_end_at: new Date(appointment.plannedStartAt.getTime() + 10 * 60_000) });
+    expect(await db("appointment_history").where({ clinic_id: clinicId, appointment_id: appointment.id }).count<{ count: string }>("* as count").first()).toEqual(historyAfterCreate);
+    expect(await db("audit_logs").where({ clinic_id: clinicId, entity_id: appointment.id, action: "APPOINTMENT_CREATED" }).count<{ count: string }>("* as count").first()).toEqual(auditAfterCreate);
+    expect(await db("appointment_communications").where({ clinic_id: clinicId, appointment_id: appointment.id })).toHaveLength(0);
     const concurrentRetryInput = { ...input, startsLocal: "2026-10-12T16:10", idempotencyKey: `appointment-concurrent-${patientId}` };
     const concurrentRetries = await Promise.all([
       journey.createAppointment(ctx(ownerId, ownerPermissions), concurrentRetryInput),
@@ -203,6 +233,19 @@ describe.skipIf(!enabled)("Patient Journey V1 PostgreSQL integration", () => {
     ]);
     expect(concurrentRetries[0].id).toBe(concurrentRetries[1].id);
     expect(await db("appointments").where({ clinic_id: clinicId, idempotency_key: concurrentRetryInput.idempotencyKey }).count<{count:string}>("* as count").first()).toMatchObject({ count: "1" });
+    const changedIntentKey = `appointment-concurrent-changed-${patientId}`;
+    const changedIntentRace = await Promise.allSettled([
+      journey.createAppointment(ctx(ownerId, ownerPermissions), { ...input, startsLocal: "2026-10-12T16:40", idempotencyKey: changedIntentKey }),
+      journey.createAppointment(ctx(ownerId, ownerPermissions), { ...input, startsLocal: "2026-10-12T16:50", idempotencyKey: changedIntentKey }),
+    ]);
+    expect(changedIntentRace.filter((result) => result.status === "fulfilled")).toHaveLength(1);
+    expect(changedIntentRace.filter((result) => result.status === "rejected")).toHaveLength(1);
+    expect(changedIntentRace.find((result) => result.status === "rejected")).toMatchObject({ reason: { code: "IDEMPOTENCY_KEY_REUSED", statusCode: 409 } });
+    expect(await db("appointments").where({ clinic_id: clinicId, idempotency_key: changedIntentKey }).count<{count:string}>("* as count").first()).toMatchObject({ count: "1" });
+    const changedIntentWinner = await db("appointments").where({ clinic_id: clinicId, idempotency_key: changedIntentKey }).first();
+    await db("appointment_history").where({ appointment_id: changedIntentWinner.id }).delete();
+    await db("audit_logs").where({ entity_id: changedIntentWinner.id }).delete();
+    await db("appointments").where({ id: changedIntentWinner.id }).delete();
     const secondPatient = randomUUID(); await db("patients").insert({ id: secondPatient, clinic_id: clinicId, file_number: `J-${randomUUID().slice(0, 8)}`, full_name: "Overlap Fixture", phone: "01000000002", normalized_phone: "201000000002", status: "ACTIVE", created_by: ownerId, updated_by: ownerId });
     const concurrent = { ...input, startsLocal: "2026-10-12T16:20", patientId: secondPatient };
     const outcomes = await Promise.allSettled([
@@ -214,6 +257,223 @@ describe.skipIf(!enabled)("Patient Journey V1 PostgreSQL integration", () => {
     const created = outcomes.find((result): result is PromiseFulfilledResult<any> => result.status === "fulfilled")?.value;
     if (created) { await db("appointment_history").where({ appointment_id: created.id }).delete(); await db("appointments").where({ id: created.id }).delete(); }
     await db("patients").where({ id: secondPatient }).delete();
+  });
+
+  it("fails closed for every legacy appointment key while preserving authorized reads and history", async () => {
+    const owner = ctx(ownerId, ownerPermissions, ["OWNER"]);
+    const legacyPatientId = (await patientService.create(owner, { fullName: "Legacy Idempotency Fixture", phone: "01000000311" })).patient.id;
+    const insertLegacy = async (suffix: string, minute: number, purpose = "GENERAL_FOLLOW_UP") => {
+      const startsAt = new Date(Date.UTC(2027, 0, 1, 10, minute));
+      const [row] = await db("appointments").insert({
+        clinic_id: clinicId,
+        branch_id: branchId,
+        patient_id: legacyPatientId,
+        doctor_id: doctorId,
+        planned_start_at: startsAt,
+        planned_end_at: new Date(startsAt.getTime() + 10 * 60_000),
+        planned_duration_minutes: 10,
+        source: "RECEPTION",
+        purpose,
+        idempotency_key: `legacy-appointment-${suffix}-${legacyPatientId}`,
+        created_by: ownerId,
+      }).returning("*");
+      return {
+        row,
+        input: {
+          branchId,
+          patientId: legacyPatientId,
+          doctorId,
+          startsLocal: `2027-01-01T12:${String(minute).padStart(2, "0")}`,
+          source: "RECEPTION",
+          purpose,
+          idempotencyKey: row.idempotency_key,
+        },
+      };
+    };
+
+    const confirmed = await insertLegacy("confirmed", 0);
+    await db("appointment_communications").insert({
+      clinic_id: clinicId,
+      appointment_id: confirmed.row.id,
+      status: "CONFIRMED_BY_PATIENT",
+      note: "Synthetic historical confirmation",
+      updated_by: ownerId,
+    });
+    const plain = await insertLegacy("plain", 10);
+    const linkedFollowUp = await insertLegacy("follow-up", 20);
+    await db("follow_up_tasks").insert({
+      clinic_id: clinicId,
+      branch_id: branchId,
+      patient_id: legacyPatientId,
+      source_appointment_id: linkedFollowUp.row.id,
+      linked_appointment_id: linkedFollowUp.row.id,
+      preferred_doctor_id: doctorId,
+      assigned_employee_id: callCenterEmployeeId,
+      specialization: "PROSTHODONTICS_OTHER",
+      booking_purpose: "GENERAL_FOLLOW_UP",
+      request_source: "RECEPTION_REQUEST",
+      reason_type: "RECEPTION_REQUEST",
+      due_date: "2027-01-01",
+      reason: "Synthetic historical follow-up",
+      suggested_duration_minutes: 10,
+      status: "COMPLETED",
+      created_by: ownerId,
+      completed_by: ownerId,
+      completed_at: new Date("2026-12-31T10:00:00.000Z"),
+    });
+    const waitlisted = await insertLegacy("waitlist", 30);
+    await db("appointment_waitlist_requests").insert({
+      clinic_id: clinicId,
+      branch_id: branchId,
+      patient_id: legacyPatientId,
+      purpose: "GENERAL_FOLLOW_UP",
+      duration_minutes: 10,
+      required_doctor_id: doctorId,
+      desired_from: "2027-01-01",
+      desired_to: "2027-01-01",
+      status: "BOOKED",
+      booked_appointment_id: waitlisted.row.id,
+      idempotency_key: randomUUID(),
+      created_by: ownerId,
+      closed_by: ownerId,
+      closed_at: new Date("2026-12-31T10:00:00.000Z"),
+    });
+    const exception = await insertLegacy("slot-exception", 40, "TREATMENT_SESSION");
+    const [plan] = await db("treatment_plans").insert({ clinic_id: clinicId, patient_id: legacyPatientId, doctor_id: doctorId, created_by: doctorUserId }).returning("*");
+    const [planItem] = await db("treatment_plan_items").insert({ clinic_id: clinicId, treatment_plan_id: plan.id, sequence: 1, service_id: serviceId, description: "Synthetic legacy treatment request", execution_status: "IN_PROGRESS" }).returning("*");
+    const [treatmentRequest] = await db("follow_up_tasks").insert({
+      clinic_id: clinicId,
+      branch_id: branchId,
+      patient_id: legacyPatientId,
+      source_appointment_id: exception.row.id,
+      linked_appointment_id: exception.row.id,
+      preferred_doctor_id: doctorId,
+      treatment_plan_item_id: planItem.id,
+      treatment_plan_version: plan.version,
+      assigned_employee_id: callCenterEmployeeId,
+      specialization: "PROSTHODONTICS_OTHER",
+      booking_purpose: "TREATMENT_SESSION",
+      request_source: "DOCTOR_RECOMMENDATION",
+      due_date: "2027-01-01",
+      reason: "Synthetic historical treatment request",
+      suggested_duration_minutes: 40,
+      status: "COMPLETED",
+      created_by: doctorUserId,
+      completed_by: ownerId,
+      completed_at: new Date("2026-12-31T10:00:00.000Z"),
+    }).returning("*");
+    await db("appointments").where({ id: exception.row.id }).update({ treatment_request_id: treatmentRequest.id });
+    await db("treatment_slot_exceptions").insert({
+      clinic_id: clinicId,
+      follow_up_task_id: treatmentRequest.id,
+      branch_id: branchId,
+      patient_id: legacyPatientId,
+      doctor_id: doctorId,
+      plan_item_id: planItem.id,
+      plan_version: plan.version,
+      original_duration: 40,
+      proposed_duration: 10,
+      approved_duration: 10,
+      starts_at: exception.row.planned_start_at,
+      status: "BOOKED",
+      decision_method: "DOCTOR_ACCOUNT",
+      requested_by: ownerId,
+      decided_by: doctorUserId,
+      decided_at: new Date("2026-12-31T10:00:00.000Z"),
+      appointment_id: exception.row.id,
+      idempotency_key: randomUUID(),
+    });
+
+    const before = {
+      appointments: await db("appointments").whereIn("id", [confirmed.row.id, plain.row.id, linkedFollowUp.row.id, waitlisted.row.id, exception.row.id]).count<{ count: string }>("* as count").first(),
+      communications: await db("appointment_communications").whereIn("appointment_id", [confirmed.row.id, plain.row.id, linkedFollowUp.row.id, waitlisted.row.id, exception.row.id]).count<{ count: string }>("* as count").first(),
+      history: await db("appointment_history").whereIn("appointment_id", [confirmed.row.id, plain.row.id, linkedFollowUp.row.id, waitlisted.row.id, exception.row.id]).count<{ count: string }>("* as count").first(),
+      audit: await db("audit_logs").whereIn("entity_id", [confirmed.row.id, plain.row.id, linkedFollowUp.row.id, waitlisted.row.id, exception.row.id]).count<{ count: string }>("* as count").first(),
+    };
+    const legacyApi = express();
+    legacyApi.use(express.json());
+    legacyApi.use("/api", createJourneyRouter({ authenticateRequest: async () => ({ context: owner, sessionId: randomUUID() }) }, journey));
+    legacyApi.use(errorMiddleware);
+
+    await request(legacyApi)
+      .post("/api/appointments")
+      .set("Authorization", "Bearer synthetic-owner-token")
+      .send(confirmed.input)
+      .expect(409)
+      .expect((response) => expect(response.body.error.code).toBe("IDEMPOTENCY_KEY_REUSED"));
+    for (const legacy of [plain, linkedFollowUp, waitlisted, exception]) {
+      await expect(journey.createAppointment(owner, legacy.input)).rejects.toMatchObject({ code: "IDEMPOTENCY_KEY_REUSED", statusCode: 409 });
+    }
+    await expect(journey.createAppointment(owner, { ...plain.input, doctorId: randomUUID() })).rejects.toMatchObject({ code: "IDEMPOTENCY_KEY_REUSED", statusCode: 409 });
+    await expect(journey.createAppointment(owner, { ...plain.input, startsLocal: "2027-01-01T13:00" })).rejects.toMatchObject({ code: "IDEMPOTENCY_KEY_REUSED", statusCode: 409 });
+    await expect(journey.createAppointment({ ...owner, permissions: [] }, plain.input)).rejects.toMatchObject({ code: "AUTH_FORBIDDEN", statusCode: 403 });
+    await expect(journey.createAppointment({ ...owner, branches: [] }, plain.input)).rejects.toMatchObject({ code: "AUTH_FORBIDDEN", statusCode: 403 });
+
+    const authorizedList = await request(legacyApi)
+      .get("/api/appointments?date=2027-01-01")
+      .set("Authorization", "Bearer synthetic-owner-token")
+      .expect(200);
+    expect(authorizedList.body.data.items.map((item: { id: string }) => item.id)).toEqual(expect.arrayContaining([confirmed.row.id, plain.row.id, linkedFollowUp.row.id, waitlisted.row.id, exception.row.id]));
+    expect(await db("appointments").whereIn("id", [confirmed.row.id, plain.row.id, linkedFollowUp.row.id, waitlisted.row.id, exception.row.id]).count<{ count: string }>("* as count").first()).toEqual(before.appointments);
+    expect(await db("appointment_communications").whereIn("appointment_id", [confirmed.row.id, plain.row.id, linkedFollowUp.row.id, waitlisted.row.id, exception.row.id]).count<{ count: string }>("* as count").first()).toEqual(before.communications);
+    expect(await db("appointment_history").whereIn("appointment_id", [confirmed.row.id, plain.row.id, linkedFollowUp.row.id, waitlisted.row.id, exception.row.id]).count<{ count: string }>("* as count").first()).toEqual(before.history);
+    expect(await db("audit_logs").whereIn("entity_id", [confirmed.row.id, plain.row.id, linkedFollowUp.row.id, waitlisted.row.id, exception.row.id]).count<{ count: string }>("* as count").first()).toEqual(before.audit);
+    for (const legacy of [confirmed, plain, linkedFollowUp, waitlisted, exception]) {
+      expect(await db("appointments").where({ id: legacy.row.id }).first()).toMatchObject({ request_canonical_version: null, request_fingerprint: null });
+    }
+  });
+
+  it("keeps the original slot after a failed reschedule and atomically moves a successful one", async () => {
+    const movingPatient = (await patientService.create(ctx(ownerId, ownerPermissions), { fullName: "Atomic Reschedule Patient", phone: "01000000301" })).patient;
+    const blockerPatient = (await patientService.create(ctx(ownerId, ownerPermissions), { fullName: "Atomic Reschedule Blocker", phone: "01000000302" })).patient;
+    const original = await journey.createAppointment(ctx(ownerId, ownerPermissions), {
+      branchId, patientId: movingPatient.id, doctorId, startsLocal: "2026-10-12T17:00",
+      source: "RECEPTION", purpose: "GENERAL_FOLLOW_UP", idempotencyKey: `reschedule-origin-${movingPatient.id}`,
+    });
+    const blocker = await journey.createAppointment(ctx(ownerId, ownerPermissions), {
+      branchId, patientId: blockerPatient.id, doctorId, startsLocal: "2026-10-12T17:10",
+      source: "RECEPTION", purpose: "GENERAL_FOLLOW_UP", idempotencyKey: `reschedule-blocker-${blockerPatient.id}`,
+    });
+    const historyBeforeFailure = await db("appointment_history").where({ appointment_id: original.id }).count<{ count: string }>("* as count").first();
+
+    await expect(journey.reschedule(ctx(ownerId, ownerPermissions), original.id, {
+      expectedVersion: original.version, branchId, doctorId, startsLocal: "2026-10-12T17:10", reason: "Synthetic conflict",
+    })).rejects.toMatchObject({ code: "APPOINTMENT_TIME_CONFLICT", statusCode: 409 });
+    expect(await db("appointments").where({ id: original.id }).first()).toMatchObject({
+      planned_start_at: new Date("2026-10-12T14:00:00.000Z"),
+      planned_end_at: new Date("2026-10-12T14:10:00.000Z"),
+      version: original.version,
+    });
+    expect(await db("appointment_history").where({ appointment_id: original.id }).count<{ count: string }>("* as count").first()).toEqual(historyBeforeFailure);
+
+    await journey.cancel(ctx(ownerId, ownerPermissions), blocker.id, { expectedVersion: blocker.version, reason: "Release synthetic target slot" });
+    const moved = await journey.reschedule(ctx(ownerId, ownerPermissions), original.id, {
+      expectedVersion: original.version, branchId, doctorId, startsLocal: "2026-10-12T17:10", reason: "Patient requested another time",
+    });
+    expect(moved).toMatchObject({ version: original.version + 1, plannedStartAt: new Date("2026-10-12T14:10:00.000Z") });
+    const replacement = await journey.createAppointment(ctx(ownerId, ownerPermissions), {
+      branchId, patientId: blockerPatient.id, doctorId, startsLocal: "2026-10-12T17:00",
+      source: "RECEPTION", purpose: "GENERAL_FOLLOW_UP", idempotencyKey: `reschedule-released-${blockerPatient.id}`,
+    });
+    expect(replacement.plannedStartAt).toEqual(new Date("2026-10-12T14:00:00.000Z"));
+    await expect(journey.createAppointment(ctx(ownerId, ownerPermissions), {
+      branchId, patientId: blockerPatient.id, doctorId, startsLocal: "2026-10-12T17:10",
+      source: "RECEPTION", purpose: "GENERAL_FOLLOW_UP", idempotencyKey: `reschedule-reserved-${blockerPatient.id}`,
+    })).rejects.toMatchObject({ code: "APPOINTMENT_TIME_CONFLICT", statusCode: 409 });
+
+    const racing = await journey.createAppointment(ctx(ownerId, ownerPermissions), {
+      branchId, patientId: movingPatient.id, doctorId, startsLocal: "2026-10-12T17:20",
+      source: "RECEPTION", purpose: "GENERAL_FOLLOW_UP", idempotencyKey: `cancel-reschedule-race-${movingPatient.id}`,
+    });
+    const historyBeforeRace = Number((await db("appointment_history").where({ appointment_id: racing.id }).count<{ count: string }>("* as count").first())?.count ?? 0);
+    const race = await Promise.allSettled([
+      journey.cancel(ctx(ownerId, ownerPermissions), racing.id, { expectedVersion: racing.version, reason: "Synthetic concurrent cancellation" }),
+      journey.reschedule(ctx(ownerId, ownerPermissions), racing.id, { expectedVersion: racing.version, branchId, doctorId, startsLocal: "2026-10-12T17:30", reason: "Synthetic concurrent reschedule" }),
+    ]);
+    expect(race.filter((result) => result.status === "fulfilled")).toHaveLength(1);
+    expect(race.filter((result) => result.status === "rejected")).toHaveLength(1);
+    expect(race.find((result) => result.status === "rejected")).toMatchObject({ reason: { code: "APPOINTMENT_VERSION_CONFLICT", statusCode: 409 } });
+    expect(Number((await db("appointment_history").where({ appointment_id: racing.id }).count<{ count: string }>("* as count").first())?.count ?? 0)).toBe(historyBeforeRace + 1);
   });
 
   it("allows multiple waiting patients but transactionally permits only one active consultation per Doctor", async () => {

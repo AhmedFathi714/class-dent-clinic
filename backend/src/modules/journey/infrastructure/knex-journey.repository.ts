@@ -410,7 +410,18 @@ export class KnexJourneyRepository {
       .first("employees.id"));
   }
 
-  async appointmentByIdempotency(clinicId: string, key: string) { const row = await this.appointmentBase().where({ "appointments.clinic_id": clinicId, "appointments.idempotency_key": key }).first(); return row ? this.mapAppointment(row) : null; }
+  async appointmentByIdempotency(clinicId: string, key: string) {
+    const row = await this.appointmentBase()
+      .where({ "appointments.clinic_id": clinicId, "appointments.idempotency_key": key })
+      .first();
+    return row
+      ? {
+          appointment: this.mapAppointment(row),
+          requestCanonicalVersion: row.request_canonical_version == null ? null : Number(row.request_canonical_version),
+          requestFingerprint: row.request_fingerprint ?? null,
+        }
+      : null;
+  }
   async appointment(clinicId: string, id: string) { const row = await this.appointmentBase().where({ "appointments.clinic_id": clinicId, "appointments.id": id }).first(); return row ? this.mapAppointment(row) : null; }
   async listAppointments(clinicId: string, start: Date, end: Date, filters: { doctorId?: string; patientId?: string; journeyStates?: string[] }) {
     const query = this.appointmentBase().where("appointments.clinic_id", clinicId).andWhere("planned_start_at", ">=", start).andWhere("planned_start_at", "<", end);

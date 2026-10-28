@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { AppError } from "../../../shared/errors/appError";
 import { calendarDate } from "../../../shared/time/calendar-date";
 import { financialCommandFingerprint } from "../../../shared/financial-command-identity";
@@ -41,6 +41,7 @@ const INSIDE_CLINIC_STATES = [
   "READY_TO_RETURN_TO_DOCTOR",
   "READY_FOR_CHECKOUT",
 ] as const;
+const APPOINTMENT_REQUEST_CANONICAL_VERSION = 1;
 
 export class JourneyService {
   constructor(
@@ -474,23 +475,8 @@ export class JourneyService {
     const serviceId = input.serviceId
       ? this.uuid(input.serviceId, "serviceId")
       : null;
-    const quotedService = serviceId
-      ? await this.repository.serviceForBooking(context.clinic.id, serviceId)
-      : null;
-    if (serviceId && !quotedService) throw this.notFound("SERVICE_NOT_FOUND");
     const timezone = await this.timezone(context.clinic.id);
     const start = this.toUtc(startsLocal, timezone);
-    const retryProjection = (appointment: NonNullable<Awaited<ReturnType<KnexJourneyRepository["appointmentByIdempotency"]>>>) => {
-      if (appointment.patientId !== patientId || appointment.doctorId !== doctorId || appointment.branchId !== branchId || appointment.purpose !== purpose
-        || new Date(appointment.plannedStartAt).getTime() !== start.getTime() || appointment.quotedServiceId !== serviceId || appointment.source !== source)
-        throw this.conflict("IDEMPOTENCY_KEY_REUSED");
-      return this.appointmentProjection(context, appointment);
-    };
-    const existingRetry = await this.repository.appointmentByIdempotency(context.clinic.id, this.idempotency(input.idempotencyKey));
-    if (existingRetry) {
-      return retryProjection(existingRetry);
-    }
-    const duration = await this.bookingDuration(context, purpose, input, doctorId, branchId, patientId);
     const key = this.idempotency(input.idempotencyKey);
     const followUpTaskId = input.followUpTaskId
       ? this.uuid(input.followUpTaskId, "followUpTaskId")
@@ -499,6 +485,51 @@ export class JourneyService {
       ? this.uuid(input.waitlistRequestId, "waitlistRequestId")
       : null;
     const patientAgreed = input.patientAgreed === true;
+    const slotExceptionId = input.slotExceptionId
+      ? this.uuid(input.slotExceptionId, "slotExceptionId")
+      : null;
+    type ReplayRecord = NonNullable<Awaited<ReturnType<KnexJourneyRepository["appointmentByIdempotency"]>>>;
+    const requestFingerprint = (duration: number) => this.appointmentRequestFingerprint({
+      clinicId: context.clinic.id,
+      branchId,
+      patientId,
+      doctorId,
+      start,
+      duration,
+      source,
+      purpose,
+      serviceId,
+      followUpTaskId,
+      waitlistRequestId,
+      patientAgreed,
+      slotExceptionId,
+    });
+    const retryProjection = (record: ReplayRecord) => {
+      const appointment = record.appointment;
+      if (appointment.patientId !== patientId || appointment.doctorId !== doctorId || appointment.branchId !== branchId || appointment.purpose !== purpose
+        || new Date(appointment.plannedStartAt).getTime() !== start.getTime() || appointment.quotedServiceId !== serviceId || appointment.source !== source)
+        throw this.conflict("IDEMPOTENCY_KEY_REUSED");
+      if (record.requestFingerprint !== null) {
+        if (record.requestCanonicalVersion !== APPOINTMENT_REQUEST_CANONICAL_VERSION
+          || record.requestFingerprint !== requestFingerprint(Number(appointment.durationMinutes)))
+          throw this.conflict("IDEMPOTENCY_KEY_REUSED");
+      } else {
+        // Historical rows do not contain enough command intent to prove that a
+        // retry is identical, even when their persisted Appointment fields match.
+        throw this.conflict("IDEMPOTENCY_KEY_REUSED");
+      }
+      return this.appointmentProjection(context, appointment);
+    };
+    const existingRetry = await this.repository.appointmentByIdempotency(context.clinic.id, key);
+    if (existingRetry) {
+      return retryProjection(existingRetry);
+    }
+    const quotedService = serviceId
+      ? await this.repository.serviceForBooking(context.clinic.id, serviceId)
+      : null;
+    if (serviceId && !quotedService) throw this.notFound("SERVICE_NOT_FOUND");
+    const duration = await this.bookingDuration(context, purpose, input, doctorId, branchId, patientId);
+    const fingerprint = requestFingerprint(duration);
     const end = new Date(start.getTime() + duration * 60_000);
     const localDate = startsLocal.slice(0, 10);
     const existing = await this.repository.appointmentByIdempotency(
@@ -618,6 +649,8 @@ export class JourneyService {
           source,
           purpose,
           idempotency_key: key,
+          request_canonical_version: APPOINTMENT_REQUEST_CANONICAL_VERSION,
+          request_fingerprint: fingerprint,
           ...(purpose === "TREATMENT_SESSION" ? { treatment_request_id: followUpTaskId } : {}),
           created_by: context.user.id,
           ...(quotedService
@@ -3901,6 +3934,40 @@ export class JourneyService {
     )
       throw this.invalid("idempotencyKey");
     return value.trim();
+  }
+  private appointmentRequestFingerprint(input: {
+    clinicId: string;
+    branchId: string;
+    patientId: string;
+    doctorId: string;
+    start: Date;
+    duration: number;
+    source: AppointmentSource;
+    purpose: AppointmentPurpose;
+    serviceId: string | null;
+    followUpTaskId: string | null;
+    waitlistRequestId: string | null;
+    patientAgreed: boolean;
+    slotExceptionId: string | null;
+  }) {
+    return createHash("sha256")
+      .update(JSON.stringify([
+        APPOINTMENT_REQUEST_CANONICAL_VERSION,
+        input.clinicId,
+        input.branchId,
+        input.patientId,
+        input.doctorId,
+        input.start.toISOString(),
+        input.duration,
+        input.source,
+        input.purpose,
+        input.serviceId,
+        input.followUpTaskId,
+        input.waitlistRequestId,
+        input.patientAgreed,
+        input.slotExceptionId,
+      ]), "utf8")
+      .digest("hex");
   }
   private method(value: unknown) {
     return this.oneOf(value, PAYMENT_METHODS, "method") as PaymentMethod;
