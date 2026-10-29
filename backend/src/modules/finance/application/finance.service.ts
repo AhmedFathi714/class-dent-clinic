@@ -29,6 +29,8 @@ import { financialCommandFingerprint } from "../../../shared/financial-command-i
 const UUID =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
+type RecoverableOperation = "PAYMENT" | "PREPAYMENT" | "CREDIT_APPLICATION";
+
 export class FinanceService {
   constructor(
     private readonly repository: KnexFinanceRepository,
@@ -176,29 +178,7 @@ export class FinanceService {
 
   async postPayment(context: AuthContext, input: Record<string, unknown>) {
     this.require(context, "payments.create");
-    const patientId = this.uuid(input.patientId, "patientId");
-    const branchId = this.branch(context, input.branchId);
-    const amount = this.positiveMoney(input.amount);
-    const method = this.method(input.method);
-    const key = this.idempotency(input.idempotencyKey);
-    const externalReference = this.optionalText(input.externalReference, 180);
-    const visitId = input.visitId ? this.uuid(input.visitId, "visitId") : null;
-    const requested = this.allocations(input.allocations).map((allocation) => ({
-      chargeId: allocation.chargeId,
-      amount: this.positiveMoney(allocation.amount),
-    }));
-    const commandFingerprint = financialCommandFingerprint("PAYMENT", {
-      clinicId: context.clinic.id,
-      patientId,
-      branchId,
-      visitId,
-      currency: "EGP",
-      amount,
-      method,
-      externalReference,
-      allocationMode: requested.length ? "EXPLICIT" : "AUTO",
-      allocations: requested,
-    });
+    const { patientId, branchId, amount, method, key, externalReference, visitId, requested, commandFingerprint } = this.paymentCommand(context, input);
     return this.repository.transaction(async (repo) => {
       await this.assertPatientBranchAccess(repo, context, patientId);
       if (requested.length) {
@@ -289,23 +269,7 @@ export class FinanceService {
     input: Record<string, unknown>,
   ) {
     this.require(context, "patient_credits.create");
-    const patientId = this.uuid(input.patientId, "patientId"),
-      branchId = this.branch(context, input.branchId),
-      amount = this.positiveMoney(input.amount),
-      method = this.method(input.method),
-      key = this.idempotency(input.idempotencyKey),
-      externalReference = this.optionalText(input.externalReference, 180),
-      note = this.optionalText(input.note ?? input.administrativeNote, 1000);
-    const commandFingerprint = financialCommandFingerprint("PREPAYMENT", {
-      clinicId: context.clinic.id,
-      patientId,
-      branchId,
-      currency: "EGP",
-      amount,
-      method,
-      externalReference,
-      administrativeNote: note,
-    });
+    const { patientId, branchId, amount, method, key, externalReference, note, commandFingerprint } = this.prepaymentCommand(context, input);
     return this.repository.transaction(async (repo) => {
       await this.assertPatientBranchAccess(repo, context, patientId);
       const replay = await this.resolveIdempotentCommand(repo, context.clinic.id, "PREPAYMENT", key, commandFingerprint, () => repo.creditByKey(context.clinic.id, key));
@@ -336,23 +300,9 @@ export class FinanceService {
 
   async applyPrepayment(context: AuthContext, input: Record<string, unknown>) {
     this.require(context, "patient_credits.apply");
-    const patientId = this.uuid(input.patientId, "patientId"),
-      branchId = this.branch(context, input.branchId),
-      amount = this.positiveMoney(input.amount),
-      key = this.idempotency(input.idempotencyKey),
-      sources = this.creditSources(input.sources).map((source) => ({ creditId: source.creditId, amount: this.positiveMoney(source.amount) })).sort((left, right) => left.creditId.localeCompare(right.creditId)),
-      chargesRequested = this.allocations(input.allocations).map((allocation) => ({ chargeId: allocation.chargeId, amount: this.positiveMoney(allocation.amount) })).sort((left, right) => left.chargeId.localeCompare(right.chargeId));
+    const { patientId, branchId, amount, key, sources, chargesRequested, commandFingerprint } = this.creditApplicationCommand(context, input);
     if (!sources.length || !chargesRequested.length)
       throw this.invalid("allocations");
-    const commandFingerprint = financialCommandFingerprint("CREDIT_APPLICATION", {
-      clinicId: context.clinic.id,
-      patientId,
-      branchId,
-      currency: "EGP",
-      amount,
-      sources,
-      allocations: chargesRequested,
-    });
     return this.repository.transaction(async (repo) => {
       await this.assertPatientBranchAccess(repo, context, patientId);
       const authorizedCredits = await repo.patientCreditIds(context.clinic.id, patientId, sources.map((source) => source.creditId));
@@ -443,6 +393,54 @@ export class FinanceService {
         details,
       );
     });
+  }
+
+  async verifyCommandOutcome(
+    context: AuthContext,
+    input: Record<string, unknown>,
+  ) {
+    this.requireAny(context, ["patient_accounts.view", "payments.view"]);
+    const operationType = this.oneOf(
+      input.operationType,
+      ["PAYMENT", "PREPAYMENT", "CREDIT_APPLICATION"] as const,
+      "operationType",
+    );
+    if (!input.command || typeof input.command !== "object" || Array.isArray(input.command))
+      throw this.invalid("command");
+    const command = input.command as Record<string, unknown>;
+    const normalized = this.recoverableCommand(context, operationType, command);
+    this.require(context, normalized.permission);
+
+    await this.assertPatientBranchAccess(this.repository, context, normalized.patientId);
+    const [storedCommand, result] = await Promise.all([
+      this.repository.idempotencyCommand(context.clinic.id, operationType, normalized.key),
+      this.recoverableResult(context.clinic.id, operationType, normalized.key),
+    ]);
+    if (!storedCommand && !result)
+      return { status: "UNKNOWN" as const, operationType };
+    if (!storedCommand || !result)
+      throw this.conflict("IDEMPOTENCY_KEY_REUSE");
+    this.assertCommandFingerprint(storedCommand, normalized.commandFingerprint);
+    this.assertReplayBinding(result, {
+      patient_id: normalized.patientId,
+      branch_id: normalized.branchId,
+    });
+    const account = await this.repository.patientAccount(
+      context.clinic.id,
+      normalized.patientId,
+      context.branches.map((branch) => branch.id),
+    );
+    if (!account) throw this.notFound("PATIENT_NOT_FOUND");
+    return {
+      status: "RECORDED" as const,
+      operationType,
+      result: {
+        id: result.id,
+        referenceNumber: result.reference_number,
+        amount: money(result.amount),
+      },
+      account,
+    };
   }
 
   async refundUnusedPrepayment(
@@ -1564,6 +1562,116 @@ export class FinanceService {
   }
   private method(value: unknown) {
     return this.oneOf(value, PAYMENT_METHODS, "method");
+  }
+  private paymentCommand(context: AuthContext, input: Record<string, unknown>) {
+    const patientId = this.uuid(input.patientId, "patientId");
+    const branchId = this.branch(context, input.branchId);
+    const amount = this.positiveMoney(input.amount);
+    const method = this.method(input.method);
+    const key = this.idempotency(input.idempotencyKey);
+    const externalReference = this.optionalText(input.externalReference, 180);
+    const visitId = input.visitId ? this.uuid(input.visitId, "visitId") : null;
+    const requested = this.allocations(input.allocations).map((allocation) => ({
+      chargeId: allocation.chargeId,
+      amount: this.positiveMoney(allocation.amount),
+    }));
+    return {
+      patientId,
+      branchId,
+      amount,
+      method,
+      key,
+      externalReference,
+      visitId,
+      requested,
+      commandFingerprint: financialCommandFingerprint("PAYMENT", {
+        clinicId: context.clinic.id,
+        patientId,
+        branchId,
+        visitId,
+        currency: "EGP",
+        amount,
+        method,
+        externalReference,
+        allocationMode: requested.length ? "EXPLICIT" : "AUTO",
+        allocations: requested,
+      }),
+    };
+  }
+  private prepaymentCommand(context: AuthContext, input: Record<string, unknown>) {
+    const patientId = this.uuid(input.patientId, "patientId");
+    const branchId = this.branch(context, input.branchId);
+    const amount = this.positiveMoney(input.amount);
+    const method = this.method(input.method);
+    const key = this.idempotency(input.idempotencyKey);
+    const externalReference = this.optionalText(input.externalReference, 180);
+    const note = this.optionalText(input.note ?? input.administrativeNote, 1000);
+    return {
+      patientId,
+      branchId,
+      amount,
+      method,
+      key,
+      externalReference,
+      note,
+      commandFingerprint: financialCommandFingerprint("PREPAYMENT", {
+        clinicId: context.clinic.id,
+        patientId,
+        branchId,
+        currency: "EGP",
+        amount,
+        method,
+        externalReference,
+        administrativeNote: note,
+      }),
+    };
+  }
+  private creditApplicationCommand(context: AuthContext, input: Record<string, unknown>) {
+    const patientId = this.uuid(input.patientId, "patientId");
+    const branchId = this.branch(context, input.branchId);
+    const amount = this.positiveMoney(input.amount);
+    const key = this.idempotency(input.idempotencyKey);
+    const sources = this.creditSources(input.sources)
+      .map((source) => ({ creditId: source.creditId, amount: this.positiveMoney(source.amount) }))
+      .sort((left, right) => left.creditId.localeCompare(right.creditId));
+    const chargesRequested = this.allocations(input.allocations)
+      .map((allocation) => ({ chargeId: allocation.chargeId, amount: this.positiveMoney(allocation.amount) }))
+      .sort((left, right) => left.chargeId.localeCompare(right.chargeId));
+    return {
+      patientId,
+      branchId,
+      amount,
+      key,
+      sources,
+      chargesRequested,
+      commandFingerprint: financialCommandFingerprint("CREDIT_APPLICATION", {
+        clinicId: context.clinic.id,
+        patientId,
+        branchId,
+        currency: "EGP",
+        amount,
+        sources,
+        allocations: chargesRequested,
+      }),
+    };
+  }
+  private recoverableCommand(
+    context: AuthContext,
+    operationType: RecoverableOperation,
+    input: Record<string, unknown>,
+  ) {
+    if (operationType === "PAYMENT")
+      return { ...this.paymentCommand(context, input), permission: "payments.create" };
+    if (operationType === "PREPAYMENT")
+      return { ...this.prepaymentCommand(context, input), permission: "patient_credits.create" };
+    return { ...this.creditApplicationCommand(context, input), permission: "patient_credits.apply" };
+  }
+  private recoverableResult(clinicId: string, operationType: RecoverableOperation, key: string) {
+    if (operationType === "PAYMENT")
+      return this.repository.paymentByKey(clinicId, key);
+    if (operationType === "PREPAYMENT")
+      return this.repository.creditByKey(clinicId, key);
+    return this.repository.creditApplicationByKey(clinicId, key);
   }
   private async assertPatientBranchAccess(
     repository: KnexFinanceRepository,

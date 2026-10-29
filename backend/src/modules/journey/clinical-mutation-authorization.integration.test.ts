@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { db } from "../../shared/database/knex";
 import { errorMiddleware } from "../../shared/middleware/error.middleware";
 import type { AuthContext } from "../auth/auth.types";
@@ -227,7 +227,7 @@ describe.skipIf(!enabled)("Doctor clinical mutation live authorization", () => {
     await db.destroy();
   });
 
-  beforeEach(async () => {
+  const restoreDoctorAuthorization = async () => {
     staleDoctorContext = {
       ...staleDoctorContext,
       roles: ["DOCTOR"],
@@ -265,7 +265,10 @@ describe.skipIf(!enabled)("Doctor clinical mutation live authorization", () => {
       ])
       .onConflict(["employee_id", "branch_id"])
       .ignore();
-  });
+  };
+
+  beforeEach(restoreDoctorAuthorization);
+  afterEach(restoreDoctorAuthorization);
 
   it("denies a known Branch B Visit mutation after live branch revocation without writes", async () => {
     const authorized = await createDraftVisit(branchBId);

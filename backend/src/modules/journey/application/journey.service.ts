@@ -2984,8 +2984,54 @@ export class JourneyService {
       );
       const reason = this.requiredText(input.reason, 1000);
       const key = this.idempotency(input.idempotencyKey);
-      const existing = await repo.cashMovementByKey(context.clinic.id, key);
-      if (existing) return existing;
+      const fingerprint = financialCommandFingerprint("CASH_MOVEMENT", {
+        clinicId: context.clinic.id,
+        branchId,
+        currency: "EGP",
+        amount,
+        direction,
+        reason,
+      });
+      const [existing, existingCommand] = await Promise.all([
+        repo.cashMovementByKey(context.clinic.id, key),
+        repo.idempotencyCommand(context.clinic.id, "CASH_MOVEMENT", key),
+      ]);
+      if (existing || existingCommand) {
+        if (
+          !existing ||
+          !existingCommand ||
+          Number(existingCommand.canonical_version) !== 1 ||
+          existingCommand.request_fingerprint !== fingerprint ||
+          existing.branch_id !== branchId ||
+          this.money(existing.amount) !== amount ||
+          existing.direction !== direction ||
+          existing.reason !== reason
+        )
+          throw this.conflict("IDEMPOTENCY_KEY_REUSE");
+        return existing;
+      }
+      const claim = await repo.claimIdempotencyCommand(
+        context.clinic.id,
+        "CASH_MOVEMENT",
+        key,
+        fingerprint,
+      );
+      if (
+        Number(claim.row?.canonical_version) !== 1 ||
+        claim.row?.request_fingerprint !== fingerprint
+      )
+        throw this.conflict("IDEMPOTENCY_KEY_REUSE");
+      if (!claim.created) {
+        const replay = await repo.cashMovementByKey(context.clinic.id, key);
+        if (
+          !replay ||
+          replay.branch_id !== branchId ||
+          this.money(replay.amount) !== amount ||
+          replay.direction !== direction ||
+          replay.reason !== reason
+        ) throw this.conflict("IDEMPOTENCY_KEY_REUSE");
+        return replay;
+      }
       await this.assertFinanceDayOpen(repo, context.clinic.id, branchId);
       const referenceNumber = await repo.nextFinanceReference(
         context.clinic.id,

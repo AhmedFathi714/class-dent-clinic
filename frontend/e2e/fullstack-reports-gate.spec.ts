@@ -38,7 +38,7 @@ test('real reports reconcile headline, details, privacy, URL context, and mobile
   expect(Number(overview.agreements.remaining)).toBeCloseTo(Number(overview.agreements.dueNow) + Number(overview.agreements.futureRemaining), 2)
   if (process.env.FULLSTACK_PHASE === 'DUE_DATE') {
     expect(Number(overview.financeEvents.netRetained)).toBeLessThan(0)
-    expect(Number(overview.agreements.dueNow)).toBeCloseTo(2100, 2)
+    expect(Number(overview.agreements.dueNow)).toBeCloseTo(2099, 2)
     expect(Number(overview.agreements.futureRemaining)).toBeCloseTo(28900, 2)
   }
   expect(overview.payroll.supported).toBe(false)

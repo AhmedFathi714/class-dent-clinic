@@ -11,6 +11,7 @@ import {
   type AuthorizationFreshness,
   type AuthorizationFreshnessEvent,
 } from '../model/authorizationFreshness'
+import { clearPendingFinancialCommands } from '../../finance/model/paymentRecovery'
 
 const AUTHORIZATION_REVALIDATION_INTERVAL_MS = 2_000
 
@@ -52,6 +53,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     if (forceBoundary || scopeChanged) {
       await queryClient.cancelQueries()
       queryClient.removeQueries()
+      clearPendingFinancialCommands(window.sessionStorage)
     }
     const shouldReplaceUser = forceBoundary || activeScope.current === null || scopeChanged
     activeScope.current = nextScope
@@ -63,6 +65,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const clearSession = useCallback(async () => {
     await queryClient.cancelQueries()
     queryClient.removeQueries()
+    clearPendingFinancialCommands(window.sessionStorage)
     activeScope.current = null
     accessTokenRef.current = null
     setAccessToken(null)

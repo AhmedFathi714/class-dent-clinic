@@ -10,6 +10,7 @@ export function createFinanceRouter(auth: RequestAuthenticator, service: Finance
   router.get("/patient-accounts/:patientId", controller.patientAccount);
   router.get("/patient-accounts/:patientId/events", controller.patientAccountEvents);
   router.get("/transactions/search", controller.searchTransactions);
+  router.post("/commands/verify", controller.verifyCommandOutcome);
   router.post("/payments", controller.postPayment);
   router.post("/prepayments", controller.receivePrepayment);
   router.post("/prepayment-applications", controller.applyPrepayment);

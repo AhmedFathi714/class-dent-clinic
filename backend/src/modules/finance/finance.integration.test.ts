@@ -802,6 +802,74 @@ describe.skipIf(!enabled)("Finance V1 PostgreSQL integration", () => {
     expect(await db("finance_idempotency_commands").where({ clinic_id: clinicId, operation_type: "PAYMENT", idempotency_key: failingKey }).count({ count: "*" }).first()).toMatchObject({ count: "0" });
   });
 
+  it("verifies an uncertain payment outcome without creating or changing finance records", async () => {
+    const verificationBranchId = randomUUID();
+    await db("branches").insert({ id: verificationBranchId, clinic_id: clinicId, name: "Synthetic Payment Verification Branch", code: `FIN_VERIFY_${verificationBranchId.slice(0, 8)}`, is_active: true });
+    const fixture = await createChargedPatient(["500.00"], verificationBranchId);
+    const verificationContext = context({ branches: [{ id: verificationBranchId, name: "Synthetic Payment Verification Branch" }] });
+    const command = {
+      patientId: fixture.patientId,
+      branchId: verificationBranchId,
+      amount: "125.00",
+      method: "CARD",
+      externalReference: "VERIFY-001",
+      allocations: [{ chargeId: fixture.charges[0].id, amount: "125.00" }],
+      idempotencyKey: `verify-payment-${fixture.patientId}`,
+    };
+    const before = {
+      payments: Number((await db("payments").where({ clinic_id: clinicId, patient_id: fixture.patientId }).count({ count: "*" }).first())!.count),
+      commands: Number((await db("finance_idempotency_commands").where({ clinic_id: clinicId }).count({ count: "*" }).first())!.count),
+      audits: Number((await db("audit_logs").where({ clinic_id: clinicId }).count({ count: "*" }).first())!.count),
+    };
+
+    await expect(service.verifyCommandOutcome(verificationContext, { operationType: "PAYMENT", command })).resolves.toMatchObject({ status: "UNKNOWN", operationType: "PAYMENT" });
+    expect({
+      payments: Number((await db("payments").where({ clinic_id: clinicId, patient_id: fixture.patientId }).count({ count: "*" }).first())!.count),
+      commands: Number((await db("finance_idempotency_commands").where({ clinic_id: clinicId }).count({ count: "*" }).first())!.count),
+      audits: Number((await db("audit_logs").where({ clinic_id: clinicId }).count({ count: "*" }).first())!.count),
+    }).toEqual(before);
+
+    const payment = await service.postPayment(verificationContext, command);
+    await expect(service.verifyCommandOutcome(verificationContext, { operationType: "PAYMENT", command: { ...command, amount: "125", allocations: [{ chargeId: fixture.charges[0].id, amount: "125.0" }] } })).resolves.toMatchObject({
+      status: "RECORDED",
+      operationType: "PAYMENT",
+      result: { id: payment.id, referenceNumber: payment.reference_number, amount: "125.00" },
+      account: { summary: { remaining: "375.00" } },
+    });
+    await service.postPayment(verificationContext, { patientId: fixture.patientId, branchId: verificationBranchId, amount: "25.00", method: "CARD", allocations: [{ chargeId: fixture.charges[0].id, amount: "25.00" }], idempotencyKey: `verify-concurrent-payment-${fixture.patientId}` });
+    await expect(service.verifyCommandOutcome(verificationContext, { operationType: "PAYMENT", command })).resolves.toMatchObject({ status: "RECORDED", account: { summary: { remaining: "350.00" } } });
+    await expect(service.verifyCommandOutcome(verificationContext, { operationType: "PAYMENT", command: { ...command, amount: "126.00", allocations: [{ chargeId: fixture.charges[0].id, amount: "126.00" }] } })).rejects.toMatchObject({ statusCode: 409, code: "IDEMPOTENCY_KEY_REUSE" });
+    await expect(service.verifyCommandOutcome(context({ branches: [{ id: branchId, name: "Synthetic Finance Branch" }] }), { operationType: "PAYMENT", command })).rejects.toMatchObject({ statusCode: 403 });
+    await expect(service.verifyCommandOutcome(context({ branches: [{ id: verificationBranchId, name: "Synthetic Payment Verification Branch" }], permissions: ["patient_accounts.view"] }), { operationType: "PAYMENT", command })).rejects.toMatchObject({ statusCode: 403, code: "AUTH_FORBIDDEN" });
+
+    const app = express();
+    app.use(express.json());
+    app.use("/api/finance", createFinanceRouter({ authenticateRequest: async () => ({ context: verificationContext, sessionId: randomUUID() }) }, service));
+    app.use(errorMiddleware);
+    await request(app)
+      .post("/api/finance/commands/verify")
+      .set("Authorization", "Bearer synthetic-finance-token")
+      .send({ operationType: "PAYMENT", command })
+      .expect(200)
+      .expect((response) => expect(response.body.data).toMatchObject({ status: "RECORDED", result: { id: payment.id }, account: { summary: { remaining: "350.00" } } }));
+  });
+
+  it("verifies prepayment and credit-application outcomes using their exact authorized intent", async () => {
+    const verificationBranchId = randomUUID();
+    await db("branches").insert({ id: verificationBranchId, clinic_id: clinicId, name: "Synthetic Credit Verification Branch", code: `FIN_CR_VERIFY_${verificationBranchId.slice(0, 8)}`, is_active: true });
+    const fixture = await createChargedPatient(["500.00"], verificationBranchId);
+    const verificationContext = context({ branches: [{ id: verificationBranchId, name: "Synthetic Credit Verification Branch" }] });
+    const prepaymentCommand = { patientId: fixture.patientId, branchId: verificationBranchId, amount: "200.00", method: "CARD", externalReference: "PRE-VERIFY", administrativeNote: "Synthetic verification", idempotencyKey: `verify-prepayment-${fixture.patientId}` };
+    const credit = await service.receivePrepayment(verificationContext, prepaymentCommand);
+    await expect(service.verifyCommandOutcome(verificationContext, { operationType: "PREPAYMENT", command: { ...prepaymentCommand, amount: "200" } })).resolves.toMatchObject({ status: "RECORDED", result: { id: credit.id, amount: "200.00" }, account: { summary: { credit: "200.00" } } });
+    await expect(service.verifyCommandOutcome(verificationContext, { operationType: "PREPAYMENT", command: { ...prepaymentCommand, administrativeNote: "Changed note" } })).rejects.toMatchObject({ statusCode: 409, code: "IDEMPOTENCY_KEY_REUSE" });
+
+    const applicationCommand = { patientId: fixture.patientId, branchId: verificationBranchId, amount: "125.00", sources: [{ creditId: credit.id, amount: "125.00" }], allocations: [{ chargeId: fixture.charges[0].id, amount: "125.00" }], idempotencyKey: `verify-credit-application-${fixture.patientId}` };
+    const application = await service.applyPrepayment(verificationContext, applicationCommand);
+    await expect(service.verifyCommandOutcome(verificationContext, { operationType: "CREDIT_APPLICATION", command: { ...applicationCommand, amount: "125", sources: [{ creditId: credit.id, amount: "125.0" }], allocations: [{ chargeId: fixture.charges[0].id, amount: "125.0" }] } })).resolves.toMatchObject({ status: "RECORDED", result: { id: application.id, amount: "125.00" }, account: { summary: { remaining: "375.00", credit: "75.00" } } });
+    await expect(service.verifyCommandOutcome(context({ branches: [{ id: verificationBranchId, name: "Synthetic Credit Verification Branch" }], permissions: ["patient_accounts.view", "patient_credits.create"] }), { operationType: "CREDIT_APPLICATION", command: applicationCommand })).rejects.toMatchObject({ statusCode: 403, code: "AUTH_FORBIDDEN" });
+  });
+
   it("fails closed for a legacy financial result without canonical request identity", async () => {
     const legacyBranchId = randomUUID();
     await db("branches").insert({ id: legacyBranchId, clinic_id: clinicId, name: "Synthetic Legacy Identity Branch", code: `FIN_LEGACY_ID_${legacyBranchId.slice(0, 8)}`, is_active: true });

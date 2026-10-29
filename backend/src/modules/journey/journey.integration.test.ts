@@ -18,6 +18,7 @@ import { KnexFinanceRepository } from "../finance/infrastructure/knex-finance.re
 import { createFinanceRouter } from "../finance/finance.routes";
 import { createJourneyRouter } from "./journey.routes";
 import { errorMiddleware } from "../../shared/middleware/error.middleware";
+import { centsToMoney, moneyToCents } from "../../shared/money";
 
 const enabled = process.env.RUN_DB_INTEGRATION === "true";
 const { assertSafeTestDatabase } = require("../../../scripts/test-database-guard") as { assertSafeTestDatabase: () => string };
@@ -1452,11 +1453,85 @@ describe.skipIf(!enabled)("Patient Journey V1 PostgreSQL integration", () => {
     const expense = await journey.postExpense(ctx(ownerId, ownerPermissions), expenseInput);
     expect((await journey.postExpense(ctx(ownerId, ownerPermissions), { ...expenseInput, amount: "300" })).id).toBe(expense.id);
     await expect(journey.postExpense(ctx(ownerId, ownerPermissions), { ...expenseInput, amount: "301.00" })).rejects.toMatchObject({ code: "IDEMPOTENCY_KEY_REUSE", statusCode: 409 });
-    await journey.postCashMovement(ctx(ownerId, ownerPermissions), { branchId, amount: "1000.00", direction: "IN", reason: "Opening support", idempotencyKey: `cash-in-${patientId}` });
+    const cashMovementInput = { branchId, amount: "1000.00", direction: "IN", reason: "Opening support", idempotencyKey: `cash-in-${patientId}` };
+    const cashMovement = await journey.postCashMovement(ctx(ownerId, ownerPermissions), cashMovementInput);
+    expect((await journey.postCashMovement(ctx(ownerId, ownerPermissions), { ...cashMovementInput, amount: "1000" })).id).toBe(cashMovement.id);
+    await expect(journey.postCashMovement(ctx(ownerId, ownerPermissions), { ...cashMovementInput, amount: "1001.00" })).rejects.toMatchObject({ code: "IDEMPOTENCY_KEY_REUSE", statusCode: 409 });
+    await expect(journey.postCashMovement(ctx(ownerId, ownerPermissions), { ...cashMovementInput, direction: "OUT" })).rejects.toMatchObject({ code: "IDEMPOTENCY_KEY_REUSE", statusCode: 409 });
+    await expect(journey.postCashMovement(ctx(ownerId, ownerPermissions), { ...cashMovementInput, reason: "Changed intent" })).rejects.toMatchObject({ code: "IDEMPOTENCY_KEY_REUSE", statusCode: 409 });
+    expect(await db("cash_movements").where({ clinic_id: clinicId, idempotency_key: cashMovementInput.idempotencyKey }).count({ count: "*" }).first()).toMatchObject({ count: "1" });
+    expect(await db("finance_idempotency_commands").where({ clinic_id: clinicId, operation_type: "CASH_MOVEMENT", idempotency_key: cashMovementInput.idempotencyKey }).count({ count: "*" }).first()).toMatchObject({ count: "1" });
+    expect(await db("audit_logs").where({ clinic_id: clinicId, action: "CASH_MOVEMENT_POSTED", entity_id: cashMovement.id }).count({ count: "*" }).first()).toMatchObject({ count: "1" });
+    const cashApi = express();
+    cashApi.use(express.json());
+    cashApi.use("/api", createJourneyRouter({ authenticateRequest: async () => ({ context: ctx(ownerId, ownerPermissions), sessionId: randomUUID() }) }, journey));
+    cashApi.use(errorMiddleware);
+    await request(cashApi).post("/api/finance/cash-movements").set("Authorization", "Bearer synthetic-cash-token").send({ ...cashMovementInput, amount: "1000" }).expect(201).expect((response) => expect(response.body.data.id).toBe(cashMovement.id));
+    await request(cashApi).post("/api/finance/cash-movements").set("Authorization", "Bearer synthetic-cash-token").send({ ...cashMovementInput, amount: "1001.00" }).expect(409).expect((response) => expect(response.body.error.code).toBe("IDEMPOTENCY_KEY_REUSE"));
+    const concurrentKey = `cash-concurrent-${patientId}`;
+    const concurrentIdentical = await Promise.all([
+      journey.postCashMovement(ctx(ownerId, ownerPermissions), { branchId, amount: "25.00", direction: "IN", reason: "Concurrent deposit", idempotencyKey: concurrentKey }),
+      journey.postCashMovement(ctx(ownerId, ownerPermissions), { branchId, amount: "25", direction: "IN", reason: "Concurrent deposit", idempotencyKey: concurrentKey }),
+    ]);
+    expect(new Set(concurrentIdentical.map((row) => row.id)).size).toBe(1);
+    expect(await db("cash_movements").where({ clinic_id: clinicId, idempotency_key: concurrentKey }).count({ count: "*" }).first()).toMatchObject({ count: "1" });
+    const changedIntentKey = `cash-concurrent-changed-${patientId}`;
+    const concurrentChanged = await Promise.allSettled([
+      journey.postCashMovement(ctx(ownerId, ownerPermissions), { branchId, amount: "30.00", direction: "IN", reason: "Concurrent changed intent", idempotencyKey: changedIntentKey }),
+      journey.postCashMovement(ctx(ownerId, ownerPermissions), { branchId, amount: "31.00", direction: "IN", reason: "Concurrent changed intent", idempotencyKey: changedIntentKey }),
+    ]);
+    expect(concurrentChanged.filter((result) => result.status === "fulfilled")).toHaveLength(1);
+    expect(concurrentChanged.filter((result) => result.status === "rejected")).toHaveLength(1);
+    expect((concurrentChanged.find((result) => result.status === "rejected") as PromiseRejectedResult).reason).toMatchObject({ code: "IDEMPOTENCY_KEY_REUSE", statusCode: 409 });
+    const changedIntentWinner = (concurrentChanged.find((result) => result.status === "fulfilled") as PromiseFulfilledResult<any>).value;
+    const persistedChangedIntent = await db("cash_movements").where({ clinic_id: clinicId, idempotency_key: changedIntentKey }).first();
+    expect(persistedChangedIntent).toMatchObject({ id: changedIntentWinner.id, amount: changedIntentWinner.amount, direction: "IN" });
+    const legacyKey = `cash-legacy-${patientId}`;
+    await db("cash_movements").insert({ clinic_id: clinicId, branch_id: branchId, amount: "10.00", direction: "IN", reason: "Legacy partial command", reference_number: `CSH-LEGACY-${patientId.slice(0, 8)}`, idempotency_key: legacyKey, created_by: ownerId, occurred_at: now });
+    await expect(journey.postCashMovement(ctx(ownerId, ownerPermissions), { branchId, amount: "10.00", direction: "IN", reason: "Legacy partial command", idempotencyKey: legacyKey })).rejects.toMatchObject({ code: "IDEMPOTENCY_KEY_REUSE", statusCode: 409 });
+    await db("cash_movements").where({ clinic_id: clinicId, idempotency_key: legacyKey }).delete();
+    const inconsistentKey = `cash-inconsistent-${patientId}`;
+    const inconsistentInput = { branchId, amount: "15.00", direction: "IN", reason: "Canonical cash intent", idempotencyKey: inconsistentKey };
+    const inconsistent = await journey.postCashMovement(ctx(ownerId, ownerPermissions), inconsistentInput);
+    await db("cash_movements").where({ id: inconsistent.id }).update({ amount: "16.00" });
+    await expect(journey.postCashMovement(ctx(ownerId, ownerPermissions), inconsistentInput)).rejects.toMatchObject({ code: "IDEMPOTENCY_KEY_REUSE", statusCode: 409 });
+    await db("cash_movements").where({ id: inconsistent.id }).delete();
+    await db("finance_idempotency_commands").where({ clinic_id: clinicId, operation_type: "CASH_MOVEMENT", idempotency_key: inconsistentKey }).delete();
+    const auditFailureKey = `cash-audit-failure-${patientId}`;
+    await db.raw(`CREATE FUNCTION test_fail_cash_movement_audit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'synthetic cash audit failure'; END; $$`);
+    await db.raw(`CREATE TRIGGER test_fail_cash_movement_audit BEFORE INSERT ON audit_logs FOR EACH ROW WHEN (NEW.action = 'CASH_MOVEMENT_POSTED') EXECUTE FUNCTION test_fail_cash_movement_audit()`);
+    try {
+      await expect(journey.postCashMovement(ctx(ownerId, ownerPermissions), { branchId, amount: "12.00", direction: "IN", reason: "Atomic audit failure", idempotencyKey: auditFailureKey })).rejects.toBeTruthy();
+    } finally {
+      await db.raw(`DROP TRIGGER test_fail_cash_movement_audit ON audit_logs`);
+      await db.raw(`DROP FUNCTION test_fail_cash_movement_audit()`);
+    }
+    expect(await db("cash_movements").where({ clinic_id: clinicId, idempotency_key: auditFailureKey }).count({ count: "*" }).first()).toMatchObject({ count: "0" });
+    expect(await db("finance_idempotency_commands").where({ clinic_id: clinicId, operation_type: "CASH_MOVEMENT", idempotency_key: auditFailureKey }).count({ count: "*" }).first()).toMatchObject({ count: "0" });
     await journey.postCashMovement(ctx(ownerId, ownerPermissions), { branchId, amount: "200.00", direction: "OUT", reason: "Owner withdrawal", idempotencyKey: `cash-out-${patientId}` });
     const summary: any = await journey.dailySummary(ctx(ownerId, ownerPermissions), { branchId, date: "2026-10-12" });
-    expect(summary.payments).toBe("950.00"); expect(summary.expenses).toBe("310.00"); expect(summary.expectedPhysicalCash).toBe("1290.00");
-    await journey.closeCashDay(ctx(ownerId, ownerPermissions), { branchId, date: "2026-10-12", actualCountedCash: "1280.00", note: "Fixture variance" });
+    const expectedMovementIn = centsToMoney(moneyToCents("1000.00") + moneyToCents("25.00") + moneyToCents(persistedChangedIntent.amount));
+    const expectedPhysicalCash = centsToMoney(
+      moneyToCents("100.00")
+      + moneyToCents("700.00")
+      + moneyToCents(expectedMovementIn)
+      - moneyToCents("310.00")
+      - moneyToCents("200.00"),
+    );
+    expect(summary).toMatchObject({
+      payments: "950.00",
+      expenses: "310.00",
+      openingCash: "100.00",
+      paymentMethods: { CASH: "700.00" },
+      cashPrepayments: "0.00",
+      cashExpenses: "310.00",
+      cashRefunds: "0.00",
+      cashPaymentReversals: "0.00",
+      cashMovementIn: expectedMovementIn,
+      cashMovementOut: "200.00",
+      expectedPhysicalCash,
+    });
+    await journey.closeCashDay(ctx(ownerId, ownerPermissions), { branchId, date: "2026-10-12", actualCountedCash: "1335.00", note: "Fixture variance" });
     await expect(journey.postExpense(ctx(ownerId, ownerPermissions), { branchId, categoryId: expenseCategoryId, amount: "1.00", method: "CASH", paidTo: "Fixture supplier", description: "Late", idempotencyKey: `late-${patientId}` })).rejects.toMatchObject({ code: "CASH_DAY_CLOSED" });
     await journey.reopenCashDay(ctx(ownerId,ownerPermissions,["OWNER"]),{branchId,date:"2026-10-12",reason:"Correction required"});
     await journey.postExpense(ctx(ownerId,ownerPermissions),{branchId,categoryId:expenseCategoryId,amount:"1.00",method:"CASH",paidTo:"Fixture supplier",description:"After audited reopen",idempotencyKey:`reopen-${patientId}`});
@@ -1478,7 +1553,24 @@ describe.skipIf(!enabled)("Patient Journey V1 PostgreSQL integration", () => {
     await expect(nextDayFinance.postPayment(ctx(ownerId, ownerPermissions), { branchId, patientId, visitId: visit.id, amount: "1.00", method: "CASH", idempotencyKey: `cash-without-cash-day-${patientId}` })).rejects.toMatchObject({ code: "CASH_DAY_NOT_OPEN" });
 
     await nextDay.openCashDay(reception, { branchId, date: "2026-10-13", openingCash: "50.00" });
-    await nextDay.closeCashDay(reception, { branchId, date: "2026-10-13", actualCountedCash: "50.00" });
+    const raceKey = `cash-close-race-${patientId}`;
+    const [closeResult, movementResult] = await Promise.allSettled([
+      nextDay.closeCashDay(reception, { branchId, date: "2026-10-13", actualCountedCash: "50.00" }),
+      nextDay.postCashMovement(ctx(ownerId, ownerPermissions), { branchId, amount: "5.00", direction: "IN", reason: "Cash close race", idempotencyKey: raceKey }),
+    ]);
+    if (closeResult.status === "fulfilled") {
+      expect(movementResult.status).toBe("rejected");
+      expect((movementResult as PromiseRejectedResult).reason).toMatchObject({ code: "CASH_DAY_NOT_OPEN" });
+      expect(await db("cash_movements").where({ clinic_id: clinicId, idempotency_key: raceKey }).count({ count: "*" }).first()).toMatchObject({ count: "0" });
+      expect(await db("finance_idempotency_commands").where({ clinic_id: clinicId, operation_type: "CASH_MOVEMENT", idempotency_key: raceKey }).count({ count: "*" }).first()).toMatchObject({ count: "0" });
+    } else {
+      expect(closeResult.reason).toMatchObject({ code: "CASH_VARIANCE_NOTE_REQUIRED" });
+      expect(movementResult.status).toBe("fulfilled");
+      expect(await db("cash_movements").where({ clinic_id: clinicId, idempotency_key: raceKey }).count({ count: "*" }).first()).toMatchObject({ count: "1" });
+      expect(await db("finance_idempotency_commands").where({ clinic_id: clinicId, operation_type: "CASH_MOVEMENT", idempotency_key: raceKey }).count({ count: "*" }).first()).toMatchObject({ count: "1" });
+      expect((await nextDay.dailySummary(ctx(ownerId, ownerPermissions), { branchId, date: "2026-10-13" })).expectedPhysicalCash).toBe("55.00");
+      await nextDay.closeCashDay(reception, { branchId, date: "2026-10-13", actualCountedCash: "55.00" });
+    }
     await expect(nextDayFinance.postPayment(ctx(ownerId, ownerPermissions), { branchId, patientId, visitId: visit.id, amount: "1.00", method: "CARD", idempotencyKey: `card-after-close-${patientId}` })).rejects.toMatchObject({ code: "CASH_DAY_CLOSED" });
     await expect(nextDay.reopenCashDay(reception, { branchId, date: "2026-10-13", reason: "Not allowed" })).rejects.toMatchObject({ statusCode: 403 });
     await expect(nextDay.reopenCashDay(ctx(ownerId, ownerPermissions, ["OWNER"]), { branchId, date: "2026-10-13" })).rejects.toMatchObject({ code: "JOURNEY_INVALID_INPUT" });

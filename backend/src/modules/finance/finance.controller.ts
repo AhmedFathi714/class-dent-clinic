@@ -10,6 +10,7 @@ export class FinanceController {
   recognizeFixedDateTerms = this.handle((req) => this.service.recognizeFixedDateTerms(this.context(req), this.body(req)));
   patientAccountEvents = this.handle((req) => this.service.patientAccountEvents(this.context(req), String(req.params.patientId), req.query as Record<string, unknown>));
   searchTransactions = this.handle((req) => this.service.searchTransactions(this.context(req), req.query as Record<string,unknown>));
+  verifyCommandOutcome = this.handle((req) => this.service.verifyCommandOutcome(this.context(req), this.body(req)));
   postPayment = this.handle((req) => this.service.postPayment(this.context(req), this.body(req)), 201);
   receivePrepayment = this.handle((req) => this.service.receivePrepayment(this.context(req), this.body(req)), 201);
   applyPrepayment = this.handle((req) => this.service.applyPrepayment(this.context(req), this.body(req)), 201);
