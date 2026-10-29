@@ -266,9 +266,16 @@ describe.skipIf(!enabled)("Finance V1 PostgreSQL integration", () => {
       service.postPayment(context(), { patientId, branchId, amount: "1.00", method: "CASH", idempotencyKey: "finance-payment-vs-close" }),
       journey.closeCashDay(context({ permissions: [...permissions, "cash_day.close"] }), { branchId, date: "2026-10-13", actualCountedCash: "0.00", note: "Synthetic concurrency close" }),
     ]);
-    expect(closeResult.status).toBe("fulfilled");
-    if (paymentResult.status === "rejected") expect(paymentResult.reason).toMatchObject({ code: "CASH_DAY_CLOSED" });
-    else expect(await db("payments").where({ id: paymentResult.value.id, status: "POSTED" }).first()).toBeTruthy();
+    if (closeResult.status === "fulfilled") {
+      expect(paymentResult.status).toBe("rejected");
+      if (paymentResult.status === "rejected") expect(paymentResult.reason).toMatchObject({ code: "CASH_DAY_CLOSED" });
+    } else {
+      expect(closeResult.reason).toMatchObject({ code: "CASH_DAY_VARIANCE" });
+      expect(paymentResult.status).toBe("fulfilled");
+      if (paymentResult.status === "fulfilled") expect(await db("payments").where({ id: paymentResult.value.id, status: "POSTED" }).first()).toBeTruthy();
+      const expected = (await journey.dailySummary(context({ permissions: [...permissions, "cash_day.view"] }), { branchId, date: "2026-10-13" })).expectedPhysicalCash;
+      await journey.closeCashDay(context({ permissions: [...permissions, "cash_day.close"] }), { branchId, date: "2026-10-13", actualCountedCash: expected });
+    }
   });
 
   it("receives wallet prepayment without a file or charge and applies it without new cash", async () => {

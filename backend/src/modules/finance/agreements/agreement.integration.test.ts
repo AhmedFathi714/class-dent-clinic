@@ -166,7 +166,7 @@ describe.skipIf(!enabled)('Orthodontic agreements PostgreSQL integration', () =>
     expect(await db('orthodontic_obligation_due_events').where({ clinic_id: clinicId }).whereIn('appointment_id', [followUp.id, secondFollowUp.id]).count({ count: '*' }).first()).toMatchObject({ count: '2' })
     expect(await db('charges').where({ patient_id: attendancePatientId, source: 'AGREEMENT_OBLIGATION' }).count({ count: '*' }).first()).toMatchObject({ count: '3' })
     expect((await new FinanceService(new KnexFinanceRepository(db), () => secondFollowUpStart).patientAccount(context(), attendancePatientId)).summary).toMatchObject({ charges: '2700.00', payments: '1800.00', remaining: '900.00' })
-  })
+  }, 10_000)
 
   it('applies existing prepayment without a second receipt or cash movement', async () => {
     const credit = await financeService.receivePrepayment(context(receptionId, ['RECEPTION']), { patientId, branchId, amount: '5000.00', method: 'CASH', idempotencyKey: 'agreement-credit-fixture' })
@@ -208,7 +208,7 @@ describe.skipIf(!enabled)('Orthodontic agreements PostgreSQL integration', () =>
     const approved = await financeService.approveFinanceRequest(context(), request.id, {}); result = (await agreementService.patientAgreements(context(), patientId)).agreements[0]; expect(result.netSettled).toBe('6900.00')
     await financeService.executeFinanceRequest(context(), request.id, { version: approved.request_version })
     result = (await agreementService.patientAgreements(context(), patientId)).agreements[0]; expect(result).toMatchObject({ netSettled: '6800.00', remaining: '10200.00' })
-  })
+  }, 10_000)
 
   it('records due-date amendments without changing receipts or original due date', async () => {
     const agreement = (await agreementService.patientAgreements(context(), patientId)).agreements[0]

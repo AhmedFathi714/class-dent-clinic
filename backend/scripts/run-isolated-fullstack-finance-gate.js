@@ -91,7 +91,9 @@ async function main() {
     db = knexFactory({ ...baseConfig, connection: { ...baseConfig.connection, database: databaseName }, pool: { min: 0, max: 4 } })
     await db.migrate.latest(); Object.assign(process.env, baseEnvironment); await db.seed.run()
     const fixture = await seedFixture(db, databaseName)
-    const evidenceRoot = path.resolve(backendRoot, '../.uat-evidence/fin-ui-agreement-001', new Date().toISOString().replaceAll(':', '-'))
+    const evidenceRoot = process.env.FULLSTACK_FINANCE_EVIDENCE_ROOT
+      ? path.resolve(process.env.FULLSTACK_FINANCE_EVIDENCE_ROOT)
+      : path.resolve(backendRoot, '../.uat-evidence/fin-ui-agreement-001', new Date().toISOString().replaceAll(':', '-'))
     fs.mkdirSync(evidenceRoot, { recursive: true })
     const fixtureEnvironment = { ...baseEnvironment, FULLSTACK_BASE_URL: `http://127.0.0.1:${webPort}`, FULLSTACK_FIXTURE: JSON.stringify(fixture), FULLSTACK_AGREEMENT_SCREENSHOT: path.join(evidenceRoot, 'owner-patient-account.png') }
     frontend = start('npm', ['exec', '--', 'vite', '--host', '127.0.0.1', '--port', String(webPort)], { cwd: frontendRoot, env: { ...fixtureEnvironment, VITE_API_PROXY_TARGET: `http://127.0.0.1:${apiPort}` } })

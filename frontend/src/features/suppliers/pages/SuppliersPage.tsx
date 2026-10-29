@@ -1,19 +1,395 @@
-import { useState, type FormEvent, type ReactNode } from 'react'
+import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { FilePlus2, PackageCheck, Plus, Truck, WalletCards } from 'lucide-react'
+import { AlertTriangle, Banknote, FilePlus2, PackageCheck, Plus, RefreshCw, Truck, WalletCards, X } from 'lucide-react'
 import { Link } from 'react-router-dom'
 import { Button } from '../../../shared/components/ui/Button'
 import { Card } from '../../../shared/components/ui/Card'
+import { showSuccess } from '../../../shared/lib/notifications'
 import { useAuth } from '../../auth/hooks/useAuth'
 import { inventoryApi } from '../../inventory/api/inventoryApi'
-import { supplierApi, type Supplier } from '../api/supplierApi'
+import {
+  SupplierApiError,
+  supplierApi,
+  type Supplier,
+  type SupplierLedger,
+  type SupplierPayment,
+} from '../api/supplierApi'
+import {
+  loadPendingSupplierPayment,
+  loadPendingSupplierAction,
+  removePendingSupplierAction,
+  removePendingSupplierPayment,
+  savePendingSupplierAction,
+  savePendingSupplierPayment,
+  type PendingSupplierAction,
+  type PendingSupplierPayment,
+  type SupplierActionKind,
+  type SupplierPaymentMethod,
+  type SupplierPaymentScope,
+} from '../model/supplierFinancialCommand'
 
-const today=()=>new Date().toLocaleDateString('en-CA',{timeZone:'Africa/Cairo'})
-type Dialog='supplier'|'invoice'|'payment'|'goods'|null
-export function SuppliersPage(){const{accessToken,can,currentUser}=useAuth(),qc=useQueryClient();const[selected,setSelected]=useState<Supplier|null>(null),[dialog,setDialog]=useState<Dialog>(null);const suppliers=useQuery({queryKey:['suppliers'],queryFn:()=>supplierApi.list(accessToken!),enabled:Boolean(accessToken)}),ledger=useQuery({queryKey:['supplier-ledger',selected?.id],queryFn:()=>supplierApi.ledger(accessToken!,selected!.id),enabled:Boolean(accessToken&&selected)});const refresh=async()=>{await qc.invalidateQueries({queryKey:['suppliers']});await qc.invalidateQueries({queryKey:['supplier-ledger']});await qc.invalidateQueries({queryKey:['inventory-items']})};return <div className="page-container"><header className="flex flex-wrap items-end justify-between gap-4"><div><p className="mb-2 flex items-center gap-2 text-sm font-semibold text-gold-500"><Truck className="size-4"/>حسابات الموردين</p><h1 className="text-3xl font-bold">الموردون</h1><p className="mt-2 text-sm text-ink-500">Invoice وPayment للحساب المالي، وGoods Receipt للاستلام الفعلي فقط.</p></div>{can('suppliers.manage')&&<Button icon={<Plus className="size-4"/>} onClick={()=>setDialog('supplier')}>مورد جديد</Button>}</header><div className="mt-5 grid gap-5 lg:grid-cols-[1fr_1.25fr]"><Card className="overflow-hidden"><h2 className="border-b border-black/[0.06] p-4 font-bold">قائمة الموردين</h2>{suppliers.data?.map(s=><button key={s.id} onClick={()=>setSelected(s)} className={`block w-full border-b border-black/[0.05] p-4 text-right ${selected?.id===s.id?'bg-gold-50':''}`}><span className="flex justify-between"><b>{s.name}</b><b>{s.balance} ج.م</b></span><small>{s.contactName||s.phone||'لا توجد بيانات تواصل'}</small></button>)}</Card><Card className="overflow-hidden">{selected?<><div className="flex flex-wrap items-center justify-between gap-3 border-b border-black/[0.06] p-4"><div><b>كشف حساب {selected.name}</b><p className="text-xs text-ink-500">الرصيد {selected.balance} ج.م</p></div><div className="flex flex-wrap gap-2">{can('supplier_invoices.create')&&<Button size="sm" variant="secondary" icon={<FilePlus2 className="size-4"/>} onClick={()=>setDialog('invoice')}>فاتورة</Button>}{can('supplier_payments.create')&&<Button size="sm" icon={<WalletCards className="size-4"/>} onClick={()=>setDialog('payment')}>دفعة</Button>}{can('goods_receipts.create')&&<Button size="sm" variant="gold" icon={<PackageCheck className="size-4"/>} onClick={()=>setDialog('goods')}>استلام بضاعة</Button>}</div></div>{ledger.data?.map(row=><div key={row.id} className="flex justify-between border-b border-black/[0.05] p-4"><div><b>{row.type==='INVOICE'?'فاتورة':'دفعة'}</b><p className="text-xs text-ink-500">{row.reference||'بدون مرجع'} · {new Date(row.occurredAt).toLocaleDateString('ar-EG')}</p></div><div>{row.type==='INVOICE'?`+${row.debit}`:`-${row.credit}`} ج.م<p className="text-xs">الرصيد {row.balance}</p></div></div>)}</>:<p className="p-12 text-center text-sm text-ink-500">اختر موردًا.</p>}</Card></div>{dialog==='supplier'&&<SupplierDialog close={()=>setDialog(null)} saved={refresh}/>} {selected&&(dialog==='invoice'||dialog==='payment')&&<LedgerDialog kind={dialog} supplier={selected} close={()=>setDialog(null)} saved={refresh}/>} {selected&&dialog==='goods'&&<GoodsDialog supplier={selected} branchId={currentUser?.branches[0]?.id??''} close={()=>setDialog(null)} saved={refresh}/>}</div>}
-function SupplierDialog({close,saved}:{close:()=>void;saved:()=>Promise<void>}){const{accessToken}=useAuth();const[name,setName]=useState(''),[phone,setPhone]=useState(''),[contact,setContact]=useState('');return <Modal title="مورد جديد" close={close}><Form save={async()=>{await supplierApi.create(accessToken!,{name,phone:phone||undefined,contactName:contact||undefined});await saved();close()}}><Field label="اسم المورد" value={name} set={setName}/><Field label="الهاتف (اختياري)" value={phone} set={setPhone}/><Field label="مسؤول التواصل (اختياري)" value={contact} set={setContact}/></Form></Modal>}
-function LedgerDialog({kind,supplier,close,saved}:{kind:'invoice'|'payment';supplier:Supplier;close:()=>void;saved:()=>Promise<void>}){const{accessToken}=useAuth();const[amount,setAmount]=useState(''),[reference,setReference]=useState(''),[date,setDate]=useState(today()),[method,setMethod]=useState('BANK_TRANSFER');return <Modal title={`${kind==='invoice'?'فاتورة':'دفعة'} · ${supplier.name}`} close={close}><p className="mb-3 rounded-xl bg-cream-100 p-3 text-xs">عملية مالية فقط ولا تغيّر المخزون.</p><Form save={async()=>{if(kind==='invoice')await supplierApi.invoice(accessToken!,supplier.id,{invoiceNumber:reference,invoiceDate:date,amount,idempotencyKey:crypto.randomUUID()});else await supplierApi.payment(accessToken!,supplier.id,{amount,method,reference:reference||undefined,idempotencyKey:crypto.randomUUID()});await saved();close()}}><Field label="المبلغ" type="number" value={amount} set={setAmount}/><Field label={kind==='invoice'?'رقم الفاتورة':'مرجع (اختياري)'} value={reference} set={setReference}/>{kind==='invoice'?<Field label="تاريخ الفاتورة" type="date" value={date} set={setDate}/>:<label className="block text-xs font-bold">وسيلة الدفع<select className="field mt-1.5" value={method} onChange={e=>setMethod(e.target.value)}><option value="CASH">نقدي</option><option value="CARD">بطاقة</option><option value="INSTAPAY">InstaPay</option><option value="BANK_TRANSFER">تحويل بنكي</option><option value="ELECTRONIC_WALLET">محفظة إلكترونية</option></select></label>}</Form></Modal>}
-function GoodsDialog({supplier,branchId,close,saved}:{supplier:Supplier;branchId:string;close:()=>void;saved:()=>Promise<void>}){const{accessToken,can}=useAuth();const items=useQuery({queryKey:['inventory-items'],queryFn:()=>inventoryApi.items(accessToken!),enabled:Boolean(accessToken)});const[itemId,setItem]=useState(''),[itemSearch,setItemSearch]=useState(''),[expected,setExpected]=useState(''),[received,setReceived]=useState(''),[reference,setReference]=useState('');const query=itemSearch.trim().toLocaleLowerCase('ar');const options=items.data?.filter(x=>x.branchId===branchId&&x.status==='ACTIVE'&&(!query||`${x.name} ${x.sku??''}`.toLocaleLowerCase('ar').includes(query)))??[];return <Modal title={`استلام من ${supplier.name}`} close={close}><p className="mb-3 rounded-xl bg-cream-100 p-3 text-xs">المخزون يزيد بالكمية المستلمة فقط. الاستلام لا يغير رصيد المورد.</p><Form save={async()=>{await supplierApi.goodsReceipt(accessToken!,supplier.id,{branchId,reference:reference||undefined,idempotencyKey:crypto.randomUUID(),items:[{itemId,expectedQuantity:expected,receivedQuantity:received}]});await saved();close()}}><label className="block text-xs font-bold">ابحث في دليل الأصناف النشطة<input className="field mt-1.5" type="search" value={itemSearch} onChange={e=>setItemSearch(e.target.value)} placeholder="اسم الصنف أو SKU"/></label><label className="block text-xs font-bold">الصنف<select className="field mt-1.5" value={itemId} onChange={e=>setItem(e.target.value)} required><option value="">اختر الصنف</option>{options.map(i=><option key={i.id} value={i.id}>{i.name}{i.sku?` · ${i.sku}`:''}</option>)}</select></label>{!items.isLoading&&!options.length&&<div className="rounded-xl border border-dashed border-black/10 p-3 text-sm"><p>لا يوجد صنف نشط مطابق في الفرع الحالي.</p>{can('inventory.manage')&&<Link to="/inventory?create=1&returnTo=%2Fsuppliers" onClick={close} className="mt-2 inline-flex font-bold text-gold-600 hover:underline">إضافة الصنف في دليل المخزون ثم العودة</Link>}</div>}<Field label="الكمية المتوقعة" type="number" value={expected} set={setExpected}/><Field label="الكمية المستلمة فعليًا" type="number" value={received} set={setReceived}/><Field label="مرجع (اختياري)" value={reference} set={setReference}/></Form></Modal>}
-function Form({save,children}:{save:()=>Promise<void>;children:ReactNode}){const[error,setError]=useState(''),[pending,setPending]=useState(false);async function submit(e:FormEvent){e.preventDefault();setPending(true);setError('');try{await save()}catch(x){setError(x instanceof Error?x.message:'تعذر الحفظ')}finally{setPending(false)}}return <form onSubmit={submit} className="space-y-3">{children}{error&&<p className="text-sm text-danger">{error}</p>}<Button type="submit" variant="gold" disabled={pending}>{pending?'جارٍ الحفظ…':'حفظ'}</Button></form>}
-function Field({label,value,set,type='text'}:{label:string;value:string;set:(v:string)=>void;type?:string}){return <label className="block text-xs font-bold">{label}<input className="field mt-1.5" required={!label.includes('اختياري')} type={type} min={type==='number'?'0.001':undefined} step={type==='number'?'0.001':undefined} value={value} onChange={e=>set(e.target.value)}/></label>}
-function Modal({title,close,children}:{title:string;close:()=>void;children:ReactNode}){return <div className="fixed inset-0 z-50 grid place-items-center bg-black/45 p-4" onMouseDown={close}><div className="w-full max-w-md rounded-2xl bg-cream-50 p-5" onMouseDown={e=>e.stopPropagation()}><h2 className="text-xl font-bold">{title}</h2><div className="mt-4">{children}</div></div></div>}
+const today = () => new Date().toLocaleDateString('en-CA', { timeZone: 'Africa/Cairo' })
+const money = (value: string) => `${value} ج.م`
+const methodLabel: Record<SupplierPaymentMethod, string> = {
+  CASH: 'نقدي',
+  CARD: 'بطاقة',
+  INSTAPAY: 'InstaPay',
+  BANK_TRANSFER: 'تحويل بنكي',
+  ELECTRONIC_WALLET: 'محفظة إلكترونية',
+}
+type Dialog = 'supplier' | 'invoice' | 'payment' | 'goods' | null
+type PaymentAction = { mode: 'allocate' | 'correct' | 'refund'; payment: SupplierPayment } | { mode: 'reverse'; payment: SupplierPayment; allocation: SupplierPayment['allocations'][number] }
+
+export function SuppliersPage() {
+  const { accessToken, can, currentUser } = useAuth()
+  const client = useQueryClient()
+  const [selected, setSelected] = useState<Supplier | null>(null)
+  const [dialog, setDialog] = useState<Dialog>(null)
+  const [paymentAction, setPaymentAction] = useState<PaymentAction | null>(null)
+  const branches = useMemo(() => currentUser?.branches ?? [], [currentUser?.branches])
+  const [branchId, setBranchId] = useState('')
+  useEffect(() => {
+    if (branches.length === 1 && !branchId) setBranchId(branches[0].id)
+    if (branchId && !branches.some((branch) => branch.id === branchId)) setBranchId('')
+  }, [branchId, branches])
+  const suppliers = useQuery({ queryKey: ['suppliers'], queryFn: () => supplierApi.list(accessToken!), enabled: Boolean(accessToken) })
+  const ledger = useQuery({ queryKey: ['supplier-ledger', selected?.id], queryFn: () => supplierApi.ledger(accessToken!, selected!.id), enabled: Boolean(accessToken && selected) })
+
+  async function refresh() {
+    await Promise.all([
+      client.invalidateQueries({ queryKey: ['suppliers'] }),
+      client.invalidateQueries({ queryKey: ['supplier-ledger'] }),
+      client.invalidateQueries({ queryKey: ['inventory-items'] }),
+      client.invalidateQueries({ queryKey: ['daily-summary'] }),
+      client.invalidateQueries({ queryKey: ['reports'] }),
+    ])
+  }
+
+  return <div className="page-container">
+    <header className="flex flex-wrap items-end justify-between gap-4">
+      <div>
+        <p className="mb-2 flex items-center gap-2 text-sm font-semibold text-gold-600"><Truck className="size-4" />حسابات الموردين</p>
+        <h1 className="text-3xl font-bold">الموردون والمدفوعات</h1>
+        <p className="mt-2 max-w-2xl text-sm text-ink-500">الفاتورة تثبت الالتزام، والدفعة تثبت خروج المال، والاستلام الفعلي وحده يغيّر المخزون.</p>
+      </div>
+      <div className="flex flex-wrap items-end gap-3">
+        <label className="min-w-52 text-xs font-bold">الفرع المالي<select aria-label="الفرع المالي" className="field mt-1.5" value={branchId} onChange={(event) => { setBranchId(event.target.value); setDialog(null) }}><option value="">اختر الفرع قبل التسجيل</option>{branches.map((branch) => <option key={branch.id} value={branch.id}>{branch.name}</option>)}</select></label>
+        {can('suppliers.manage') && <Button icon={<Plus className="size-4" />} onClick={() => setDialog('supplier')}>مورد جديد</Button>}
+      </div>
+    </header>
+
+    <div className="mt-5 grid gap-5 lg:grid-cols-[minmax(17rem,0.8fr)_minmax(0,1.5fr)]">
+      <Card className="overflow-hidden">
+        <h2 className="border-b border-black/[0.06] p-4 font-bold">قائمة الموردين</h2>
+        {suppliers.isLoading && <p className="p-6 text-sm text-ink-500">جاري تحميل الموردين…</p>}
+        {suppliers.data?.map((supplier) => <button
+          key={supplier.id}
+          onClick={() => setSelected(supplier)}
+          className={`block min-h-20 w-full border-b border-black/[0.05] p-4 text-right transition hover:bg-black/[0.025] ${selected?.id === supplier.id ? 'bg-gold-50' : ''}`}
+        >
+          <span className="flex items-start justify-between gap-3"><b>{supplier.name}</b><b className="whitespace-nowrap">{money(supplier.outstanding)}</b></span>
+          <span className="mt-1 block text-xs text-ink-500">غير مربوط: {money(supplier.unallocated)}</span>
+          {supplier.hasLegacyUnreconciled && <span className="mt-2 inline-flex rounded-full bg-amber-100 px-2 py-1 text-[11px] font-bold text-amber-800">سجلات قديمة تحتاج مراجعة</span>}
+        </button>)}
+      </Card>
+
+      <Card className="overflow-hidden">
+        {selected ? <>
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-black/[0.06] p-4">
+            <div><h2 className="font-bold">حساب {selected.name}</h2><p className="mt-1 text-xs text-ink-500">متبقي على الفواتير {money(selected.outstanding)} · مدفوع ولسه مش مربوط {money(selected.unallocated)}</p></div>
+            <div className="flex flex-wrap gap-2">
+              {can('supplier_invoices.create') && <Button size="sm" disabled={!branchId} variant="secondary" icon={<FilePlus2 className="size-4" />} onClick={() => setDialog('invoice')}>فاتورة</Button>}
+              {can('supplier_payments.create') && <Button size="sm" disabled={!branchId} icon={<WalletCards className="size-4" />} onClick={() => setDialog('payment')}>دفعة</Button>}
+              {can('goods_receipts.create') && <Button size="sm" disabled={!branchId} variant="gold" icon={<PackageCheck className="size-4" />} onClick={() => setDialog('goods')}>استلام بضاعة</Button>}
+            </div>
+          </div>
+          <SupplierLedgerView ledger={ledger.data} loading={ledger.isLoading} canMutate={can('supplier_payments.create')} branchName={(id) => branches.find((branch) => branch.id === id)?.name ?? 'فرع قديم غير محدد'} onAction={setPaymentAction} />
+        </> : <p className="p-12 text-center text-sm text-ink-500">اختر موردًا لعرض الفواتير والمدفوعات.</p>}
+      </Card>
+    </div>
+
+    {dialog === 'supplier' && <SupplierDialog close={() => setDialog(null)} saved={refresh} />}
+    {selected && branchId && dialog === 'invoice' && <InvoiceDialog supplier={selected} branchId={branchId} close={() => setDialog(null)} saved={refresh} />}
+    {selected && branchId && dialog === 'payment' && <PaymentDialog supplier={selected} branchId={branchId} ledger={ledger.data} close={() => setDialog(null)} saved={refresh} />}
+    {selected && branchId && dialog === 'goods' && <GoodsDialog supplier={selected} branchId={branchId} close={() => setDialog(null)} saved={refresh} />}
+    {selected && paymentAction && <PaymentActionDialog supplier={selected} suppliers={suppliers.data ?? []} action={paymentAction} ledger={ledger.data} close={() => setPaymentAction(null)} saved={refresh} />}
+  </div>
+}
+
+function SupplierLedgerView({ ledger, loading, canMutate, branchName, onAction }: { ledger?: SupplierLedger; loading: boolean; canMutate: boolean; branchName: (id: string | null) => string; onAction: (action: PaymentAction) => void }) {
+  if (loading) return <p className="p-6 text-sm text-ink-500">جاري تحميل الحساب…</p>
+  if (!ledger) return <p className="p-6 text-sm text-danger">تعذر تحميل حساب المورد.</p>
+  return <div className="grid gap-0 xl:grid-cols-2">
+    <section className="border-b border-black/[0.06] xl:border-b-0 xl:border-l">
+      <h3 className="bg-cream-100 px-4 py-3 text-sm font-bold">الفواتير</h3>
+      {!ledger.invoices.length && <p className="p-5 text-sm text-ink-500">لا توجد فواتير.</p>}
+      {ledger.invoices.map((invoice) => <div key={invoice.id} className="border-t border-black/[0.05] p-4 text-sm">
+        <div className="flex justify-between gap-3"><b>{invoice.invoiceNumber}</b><b>{money(invoice.outstandingAmount)} متبقي</b></div>
+        <p className="mt-1 text-xs text-ink-500">{branchName(invoice.branchId)} · الإجمالي {money(invoice.amount)} · المربوط {money(invoice.allocatedAmount)} · {invoice.invoiceDate}</p>
+        {invoice.recordOrigin === 'LEGACY_UNRECONCILED' && <LegacyBadge />}
+      </div>)}
+    </section>
+    <section>
+      <h3 className="bg-cream-100 px-4 py-3 text-sm font-bold">المدفوعات</h3>
+      {!ledger.payments.length && <p className="p-5 text-sm text-ink-500">لا توجد مدفوعات.</p>}
+      {ledger.payments.map((payment) => <div key={payment.id} className="border-t border-black/[0.05] p-4 text-sm">
+        <div className="flex justify-between gap-3"><b>{money(payment.amount)} · {methodLabel[payment.method]}</b><span className="text-xs text-ink-500">{payment.paymentDate ?? 'تاريخ قديم غير محسوم'}</span></div>
+        <p className="mt-1 text-xs text-ink-500">{branchName(payment.branchId)} · مربوط {money(payment.allocatedAmount)} · غير مربوط {money(payment.unallocatedAmount)} · مرتجع {money(payment.refundedAmount)}</p>
+        {payment.recordOrigin === 'LEGACY_UNRECONCILED' ? <LegacyBadge /> : canMutate && !payment.reversed && <div className="mt-3 flex flex-wrap gap-2">
+          {Number(payment.unallocatedAmount) > 0 && <Button size="sm" variant="secondary" onClick={() => onAction({ mode: 'allocate', payment })}>ربط بفواتير</Button>}
+          {payment.allocations.map((allocation) => <Button key={allocation.id} size="sm" variant="ghost" onClick={() => onAction({ mode: 'reverse', payment, allocation })}>فك ربط {allocation.invoiceNumber}</Button>)}
+          <Button size="sm" variant="secondary" onClick={() => onAction({ mode: 'correct', payment })}>تصحيح الدفعة</Button>
+          {Number(payment.unallocatedAmount) > 0 && <Button size="sm" variant="secondary" onClick={() => onAction({ mode: 'refund', payment })}>تسجيل مبلغ مرتجع</Button>}
+        </div>}
+        {payment.reversed && <span className="mt-2 inline-flex rounded-full bg-black/[0.06] px-2 py-1 text-[11px] font-bold">تم عكس القيد بتصحيح مستقل</span>}
+      </div>)}
+    </section>
+  </div>
+}
+
+function LegacyBadge() {
+  return <span className="mt-2 inline-flex rounded-full bg-amber-100 px-2 py-1 text-[11px] font-bold text-amber-800">قديم وغير داخل في كاش الفرع</span>
+}
+
+function SupplierDialog({ close, saved }: { close: () => void; saved: () => Promise<void> }) {
+  const { accessToken } = useAuth()
+  const [name, setName] = useState('')
+  const [phone, setPhone] = useState('')
+  const [contact, setContact] = useState('')
+  return <Modal title="مورد جديد" close={close}><Form save={async () => {
+    await supplierApi.create(accessToken!, { name, phone: phone || undefined, contactName: contact || undefined })
+    await saved(); close()
+  }}><Field label="اسم المورد" value={name} set={setName} /><Field label="الهاتف (اختياري)" value={phone} set={setPhone} /><Field label="مسؤول التواصل (اختياري)" value={contact} set={setContact} /></Form></Modal>
+}
+
+function InvoiceDialog({ supplier, branchId, close, saved }: { supplier: Supplier; branchId: string; close: () => void; saved: () => Promise<void> }) {
+  const { accessToken } = useAuth()
+  const [amount, setAmount] = useState('')
+  const [reference, setReference] = useState('')
+  const [date, setDate] = useState(today())
+  const [key] = useState(() => crypto.randomUUID())
+  return <Modal title={`فاتورة · ${supplier.name}`} close={close}>
+    <Notice>تسجيل الفاتورة لا يخصم من الكاش ولا يغيّر المخزون.</Notice>
+    <Form save={async () => { await supplierApi.invoice(accessToken!, supplier.id, { branchId, invoiceNumber: reference, invoiceDate: date, amount, idempotencyKey: key }); await saved(); await showSuccess('تم تسجيل فاتورة المورد'); close() }}>
+      <Field label="رقم الفاتورة" value={reference} set={setReference} />
+      <Field label="تاريخ الفاتورة" type="date" value={date} set={setDate} />
+      <Field label="إجمالي الفاتورة" type="number" value={amount} set={setAmount} />
+    </Form>
+  </Modal>
+}
+
+function PaymentDialog({ supplier, branchId, ledger, close, saved }: { supplier: Supplier; branchId: string; ledger?: SupplierLedger; close: () => void; saved: () => Promise<void> }) {
+  const { accessToken, currentUser } = useAuth()
+  const scope = useMemo<SupplierPaymentScope>(() => ({ userId: currentUser!.id, clinicId: currentUser!.clinic.id, supplierId: supplier.id, branchId }), [branchId, currentUser, supplier.id])
+  const [amount, setAmount] = useState('')
+  const [reference, setReference] = useState('')
+  const [date, setDate] = useState(today())
+  const [method, setMethod] = useState<SupplierPaymentMethod>('BANK_TRANSFER')
+  const [allocationAmounts, setAllocationAmounts] = useState<Record<string, string>>({})
+  const [pending, setPending] = useState<PendingSupplierPayment | null>(() => loadPendingSupplierPayment(window.sessionStorage, scope))
+  const [error, setError] = useState('')
+  const [busy, setBusy] = useState(false)
+  const invoices = ledger?.invoices.filter((invoice) => invoice.branchId === branchId && invoice.recordOrigin === 'ERP_V1' && Number(invoice.outstandingAmount) > 0) ?? []
+  const duplicateRisk = Boolean(ledger?.payments.some((payment) =>
+    !payment.reversed &&
+    payment.branchId === branchId &&
+    payment.method === method &&
+    payment.paymentDate === date &&
+    Number(payment.amount) === Number(amount),
+  ))
+  const [duplicateRiskAcknowledged, setDuplicateRiskAcknowledged] = useState(false)
+  useEffect(() => { setDuplicateRiskAcknowledged(false) }, [amount, date, method, reference])
+
+  function command(): PendingSupplierPayment {
+    return {
+      createdAt: new Date().toISOString(),
+      command: {
+        branchId,
+        amount,
+        method,
+        paymentDate: date,
+        externalReference: reference.trim(),
+        duplicateRiskAcknowledged,
+        allocations: invoices.map((invoice) => ({ invoiceId: invoice.id, amount: allocationAmounts[invoice.id] ?? '' })).filter((row) => Number(row.amount) > 0),
+        idempotencyKey: crypto.randomUUID(),
+      },
+    }
+  }
+
+  async function submitPending(value: PendingSupplierPayment) {
+    setBusy(true); setError('')
+    savePendingSupplierPayment(window.sessionStorage, scope, value); setPending(value)
+    try {
+      await supplierApi.payment(accessToken!, supplier.id, value.command)
+      removePendingSupplierPayment(window.sessionStorage, scope); setPending(null)
+      await saved(); await showSuccess('تم تسجيل دفعة المورد'); close()
+    } catch (cause) {
+      if (cause instanceof SupplierApiError && cause.status < 500) {
+        removePendingSupplierPayment(window.sessionStorage, scope); setPending(null)
+        setError(cause.code === 'SUPPLIER_PAYMENT_DUPLICATE_REVIEW_REQUIRED'
+          ? 'في دفعة مشابهة مسجلة. راجع المرجع وفعّل تأكيد المراجعة قبل المحاولة.'
+          : cause.message)
+      } else {
+        setError('نتيجة العملية غير مؤكدة. لا تسجل دفعة جديدة؛ استخدم «التحقق من العملية».')
+      }
+    } finally { setBusy(false) }
+  }
+
+  async function verify() {
+    if (!pending) return
+    setBusy(true); setError('')
+    try {
+      const outcome = await supplierApi.verifyPayment(accessToken!, supplier.id, pending.command.idempotencyKey)
+      if (outcome.status === 'COMMITTED') {
+        removePendingSupplierPayment(window.sessionStorage, scope); setPending(null)
+        await saved(); await showSuccess('تم العثور على الدفعة المسجلة'); close()
+      } else setError('العملية لم تظهر كعملية مسجلة. أعد إرسال نفس العملية فقط، بنفس رقمها الحالي.')
+    } catch { setError('تعذر التحقق الآن. لا تنشئ دفعة جديدة.') } finally { setBusy(false) }
+  }
+
+  return <Modal title={`دفعة · ${supplier.name}`} close={close}>
+    {pending ? <div className="space-y-3 rounded-xl border border-amber-300 bg-amber-50 p-4 text-sm">
+      <div className="flex items-center gap-2 font-bold text-amber-900"><AlertTriangle className="size-5" />عملية غير مؤكدة</div>
+      <p>المبلغ {money(pending.command.amount)} · {methodLabel[pending.command.method]} · {pending.command.paymentDate}</p>
+      <p className="text-xs text-amber-900">ما تعملش دفعة جديدة. تحقق أولًا، أو أعد إرسال نفس العملية بنفس الهوية.</p>
+      <div className="flex flex-wrap gap-2"><Button size="sm" disabled={busy} icon={<RefreshCw className="size-4" />} onClick={verify}>التحقق من العملية</Button><Button size="sm" variant="secondary" disabled={busy} onClick={() => submitPending(pending)}>إعادة إرسال نفس العملية</Button></div>
+      {error && <p className="text-danger">{error}</p>}
+    </div> : <form onSubmit={(event) => { event.preventDefault(); void submitPending(command()) }} className="space-y-4">
+      <Notice>{method === 'CASH' ? 'الدفع النقدي سيخصم كامل المبلغ مرة واحدة من كاش يوم الدفع.' : 'الدفع الإلكتروني يُسجل على المورد ولا يغيّر الكاش الفعلي.'}</Notice>
+      <Field label="دفعت كام؟" type="number" value={amount} set={setAmount} />
+      <Field label="تاريخ الدفع" type="date" value={date} set={setDate} />
+      <SelectMethod value={method} set={setMethod} />
+      <Field label={method === 'CASH' ? 'رقم إيصال المورد أو سند الصرف' : 'مرجع العملية البنكية أو الإلكترونية'} value={reference} set={setReference} />
+      {duplicateRisk && <label className="flex items-start gap-2 rounded-xl border border-amber-300 bg-amber-50 p-3 text-xs leading-5 text-amber-950"><input className="mt-1 size-4" type="checkbox" checked={duplicateRiskAcknowledged} onChange={(event) => setDuplicateRiskAcknowledged(event.target.checked)} /><span><b className="block">تنبيه: توجد دفعة مشابهة</b>تأكد إن المرجع يخص عملية مستقلة فعلًا. اختلاف المرجع وحده لا يثبت إن الدفع حصل مرتين.</span></label>}
+      {invoices.length > 0 && <fieldset className="space-y-2 rounded-xl border border-black/[0.08] p-3"><legend className="px-1 text-sm font-bold">اربط الدفعة بالفواتير (اختياري)</legend>{invoices.map((invoice) => <label key={invoice.id} className="grid grid-cols-[1fr_8rem] items-center gap-3 text-xs"><span>{invoice.invoiceNumber}<small className="block text-ink-500">المتبقي {money(invoice.outstandingAmount)}</small></span><input aria-label={`مبلغ الربط للفاتورة ${invoice.invoiceNumber}`} className="field" type="number" min="0" max={invoice.outstandingAmount} step="0.01" value={allocationAmounts[invoice.id] ?? ''} onChange={(event) => setAllocationAmounts((current) => ({ ...current, [invoice.id]: event.target.value }))} /></label>)}</fieldset>}
+      {error && <p className="rounded-xl bg-danger/[0.07] p-3 text-sm text-danger">{error}</p>}
+      <Button type="submit" variant="gold" disabled={busy || !branchId || Number(amount) <= 0 || !reference.trim() || (duplicateRisk && !duplicateRiskAcknowledged)}>{busy ? 'جاري التسجيل…' : 'تسجيل الدفعة'}</Button>
+    </form>}
+  </Modal>
+}
+
+function PaymentActionDialog({ supplier, suppliers, action, ledger, close, saved }: { supplier: Supplier; suppliers: Supplier[]; action: PaymentAction; ledger?: SupplierLedger; close: () => void; saved: () => Promise<void> }) {
+  const { accessToken, currentUser } = useAuth()
+  const [amount, setAmount] = useState(action.mode === 'correct' ? action.payment.amount : '')
+  const [reason, setReason] = useState('')
+  const [method, setMethod] = useState<SupplierPaymentMethod>(action.payment.method)
+  const [date, setDate] = useState(today())
+  const [targetSupplierId, setTargetSupplierId] = useState(supplier.id)
+  const [externalReference, setExternalReference] = useState(action.payment.externalReference ?? '')
+  const [allocationAmounts, setAllocationAmounts] = useState<Record<string, string>>({})
+  const [error, setError] = useState('')
+  const [busy, setBusy] = useState(false)
+  const invoices = ledger?.invoices.filter((invoice) => invoice.branchId === action.payment.branchId && invoice.recordOrigin === 'ERP_V1' && Number(invoice.outstandingAmount) > 0) ?? []
+  const kind: SupplierActionKind = action.mode === 'allocate' ? 'SUPPLIER_ALLOCATION' : action.mode === 'reverse' ? 'SUPPLIER_ALLOCATION_REVERSAL' : action.mode === 'correct' ? 'SUPPLIER_PAYMENT_CORRECTION' : 'SUPPLIER_REFUND'
+  const allocationId = action.mode === 'reverse' ? action.allocation.id : null
+  const scope = useMemo<SupplierPaymentScope>(() => ({ userId: currentUser!.id, clinicId: currentUser!.clinic.id, supplierId: supplier.id, branchId: action.payment.branchId! }), [action.payment.branchId, currentUser, supplier.id])
+  const [pending, setPending] = useState<PendingSupplierAction | null>(() => loadPendingSupplierAction(window.sessionStorage, scope, kind, action.payment.id, allocationId))
+  const title = action.mode === 'allocate' ? 'ربط دفعة بفواتير' : action.mode === 'reverse' ? 'فك ربط خاطئ' : action.mode === 'correct' ? 'تصحيح دفعة مسجلة' : 'تسجيل مبلغ رجع من المورد'
+
+  function command(): PendingSupplierAction {
+    const idempotencyKey = crypto.randomUUID()
+    const payload = action.mode === 'allocate'
+      ? { allocations: invoices.map((invoice) => ({ invoiceId: invoice.id, amount: allocationAmounts[invoice.id] ?? '' })).filter((row) => Number(row.amount) > 0), idempotencyKey }
+      : action.mode === 'reverse'
+        ? { reason, idempotencyKey }
+        : action.mode === 'correct'
+          ? { reason, idempotencyKey, replacement: { supplierId: targetSupplierId, branchId: action.payment.branchId, amount, method, paymentDate: date, externalReference, allocations: [] } }
+          : { amount, method, refundDate: date, idempotencyKey }
+    return { createdAt: new Date().toISOString(), kind, paymentId: action.payment.id, allocationId, command: payload }
+  }
+
+  async function submit(value: PendingSupplierAction) {
+    setBusy(true); setError('')
+    savePendingSupplierAction(window.sessionStorage, scope, value); setPending(value)
+    try {
+      if (action.mode === 'allocate') await supplierApi.allocatePayment(accessToken!, supplier.id, action.payment.id, value.command)
+      if (action.mode === 'reverse') await supplierApi.reverseAllocation(accessToken!, supplier.id, action.payment.id, action.allocation.id, value.command)
+      if (action.mode === 'correct') await supplierApi.correctPayment(accessToken!, supplier.id, action.payment.id, value.command)
+      if (action.mode === 'refund') await supplierApi.refundPayment(accessToken!, supplier.id, action.payment.id, value.command)
+      removePendingSupplierAction(window.sessionStorage, scope, value); setPending(null)
+      await saved(); await showSuccess(action.mode === 'refund' ? 'تم تسجيل المبلغ المرتجع' : 'تم تسجيل التصحيح بدون حذف التاريخ'); close()
+    } catch (cause) {
+      if (cause instanceof SupplierApiError && cause.status < 500) {
+        removePendingSupplierAction(window.sessionStorage, scope, value); setPending(null); setError(cause.message)
+      } else setError('نتيجة العملية غير مؤكدة. لا تنشئ عملية جديدة؛ تحقق أو أعد إرسال نفس العملية.')
+    } finally { setBusy(false) }
+  }
+
+  async function verify() {
+    if (!pending) return
+    setBusy(true); setError('')
+    try {
+      const outcome = await supplierApi.verifyCommand(accessToken!, supplier.id, pending.kind, pending.command.idempotencyKey)
+      if (outcome.status === 'COMMITTED') {
+        removePendingSupplierAction(window.sessionStorage, scope, pending); setPending(null)
+        await saved(); await showSuccess('تم العثور على العملية المسجلة'); close()
+      } else setError('العملية لم تظهر كعملية مسجلة. أعد إرسال نفس العملية فقط، بنفس رقمها الحالي.')
+    } catch { setError('تعذر التحقق الآن. لا تنشئ عملية جديدة.') } finally { setBusy(false) }
+  }
+
+  return <Modal title={title} close={close}>
+    {pending ? <div className="space-y-3 rounded-xl border border-amber-300 bg-amber-50 p-4 text-sm">
+      <div className="flex items-center gap-2 font-bold text-amber-900"><AlertTriangle className="size-5" />عملية غير مؤكدة</div>
+      <p>لا تنشئ أمرًا جديدًا. تحقق أولًا، أو أعد إرسال نفس الأمر بنفس الهوية.</p>
+      <div className="flex flex-wrap gap-2"><Button size="sm" disabled={busy} icon={<RefreshCw className="size-4" />} onClick={verify}>التحقق من العملية</Button><Button size="sm" variant="secondary" disabled={busy} onClick={() => submit(pending)}>إعادة إرسال نفس العملية</Button></div>
+      {error && <p className="text-danger">{error}</p>}
+    </div> : <form onSubmit={(event) => { event.preventDefault(); void submit(command()) }} className="space-y-3">
+      {action.mode === 'allocate' && <><Notice>الربط لا يخرج فلوس جديدة؛ هو يوزع جزءًا من دفعة مسجلة بالفعل.</Notice>{invoices.map((invoice) => <Field key={invoice.id} label={`${invoice.invoiceNumber} — متبقي ${money(invoice.outstandingAmount)}`} type="number" value={allocationAmounts[invoice.id] ?? ''} set={(value) => setAllocationAmounts((current) => ({ ...current, [invoice.id]: value }))} />)}</>}
+      {action.mode === 'reverse' && <><Notice>سيتم فك ربط {money(action.allocation.amount)} عن الفاتورة {action.allocation.invoiceNumber} بدون حركة كاش جديدة.</Notice><Field label="سبب التصحيح" value={reason} set={setReason} /></>}
+      {action.mode === 'correct' && <><Notice>القيد الأصلي لن يُحذف. سيتم عكسه وإنشاء دفعة بديلة بدون حركة مالية ثانية. روابط الفواتير الحالية ستُفتح وتحتاج ربطًا صريحًا بعد التصحيح.</Notice><Field label="سبب التصحيح" value={reason} set={setReason} /><label className="block text-xs font-bold">المورد الصحيح<select aria-label="المورد الصحيح" className="field mt-1.5" value={targetSupplierId} onChange={(event) => setTargetSupplierId(event.target.value)} required>{suppliers.map((option) => <option key={option.id} value={option.id}>{option.name}</option>)}</select></label><Field label="المبلغ الصحيح" type="number" value={amount} set={setAmount} /><Field label="تاريخ الدفع الصحيح" type="date" value={date} set={setDate} /><SelectMethod value={method} set={setMethod} /><Field label={method === 'CASH' ? 'رقم إيصال المورد أو سند الصرف' : 'مرجع العملية البنكية أو الإلكترونية'} value={externalReference} set={setExternalReference} /></>}
+      {action.mode === 'refund' && <><Notice>ده مبلغ رجع فعليًا من المورد. الحد الأقصى هو الجزء غير المربوط حاليًا: {money(action.payment.unallocatedAmount)}. لو محتاج ترجع مبلغ مربوط، فك الربط الأول بشكل صريح.</Notice><Field label="المبلغ المرتجع" type="number" value={amount} set={setAmount} /><Field label="تاريخ الاستلام" type="date" value={date} set={setDate} /><SelectMethod value={method} set={setMethod} /></>}
+      {error && <p className="rounded-xl bg-danger/[0.07] p-3 text-sm text-danger">{error}</p>}
+      <Button type="submit" variant="gold" disabled={busy}>{busy ? 'جاري الحفظ…' : 'حفظ'}</Button>
+    </form>}
+  </Modal>
+}
+
+function GoodsDialog({ supplier, branchId, close, saved }: { supplier: Supplier; branchId: string; close: () => void; saved: () => Promise<void> }) {
+  const { accessToken, can } = useAuth()
+  const items = useQuery({ queryKey: ['inventory-items'], queryFn: () => inventoryApi.items(accessToken!), enabled: Boolean(accessToken) })
+  const [itemId, setItem] = useState('')
+  const [itemSearch, setItemSearch] = useState('')
+  const [expected, setExpected] = useState('')
+  const [received, setReceived] = useState('')
+  const [reference, setReference] = useState('')
+  const query = itemSearch.trim().toLocaleLowerCase('ar')
+  const options = items.data?.filter((item) => item.branchId === branchId && item.status === 'ACTIVE' && (!query || `${item.name} ${item.sku ?? ''}`.toLocaleLowerCase('ar').includes(query))) ?? []
+  return <Modal title={`استلام من ${supplier.name}`} close={close}>
+    <Notice>المخزون يزيد بالكمية المستلمة فقط. الاستلام لا يغيّر حساب المورد.</Notice>
+    <Form save={async () => { await supplierApi.goodsReceipt(accessToken!, supplier.id, { branchId, reference: reference || undefined, idempotencyKey: crypto.randomUUID(), items: [{ itemId, expectedQuantity: expected, receivedQuantity: received }] }); await saved(); close() }}>
+      <Field label="ابحث في دليل الأصناف النشطة" type="search" value={itemSearch} set={setItemSearch} />
+      <label className="block text-xs font-bold">الصنف<select className="field mt-1.5" value={itemId} onChange={(event) => setItem(event.target.value)} required><option value="">اختر الصنف</option>{options.map((item) => <option key={item.id} value={item.id}>{item.name}{item.sku ? ` · ${item.sku}` : ''}</option>)}</select></label>
+      {!items.isLoading && !options.length && <div className="rounded-xl border border-dashed border-black/10 p-3 text-sm"><p>لا يوجد صنف نشط مطابق في الفرع الحالي.</p>{can('inventory.manage') && <Link to="/inventory?create=1&returnTo=%2Fsuppliers" onClick={close} className="mt-2 inline-flex font-bold text-gold-600 hover:underline">إضافة الصنف ثم العودة</Link>}</div>}
+      <Field label="الكمية المتوقعة" type="number" value={expected} set={setExpected} />
+      <Field label="الكمية المستلمة فعليًا" type="number" value={received} set={setReceived} />
+      <Field label="مرجع (اختياري)" value={reference} set={setReference} />
+    </Form>
+  </Modal>
+}
+
+function SelectMethod({ value, set }: { value: SupplierPaymentMethod; set: (value: SupplierPaymentMethod) => void }) {
+  return <label className="block text-xs font-bold">طريقة الدفع<select className="field mt-1.5" value={value} onChange={(event) => set(event.target.value as SupplierPaymentMethod)}>{Object.entries(methodLabel).map(([method, label]) => <option key={method} value={method}>{label}</option>)}</select></label>
+}
+
+function Notice({ children }: { children: ReactNode }) {
+  return <p className="mb-3 rounded-xl bg-cream-100 p-3 text-xs leading-5"><Banknote className="ms-1 inline size-4" />{children}</p>
+}
+
+function Form({ save, children }: { save: () => Promise<void>; children: ReactNode }) {
+  const [error, setError] = useState('')
+  const [pending, setPending] = useState(false)
+  async function submit(event: FormEvent) {
+    event.preventDefault(); if (pending) return
+    setPending(true); setError('')
+    try { await save() } catch (cause) { setError(cause instanceof Error ? cause.message : 'تعذر الحفظ') } finally { setPending(false) }
+  }
+  return <form onSubmit={submit} className="space-y-3">{children}{error && <p className="rounded-xl bg-danger/[0.07] p-3 text-sm text-danger">{error}</p>}<Button type="submit" variant="gold" disabled={pending}>{pending ? 'جاري الحفظ…' : 'حفظ'}</Button></form>
+}
+
+function Field({ label, value, set, type = 'text' }: { label: string; value: string; set: (value: string) => void; type?: string }) {
+  return <label className="block text-xs font-bold">{label}<input className="field mt-1.5" required={!label.includes('اختياري')} type={type} min={type === 'number' ? '0.01' : undefined} step={type === 'number' ? '0.01' : undefined} value={value} onChange={(event) => set(event.target.value)} /></label>
+}
+
+function Modal({ title, close, children }: { title: string; close: () => void; children: ReactNode }) {
+  return <div className="fixed inset-0 z-50 grid place-items-center bg-black/45 p-4" onMouseDown={close} role="presentation"><div role="dialog" aria-modal="true" aria-label={title} className="max-h-[92vh] w-full max-w-xl overflow-y-auto rounded-2xl bg-cream-50 p-5 shadow-2xl" onMouseDown={(event) => event.stopPropagation()}><div className="flex items-center justify-between gap-3"><h2 className="text-xl font-bold">{title}</h2><Button size="icon" variant="ghost" aria-label="إغلاق" icon={<X className="size-5" />} onClick={close} /></div><div className="mt-4">{children}</div></div></div>
+}

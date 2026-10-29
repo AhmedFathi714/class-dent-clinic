@@ -3171,7 +3171,7 @@ export class JourneyService {
       );
       const expected = summary.expectedPhysicalCash;
       const variance = formatCents(cents(actual) - cents(expected));
-      if (variance !== "0.00" && !note) throw this.invalid("note");
+      if (variance !== "0.00") throw this.conflict("CASH_DAY_VARIANCE");
       return repo.updateCashDay(
         context.clinic.id,
         current.id,

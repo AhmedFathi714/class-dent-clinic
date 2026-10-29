@@ -1299,6 +1299,43 @@ export class KnexJourneyRepository {
       this.connection("cash_movement_reversals as reversal").select("movement.direction").sum({ total: "movement.amount" }).join("cash_movements as movement", function joinMovement() { this.on("movement.id", "=", "reversal.cash_movement_id").andOn("movement.clinic_id", "=", "reversal.clinic_id"); }).where({ "reversal.clinic_id": clinicId, "movement.branch_id": branchId }).andWhere("reversal.reversed_at", ">=", start).andWhere("reversal.reversed_at", "<", end).groupBy("movement.direction"),
       this.connection("refunds").select("method").sum({ total: "amount" }).where({ clinic_id: clinicId, branch_id: branchId, status: "POSTED" }).andWhere("occurred_at", ">=", start).andWhere("occurred_at", "<", end).groupBy("method"),
       this.connection("patient_credit_refunds").select("method").sum({ total: "amount" }).where({ clinic_id: clinicId, branch_id: branchId }).andWhere("occurred_at", ">=", start).andWhere("occurred_at", "<", end).groupBy("method"),
+      this.connection("supplier_payments as supplier_payment")
+        .select("supplier_payment.method")
+        .sum({ total: "supplier_payment.amount" })
+        .where({
+          "supplier_payment.clinic_id": clinicId,
+          "supplier_payment.branch_id": branchId,
+          "supplier_payment.business_date": businessDate,
+          "supplier_payment.record_origin": "ERP_V1",
+        })
+        .whereNotExists(function activeSupplierPayment() {
+          this.select(1).from("supplier_payment_reversals as supplier_reversal")
+            .whereRaw("supplier_reversal.clinic_id = supplier_payment.clinic_id")
+            .whereRaw("supplier_reversal.supplier_payment_id = supplier_payment.id");
+        })
+        .groupBy("supplier_payment.method"),
+      this.connection("supplier_payment_reversals as supplier_reversal")
+        .select("supplier_payment.method")
+        .sum({ total: "supplier_payment.amount" })
+        .join("supplier_payments as supplier_payment", function joinSupplierPayment() {
+          this.on("supplier_payment.id", "=", "supplier_reversal.supplier_payment_id")
+            .andOn("supplier_payment.clinic_id", "=", "supplier_reversal.clinic_id");
+        })
+        .where({
+          "supplier_reversal.clinic_id": clinicId,
+          "supplier_payment.branch_id": branchId,
+          "supplier_payment.business_date": businessDate,
+        })
+        .groupBy("supplier_payment.method"),
+      this.connection("supplier_refunds as supplier_refund")
+        .select("supplier_refund.method")
+        .sum({ total: "supplier_refund.amount" })
+        .where({
+          "supplier_refund.clinic_id": clinicId,
+          "supplier_refund.branch_id": branchId,
+          "supplier_refund.business_date": businessDate,
+        })
+        .groupBy("supplier_refund.method"),
       this.connection("cash_days").where({ clinic_id: clinicId, branch_id: branchId, business_date: businessDate }).first(),
     ];
     const values: any[] = [];
@@ -1307,18 +1344,65 @@ export class KnexJourneyRepository {
     } else {
       values.push(...await Promise.all(queries));
     }
-    const [charges, payments, paymentReversals, credits, creditApplications, expenses, expenseReversals, movements, movementReversals, refunds, creditRefunds, day] = values;
+    const [
+      charges,
+      payments,
+      paymentReversals,
+      credits,
+      creditApplications,
+      expenses,
+      expenseReversals,
+      movements,
+      movementReversals,
+      refunds,
+      creditRefunds,
+      supplierPayments,
+      supplierPaymentReversals,
+      supplierRefunds,
+      day,
+    ] = values;
     const by = (rows: Row[], key: string, value: string) => money(rows.find((row) => row[key] === value)?.total);
     const paymentTotal = payments.reduce((sum: bigint, row: Row) => sum + BigInt(money(row.total).replace(".", "")), 0n);
     const creditTotal = credits.reduce((sum: bigint, row: Row) => sum + BigInt(money(row.total).replace(".", "")), 0n);
     const expenseTotal = expenses.reduce((sum: bigint, row: Row) => sum + BigInt(money(row.total).replace(".", "")), 0n);
     const opening = BigInt(money(day?.opening_cash).replace(".", ""));
     const cashRefunds = BigInt(by(refunds, "method", "CASH").replace(".", "")) + BigInt(by(creditRefunds, "method", "CASH").replace(".", ""));
-    const expected = opening + BigInt(by(payments, "method", "CASH").replace(".", "")) + BigInt(by(credits, "method", "CASH").replace(".", "")) + BigInt(by(movements, "direction", "IN").replace(".", "")) + BigInt(by(expenseReversals, "method", "CASH").replace(".", "")) + BigInt(by(movementReversals, "direction", "OUT").replace(".", "")) - BigInt(by(expenses, "method", "CASH").replace(".", "")) - cashRefunds - BigInt(by(paymentReversals, "method", "CASH").replace(".", "")) - BigInt(by(movements, "direction", "OUT").replace(".", "")) - BigInt(by(movementReversals, "direction", "IN").replace(".", ""));
+    const cashSupplierPayments = moneyToCents(by(supplierPayments, "method", "CASH"));
+    const cashSupplierRefunds = moneyToCents(by(supplierRefunds, "method", "CASH"));
+    const expected = opening + BigInt(by(payments, "method", "CASH").replace(".", "")) + BigInt(by(credits, "method", "CASH").replace(".", "")) + BigInt(by(movements, "direction", "IN").replace(".", "")) + BigInt(by(expenseReversals, "method", "CASH").replace(".", "")) + BigInt(by(movementReversals, "direction", "OUT").replace(".", "")) + cashSupplierRefunds - BigInt(by(expenses, "method", "CASH").replace(".", "")) - cashRefunds - BigInt(by(paymentReversals, "method", "CASH").replace(".", "")) - BigInt(by(movements, "direction", "OUT").replace(".", "")) - BigInt(by(movementReversals, "direction", "IN").replace(".", "")) - cashSupplierPayments;
     const fmt = (cents: bigint) => `${cents < 0n ? "-" : ""}${String(cents < 0n ? -cents : cents).padStart(3, "0").slice(0, -2)}.${String(cents < 0n ? -cents : cents).padStart(2, "0").slice(-2)}`;
     const refundTotal = refunds.reduce((sum: bigint, row: Row) => sum + BigInt(money(row.total).replace(".", "")), 0n);
     const creditRefundTotal = creditRefunds.reduce((sum: bigint, row: Row) => sum + BigInt(money(row.total).replace(".", "")), 0n);
-    return { businessDate, charges: money(charges?.total), payments: fmt(paymentTotal), prepayments: fmt(creditTotal), moneyReceived: fmt(paymentTotal + creditTotal), creditApplied: money(creditApplications?.total), refunds: fmt(refundTotal), creditRefunds: fmt(creditRefundTotal), paymentMethods: { CASH: by(payments, "method", "CASH"), CARD: by(payments, "method", "CARD"), INSTAPAY: by(payments, "method", "INSTAPAY"), BANK_TRANSFER: by(payments, "method", "BANK_TRANSFER"), ELECTRONIC_WALLET: by(payments, "method", "ELECTRONIC_WALLET") }, prepaymentMethods: { CASH: by(credits, "method", "CASH"), CARD: by(credits, "method", "CARD"), INSTAPAY: by(credits, "method", "INSTAPAY"), BANK_TRANSFER: by(credits, "method", "BANK_TRANSFER"), ELECTRONIC_WALLET: by(credits, "method", "ELECTRONIC_WALLET") }, expenses: fmt(expenseTotal), cashExpenses: by(expenses, "method", "CASH"), cashPrepayments: by(credits, "method", "CASH"), cashRefunds: fmt(cashRefunds), cashPaymentReversals: by(paymentReversals, "method", "CASH"), cashMovementIn: by(movements, "direction", "IN"), cashMovementOut: by(movements, "direction", "OUT"), openingCash: money(day?.opening_cash), expectedPhysicalCash: fmt(expected), cashDay: day ? { status: day.status, actualCountedCash: day.actual_counted_cash ? money(day.actual_counted_cash) : null, variance: day.variance ? money(day.variance) : null, version: day.version } : null };
+    const supplierPaymentTotal = supplierPayments.reduce((sum: bigint, row: Row) => sum + moneyToCents(row.total), 0n);
+    const supplierRefundTotal = supplierRefunds.reduce((sum: bigint, row: Row) => sum + moneyToCents(row.total), 0n);
+    return {
+      businessDate,
+      charges: money(charges?.total),
+      payments: fmt(paymentTotal),
+      prepayments: fmt(creditTotal),
+      moneyReceived: fmt(paymentTotal + creditTotal),
+      creditApplied: money(creditApplications?.total),
+      refunds: fmt(refundTotal),
+      creditRefunds: fmt(creditRefundTotal),
+      paymentMethods: { CASH: by(payments, "method", "CASH"), CARD: by(payments, "method", "CARD"), INSTAPAY: by(payments, "method", "INSTAPAY"), BANK_TRANSFER: by(payments, "method", "BANK_TRANSFER"), ELECTRONIC_WALLET: by(payments, "method", "ELECTRONIC_WALLET") },
+      prepaymentMethods: { CASH: by(credits, "method", "CASH"), CARD: by(credits, "method", "CARD"), INSTAPAY: by(credits, "method", "INSTAPAY"), BANK_TRANSFER: by(credits, "method", "BANK_TRANSFER"), ELECTRONIC_WALLET: by(credits, "method", "ELECTRONIC_WALLET") },
+      supplierPayments: centsToMoney(supplierPaymentTotal),
+      supplierPaymentMethods: { CASH: by(supplierPayments, "method", "CASH"), CARD: by(supplierPayments, "method", "CARD"), INSTAPAY: by(supplierPayments, "method", "INSTAPAY"), BANK_TRANSFER: by(supplierPayments, "method", "BANK_TRANSFER"), ELECTRONIC_WALLET: by(supplierPayments, "method", "ELECTRONIC_WALLET") },
+      cashSupplierPayments: centsToMoney(cashSupplierPayments),
+      supplierRefunds: centsToMoney(supplierRefundTotal),
+      cashSupplierRefunds: centsToMoney(cashSupplierRefunds),
+      cashSupplierPaymentReversals: by(supplierPaymentReversals, "method", "CASH"),
+      expenses: fmt(expenseTotal),
+      cashExpenses: by(expenses, "method", "CASH"),
+      cashPrepayments: by(credits, "method", "CASH"),
+      cashRefunds: fmt(cashRefunds),
+      cashPaymentReversals: by(paymentReversals, "method", "CASH"),
+      cashMovementIn: by(movements, "direction", "IN"),
+      cashMovementOut: by(movements, "direction", "OUT"),
+      openingCash: money(day?.opening_cash),
+      expectedPhysicalCash: fmt(expected),
+      cashDay: day ? { status: day.status, actualCountedCash: day.actual_counted_cash ? money(day.actual_counted_cash) : null, variance: day.variance ? money(day.variance) : null, version: day.version } : null,
+    };
   }
   async latestFinancialTransactions(clinicId: string, branchIds: string[], limit = 5) {
     if (!branchIds.length) return [];

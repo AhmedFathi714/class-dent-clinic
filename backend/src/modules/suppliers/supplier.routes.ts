@@ -1,2 +1,43 @@
-import{Router}from"express";import type{NextFunction,Response}from"express";import{requireAuth,type AuthenticatedRequest,type RequestAuthenticator}from"../../shared/middleware/auth.middleware";import{AppError}from"../../shared/errors/appError";import type{SupplierService}from"./application/supplier.service";import{SupplierController}from"./supplier.controller";import{GoodsReceiptService}from"./goods-receipt.service";export function createSupplierRouter(a:RequestAuthenticator,s:SupplierService){const r=Router(),c=new SupplierController(s),g=new GoodsReceiptService();r.use(requireAuth(a));r.get("/",c.list);r.post("/",c.create);r.get("/:id/ledger",c.ledger);r.post("/:id/invoices",c.invoice);r.post("/:id/payments",c.payment);r.get("/:id/goods-receipts",async(req:AuthenticatedRequest,res:Response,next:NextFunction)=>{try{if(!req.auth)throw new AppError("Authentication required",401,"AUTH_UNAUTHENTICATED");res.json({success:true,data:await g.list(req.auth,String(req.params.id))})}catch(e){next(e)}});r.post("/:id/goods-receipts",async(req:AuthenticatedRequest,res:Response,next:NextFunction)=>{try{if(!req.auth)throw new AppError("Authentication required",401,"AUTH_UNAUTHENTICATED");res.status(201).json({success:true,data:await g.create(req.auth,String(req.params.id),req.body)})}catch(e){next(e)}});return r}
+import { Router } from "express";
+import type { NextFunction, Response } from "express";
+import { requireAuth, type AuthenticatedRequest, type RequestAuthenticator } from "../../shared/middleware/auth.middleware";
+import { AppError } from "../../shared/errors/appError";
+import type { SupplierService } from "./application/supplier.service";
+import { SupplierController } from "./supplier.controller";
+import { GoodsReceiptService } from "./goods-receipt.service";
+
+export function createSupplierRouter(authenticator: RequestAuthenticator, service: SupplierService) {
+  const router = Router();
+  const controller = new SupplierController(service);
+  const goods = new GoodsReceiptService();
+  router.use(requireAuth(authenticator));
+  router.get("/", controller.list);
+  router.post("/", controller.create);
+  router.get("/:id/ledger", controller.ledger);
+  router.post("/:id/invoices", controller.invoice);
+  router.post("/:id/payments", controller.payment);
+  router.get("/:id/payment-commands/:idempotencyKey", controller.verifyPaymentOutcome);
+  router.get("/:id/commands/:operationType/:idempotencyKey", controller.verifyCommandOutcome);
+  router.post("/:id/payments/:paymentId/allocations", controller.allocatePayment);
+  router.post("/:id/payments/:paymentId/allocations/:allocationId/reverse", controller.reverseAllocation);
+  router.post("/:id/payments/:paymentId/corrections", controller.correctPayment);
+  router.post("/:id/payments/:paymentId/refunds", controller.refundPayment);
+  router.get("/:id/goods-receipts", async (request: AuthenticatedRequest, response: Response, next: NextFunction) => {
+    try {
+      if (!request.auth) throw new AppError("Authentication required", 401, "AUTH_UNAUTHENTICATED");
+      response.json({ success: true, data: await goods.list(request.auth, String(request.params.id)) });
+    } catch (error) {
+      next(error);
+    }
+  });
+  router.post("/:id/goods-receipts", async (request: AuthenticatedRequest, response: Response, next: NextFunction) => {
+    try {
+      if (!request.auth) throw new AppError("Authentication required", 401, "AUTH_UNAUTHENTICATED");
+      response.status(201).json({ success: true, data: await goods.create(request.auth, String(request.params.id), request.body) });
+    } catch (error) {
+      next(error);
+    }
+  });
+  return router;
+}
 

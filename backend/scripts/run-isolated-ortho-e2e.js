@@ -144,7 +144,9 @@ async function main() {
       if (request.status !== 'PARTIALLY_ISSUED' || line.requested_quantity !== '8.000' || line.issued_quantity !== '4.000' || line.returned_quantity !== '2.000' || balance.quantity !== '8.000') throw new Error('Daily supplies reconciliation failed')
       console.log('DAILY_SUPPLIES_RECONCILIATION_PASS requested=8 issued=4 returned=2 stock=8 persistentDatabaseChanged=false')
     } else await reconcile(db, JSON.parse(fs.readFileSync(resultPath, 'utf8')))
-    const evidenceTarget = path.resolve(backendRoot, '../.uat-evidence/ortho-e2e-001', new Date().toISOString().replaceAll(':', '-'))
+    const evidenceTarget = process.env.ORTHO_E2E_EVIDENCE_TARGET
+      ? path.resolve(process.env.ORTHO_E2E_EVIDENCE_TARGET)
+      : path.resolve(backendRoot, '../.uat-evidence/ortho-e2e-001', new Date().toISOString().replaceAll(':', '-'))
     fs.mkdirSync(path.dirname(evidenceTarget), { recursive: true })
     fs.cpSync(evidenceRoot, evidenceTarget, { recursive: true })
     console.log(`ORTHO_E2E_EVIDENCE=${evidenceTarget}`)

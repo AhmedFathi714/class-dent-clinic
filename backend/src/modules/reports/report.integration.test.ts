@@ -67,6 +67,116 @@ describe.skipIf(!enabled)("Reports PostgreSQL integration", () => {
     expect(report.finance).toHaveProperty("payments");
   });
 
+  it("reconciles branch-scoped supplier invoices, allocations, unallocated money, and refunds", async () => {
+    const branchId = context.branches[0].id;
+    const supplierId = randomUUID();
+    const invoiceId = randomUUID();
+    const paymentId = randomUUID();
+    await db("suppliers").insert({ id: supplierId, clinic_id: context.clinic.id, name: "Synthetic report supplier", status: "ACTIVE" });
+    try {
+      await db("supplier_invoices").insert({
+        id: invoiceId,
+        clinic_id: context.clinic.id,
+        supplier_id: supplierId,
+        branch_id: branchId,
+        invoice_number: `REPORT-${randomUUID()}`,
+        internal_reference: `SIV-${randomUUID()}`,
+        invoice_date: "2026-10-15",
+        amount: "300.00",
+        status: "POSTED",
+        idempotency_key: randomUUID(),
+        created_by: context.user.id,
+        record_origin: "ERP_V1",
+      });
+      await db("supplier_payments").insert({
+        id: paymentId,
+        clinic_id: context.clinic.id,
+        supplier_id: supplierId,
+        branch_id: branchId,
+        amount: "400.00",
+        method: "BANK_TRANSFER",
+        payment_date: "2026-10-15",
+        business_date: "2026-10-15",
+        internal_reference: `SPY-${randomUUID()}`,
+        external_reference: `REPORT-PAYMENT-${randomUUID()}`,
+        idempotency_key: randomUUID(),
+        created_by: context.user.id,
+        record_origin: "ERP_V1",
+      });
+      await db("supplier_payment_allocations").insert({
+        clinic_id: context.clinic.id,
+        supplier_id: supplierId,
+        branch_id: branchId,
+        supplier_payment_id: paymentId,
+        supplier_invoice_id: invoiceId,
+        amount: "300.00",
+        idempotency_key: randomUUID(),
+        created_by: context.user.id,
+      });
+      await db("supplier_refunds").insert({
+        clinic_id: context.clinic.id,
+        supplier_id: supplierId,
+        branch_id: branchId,
+        supplier_payment_id: paymentId,
+        amount: "20.00",
+        method: "BANK_TRANSFER",
+        refund_date: "2026-10-15",
+        business_date: "2026-10-15",
+        reference_number: `SRF-${randomUUID()}`,
+        idempotency_key: randomUUID(),
+        created_by: context.user.id,
+      });
+      const report = await service.overview(context, { from: "2026-10-15", to: "2026-10-15", branchId });
+      expect(report.suppliers).toMatchObject({
+        invoices: "300.00",
+        payments: "400.00",
+        allocated: "300.00",
+        refunds: "20.00",
+        unallocated: "80.00",
+        outstanding: "0.00",
+      });
+    } finally {
+      await db("supplier_refunds").where({ supplier_id: supplierId }).delete();
+      await db("supplier_payment_allocations").where({ supplier_id: supplierId }).delete();
+      await db("supplier_payment_evidence_claims").where({ supplier_id: supplierId }).delete();
+      await db("supplier_payments").where({ supplier_id: supplierId }).delete();
+      await db("supplier_invoices").where({ supplier_id: supplierId }).delete();
+      await db("suppliers").where({ id: supplierId }).delete();
+    }
+  });
+
+  it("scopes supplier payment and invoice allocation cohorts independently", async () => {
+    const branchId = context.branches[0].id;
+    const supplierId = randomUUID();
+    const oldInvoiceId = randomUUID();
+    const currentInvoiceId = randomUUID();
+    const currentPaymentId = randomUUID();
+    const oldPaymentId = randomUUID();
+    await db("suppliers").insert({ id: supplierId, clinic_id: context.clinic.id, name: "Synthetic cross-period supplier", status: "ACTIVE" });
+    try {
+      await db("supplier_invoices").insert([
+        { id: oldInvoiceId, clinic_id: context.clinic.id, supplier_id: supplierId, branch_id: branchId, invoice_number: `OLD-${randomUUID()}`, internal_reference: `SIV-${randomUUID()}`, invoice_date: "2026-09-30", amount: "100.00", status: "POSTED", idempotency_key: randomUUID(), created_by: context.user.id, record_origin: "ERP_V1" },
+        { id: currentInvoiceId, clinic_id: context.clinic.id, supplier_id: supplierId, branch_id: branchId, invoice_number: `NOW-${randomUUID()}`, internal_reference: `SIV-${randomUUID()}`, invoice_date: "2026-10-15", amount: "300.00", status: "POSTED", idempotency_key: randomUUID(), created_by: context.user.id, record_origin: "ERP_V1" },
+      ]);
+      await db("supplier_payments").insert([
+        { id: currentPaymentId, clinic_id: context.clinic.id, supplier_id: supplierId, branch_id: branchId, amount: "100.00", method: "BANK_TRANSFER", payment_date: "2026-10-15", business_date: "2026-10-15", internal_reference: `SPY-${randomUUID()}`, external_reference: `REPORT-CURRENT-${randomUUID()}`, idempotency_key: randomUUID(), created_by: context.user.id, record_origin: "ERP_V1" },
+        { id: oldPaymentId, clinic_id: context.clinic.id, supplier_id: supplierId, branch_id: branchId, amount: "300.00", method: "BANK_TRANSFER", payment_date: "2026-09-30", business_date: "2026-09-30", internal_reference: `SPY-${randomUUID()}`, external_reference: `REPORT-OLD-${randomUUID()}`, idempotency_key: randomUUID(), created_by: context.user.id, record_origin: "ERP_V1" },
+      ]);
+      await db("supplier_payment_allocations").insert([
+        { clinic_id: context.clinic.id, supplier_id: supplierId, branch_id: branchId, supplier_payment_id: currentPaymentId, supplier_invoice_id: oldInvoiceId, amount: "100.00", idempotency_key: randomUUID(), created_by: context.user.id },
+        { clinic_id: context.clinic.id, supplier_id: supplierId, branch_id: branchId, supplier_payment_id: oldPaymentId, supplier_invoice_id: currentInvoiceId, amount: "300.00", idempotency_key: randomUUID(), created_by: context.user.id },
+      ]);
+      const report = await service.overview(context, { from: "2026-10-01", to: "2026-10-31", branchId });
+      expect(report.suppliers).toMatchObject({ invoices: "300.00", payments: "100.00", allocated: "300.00", unallocated: "0.00", outstanding: "0.00" });
+    } finally {
+      await db("supplier_payment_allocations").where({ supplier_id: supplierId }).delete();
+      await db("supplier_payment_evidence_claims").where({ supplier_id: supplierId }).delete();
+      await db("supplier_payments").where({ supplier_id: supplierId }).delete();
+      await db("supplier_invoices").where({ supplier_id: supplierId }).delete();
+      await db("suppliers").where({ id: supplierId }).delete();
+    }
+  });
+
   it("rejects missing permission and inaccessible branch filters", async () => {
     await expect(service.overview({ ...context, permissions: [] }, { from: "2026-10-01", to: "2026-10-31" })).rejects.toMatchObject({ statusCode: 403 });
     await expect(service.overview(context, { from: "2026-10-01", to: "2026-10-31", branchId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb" })).rejects.toMatchObject({ statusCode: 403 });

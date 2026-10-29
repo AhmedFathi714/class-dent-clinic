@@ -1,7 +1,21 @@
 import type { Knex } from "knex";
 
 type Connection = Knex | Knex.Transaction;
-export type FinanceReferenceType = "PAY" | "RFD" | "REV" | "ADJ" | "EXP" | "CRD" | "CAP" | "CRF" | "CSH";
+export type FinanceReferenceType =
+  | "PAY"
+  | "RFD"
+  | "REV"
+  | "ADJ"
+  | "EXP"
+  | "CRD"
+  | "CAP"
+  | "CRF"
+  | "CSH"
+  | "SIV"
+  | "SPY"
+  | "SAL"
+  | "SPR"
+  | "SRF";
 
 export async function nextFinanceReference(connection: Connection, clinicId: string, type: FinanceReferenceType) {
   const result = await connection.raw<{ rows: Array<{ last_value: string }> }>(`

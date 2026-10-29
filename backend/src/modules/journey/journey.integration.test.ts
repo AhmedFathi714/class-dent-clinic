@@ -19,6 +19,8 @@ import { createFinanceRouter } from "../finance/finance.routes";
 import { createJourneyRouter } from "./journey.routes";
 import { errorMiddleware } from "../../shared/middleware/error.middleware";
 import { centsToMoney, moneyToCents } from "../../shared/money";
+import { SupplierService } from "../suppliers/application/supplier.service";
+import { KnexSupplierRepository } from "../suppliers/infrastructure/knex-supplier.repository";
 
 const enabled = process.env.RUN_DB_INTEGRATION === "true";
 const { assertSafeTestDatabase } = require("../../../scripts/test-database-guard") as { assertSafeTestDatabase: () => string };
@@ -1509,6 +1511,40 @@ describe.skipIf(!enabled)("Patient Journey V1 PostgreSQL integration", () => {
     expect(await db("cash_movements").where({ clinic_id: clinicId, idempotency_key: auditFailureKey }).count({ count: "*" }).first()).toMatchObject({ count: "0" });
     expect(await db("finance_idempotency_commands").where({ clinic_id: clinicId, operation_type: "CASH_MOVEMENT", idempotency_key: auditFailureKey }).count({ count: "*" }).first()).toMatchObject({ count: "0" });
     await journey.postCashMovement(ctx(ownerId, ownerPermissions), { branchId, amount: "200.00", direction: "OUT", reason: "Owner withdrawal", idempotencyKey: `cash-out-${patientId}` });
+    const supplierService = new SupplierService(new KnexSupplierRepository(db), () => new Date(now));
+    const supplierContext = ctx(ownerId, [...ownerPermissions, "suppliers.manage", "suppliers.view", "supplier_invoices.create", "supplier_payments.create"], ["OWNER"]);
+    const supplier = await supplierService.create(supplierContext, { name: `Synthetic cash supplier ${patientId}` }) as { id: string };
+    const supplierInvoice = await supplierService.invoice(supplierContext, supplier.id, {
+      branchId,
+      invoiceNumber: `CASH-${patientId}`,
+      invoiceDate: "2026-10-12",
+      amount: "400.00",
+      idempotencyKey: `supplier-invoice-${patientId}`,
+    }) as { id: string };
+    const cashSupplierPayment = await supplierService.payment(supplierContext, supplier.id, {
+      branchId,
+      amount: "500.00",
+      method: "CASH",
+      paymentDate: "2026-10-12",
+      externalReference: `CASH-SUPPLIER-${patientId}`,
+      idempotencyKey: `supplier-cash-${patientId}`,
+      allocations: [{ invoiceId: supplierInvoice.id, amount: "400.00" }],
+    }) as { id: string };
+    await supplierService.payment(supplierContext, supplier.id, {
+      branchId,
+      amount: "100.00",
+      method: "BANK_TRANSFER",
+      paymentDate: "2026-10-12",
+      externalReference: `BANK-SUPPLIER-${patientId}`,
+      idempotencyKey: `supplier-bank-${patientId}`,
+      allocations: [],
+    });
+    await supplierService.refundPayment(supplierContext, supplier.id, cashSupplierPayment.id, {
+      amount: "20.00",
+      method: "CASH",
+      refundDate: "2026-10-12",
+      idempotencyKey: `supplier-refund-${patientId}`,
+    });
     const summary: any = await journey.dailySummary(ctx(ownerId, ownerPermissions), { branchId, date: "2026-10-12" });
     const expectedMovementIn = centsToMoney(moneyToCents("1000.00") + moneyToCents("25.00") + moneyToCents(persistedChangedIntent.amount));
     const expectedPhysicalCash = centsToMoney(
@@ -1516,7 +1552,9 @@ describe.skipIf(!enabled)("Patient Journey V1 PostgreSQL integration", () => {
       + moneyToCents("700.00")
       + moneyToCents(expectedMovementIn)
       - moneyToCents("310.00")
-      - moneyToCents("200.00"),
+      - moneyToCents("200.00")
+      - moneyToCents("500.00")
+      + moneyToCents("20.00"),
     );
     expect(summary).toMatchObject({
       payments: "950.00",
@@ -1529,19 +1567,48 @@ describe.skipIf(!enabled)("Patient Journey V1 PostgreSQL integration", () => {
       cashPaymentReversals: "0.00",
       cashMovementIn: expectedMovementIn,
       cashMovementOut: "200.00",
+      supplierPayments: "600.00",
+      cashSupplierPayments: "500.00",
+      supplierRefunds: "20.00",
+      cashSupplierRefunds: "20.00",
       expectedPhysicalCash,
     });
-    await journey.closeCashDay(ctx(ownerId, ownerPermissions), { branchId, date: "2026-10-12", actualCountedCash: "1335.00", note: "Fixture variance" });
+    await expect(journey.closeCashDay(ctx(ownerId, ownerPermissions), {
+      branchId,
+      date: "2026-10-12",
+      actualCountedCash: centsToMoney(moneyToCents(expectedPhysicalCash) + 100n),
+      note: "A note must not force a mismatched normal close",
+    })).rejects.toMatchObject({ code: "CASH_DAY_VARIANCE", statusCode: 409 });
+    await journey.closeCashDay(ctx(ownerId, ownerPermissions), { branchId, date: "2026-10-12", actualCountedCash: expectedPhysicalCash });
     await expect(journey.postExpense(ctx(ownerId, ownerPermissions), { branchId, categoryId: expenseCategoryId, amount: "1.00", method: "CASH", paidTo: "Fixture supplier", description: "Late", idempotencyKey: `late-${patientId}` })).rejects.toMatchObject({ code: "CASH_DAY_CLOSED" });
     await journey.reopenCashDay(ctx(ownerId,ownerPermissions,["OWNER"]),{branchId,date:"2026-10-12",reason:"Correction required"});
     await journey.postExpense(ctx(ownerId,ownerPermissions),{branchId,categoryId:expenseCategoryId,amount:"1.00",method:"CASH",paidTo:"Fixture supplier",description:"After audited reopen",idempotencyKey:`reopen-${patientId}`});
     const expectedAfterReopen = (await journey.dailySummary(ctx(ownerId, ownerPermissions), { branchId, date: "2026-10-12" })).expectedPhysicalCash;
-    const concurrentClose = await Promise.allSettled([
+    const supplierRaceKey = `supplier-close-race-${patientId}`;
+    const [supplierCloseResult, supplierPaymentResult] = await Promise.allSettled([
       journey.closeCashDay(ctx(ownerId, ownerPermissions), { branchId, date: "2026-10-12", actualCountedCash: expectedAfterReopen }),
-      journey.closeCashDay(ctx(ownerId, ownerPermissions), { branchId, date: "2026-10-12", actualCountedCash: expectedAfterReopen }),
+      supplierService.payment(supplierContext, supplier.id, {
+        branchId,
+        amount: "5.00",
+        method: "CASH",
+        paymentDate: "2026-10-12",
+        externalReference: `CASH-RACE-${patientId}`,
+        idempotencyKey: supplierRaceKey,
+        allocations: [],
+      }),
     ]);
-    expect(concurrentClose.filter((result) => result.status === "fulfilled")).toHaveLength(1);
-    expect(concurrentClose.filter((result) => result.status === "rejected")).toHaveLength(1);
+    if (supplierCloseResult.status === "fulfilled") {
+      expect(supplierPaymentResult.status).toBe("rejected");
+      expect((supplierPaymentResult as PromiseRejectedResult).reason).toMatchObject({ code: "CASH_DAY_CLOSED" });
+      expect(await db("supplier_payments").where({ idempotency_key: supplierRaceKey })).toHaveLength(0);
+      expect(await db("finance_idempotency_commands").where({ idempotency_key: supplierRaceKey })).toHaveLength(0);
+    } else {
+      expect(supplierCloseResult.reason).toMatchObject({ code: "CASH_DAY_VARIANCE" });
+      expect(supplierPaymentResult.status).toBe("fulfilled");
+      expect(await db("supplier_payments").where({ idempotency_key: supplierRaceKey })).toHaveLength(1);
+      const finalExpected = (await journey.dailySummary(ctx(ownerId, ownerPermissions), { branchId, date: "2026-10-12" })).expectedPhysicalCash;
+      await journey.closeCashDay(ctx(ownerId, ownerPermissions), { branchId, date: "2026-10-12", actualCountedCash: finalExpected });
+    }
   });
 
   it("allows Reception to open and close Daily Cash while only Owner can reopen", async () => {
@@ -1564,7 +1631,7 @@ describe.skipIf(!enabled)("Patient Journey V1 PostgreSQL integration", () => {
       expect(await db("cash_movements").where({ clinic_id: clinicId, idempotency_key: raceKey }).count({ count: "*" }).first()).toMatchObject({ count: "0" });
       expect(await db("finance_idempotency_commands").where({ clinic_id: clinicId, operation_type: "CASH_MOVEMENT", idempotency_key: raceKey }).count({ count: "*" }).first()).toMatchObject({ count: "0" });
     } else {
-      expect(closeResult.reason).toMatchObject({ code: "CASH_VARIANCE_NOTE_REQUIRED" });
+      expect(closeResult.reason).toMatchObject({ code: "CASH_DAY_VARIANCE" });
       expect(movementResult.status).toBe("fulfilled");
       expect(await db("cash_movements").where({ clinic_id: clinicId, idempotency_key: raceKey }).count({ count: "*" }).first()).toMatchObject({ count: "1" });
       expect(await db("finance_idempotency_commands").where({ clinic_id: clinicId, operation_type: "CASH_MOVEMENT", idempotency_key: raceKey }).count({ count: "*" }).first()).toMatchObject({ count: "1" });
