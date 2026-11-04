@@ -133,7 +133,7 @@ test('normal-token live authorization revocation clears every Patient 360 sensit
       expect(financeBody).not.toContain(fixture.patientId)
       expect(financeBody).not.toContain('summary')
     }
-    if(attachmentId){const download=await request.get(`/api/documents/attachments/${attachmentId}/content`,{headers:{Authorization:`Bearer ${token}`}});expect(download.status()).toBe(403)}
+    if(attachmentId){const download=await request.get(`/api/documents/attachments/${attachmentId}/content`,{headers:{Authorization:`Bearer ${token}`}});expect(download.status()).toBe(404)}
     await expect(marker()).toHaveCount(0,{timeout:3_000})
     await expect(page.getByRole('heading',{name:'مريض تجريبي للمستندات'})).toHaveCount(0)
     const removedAt=Date.now(),detectionMs=removedAt-revokedAt

@@ -37,6 +37,7 @@ const DailySuppliesPage=lazy(()=>import('../../features/inventory/pages/DailySup
 const SuppliersPage=lazy(()=>import('../../features/suppliers/pages/SuppliersPage').then(module=>({default:module.SuppliersPage})))
 const CompensationPage=lazy(()=>import('../../features/team/pages/CompensationPage').then(module=>({default:module.CompensationPage})))
 const ReportsPage=lazy(()=>import('../../features/reports/ReportsPage').then(module=>({default:module.ReportsPage})))
+const FinanceViewerPage=lazy(()=>import('../../features/finance-viewer/pages/FinanceViewerPage').then(module=>({default:module.FinanceViewerPage})))
 const SettingsPage=lazy(()=>import('../../features/settings/SettingsPage').then(module=>({default:module.SettingsPage})))
 const DoctorsPage=lazy(()=>import('../../features/doctors/pages/DoctorsPage').then(module=>({default:module.DoctorsPage})))
 const PatientDocumentPrintPage=lazy(()=>import('../../features/patients/pages/PatientDocumentPrintPage').then(module=>({default:module.PatientDocumentPrintPage})))
@@ -101,6 +102,7 @@ export function AppRouter() {
         <Route path="inventory/daily-supplies" element={<RequirePermission permissions={['inventory.request']}><DailySuppliesPage /></RequirePermission>} />
         <Route path="suppliers" element={<RequirePermission permissions={['suppliers.view']}><SuppliersPage /></RequirePermission>} />
         <Route path="reports" element={<RequirePermission permissions={['reports.view']}><ReportsPage /></RequirePermission>} />
+        <Route path="finance/viewer" element={<RequirePermission permissions={['finance.viewer.read']}><FinanceViewerPage /></RequirePermission>} />
         <Route path="users" element={<Navigate to="/team" replace />} />
         <Route path="team" element={<RequirePermission permissions={['employees.view']}><TeamPage /></RequirePermission>} />
         <Route path="team/:employeeId" element={<RequirePermission permissions={['employees.view']}><TeamProfilePage /></RequirePermission>} />

@@ -2,6 +2,7 @@ import type { Permission } from '../../../shared/types/auth'
 
 export function defaultWorkspace(permissions: readonly Permission[]) {
   const has = (permission: Permission) => permissions.includes(permission)
+  if (has('finance.viewer.read')) return '/finance/viewer'
   if (has('reports.view')) return '/dashboard'
   if (has('visits.view') && has('visits.start')) return '/doctor'
   if (has('appointments.view') && has('appointments.check_in')) return '/reception/today'

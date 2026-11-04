@@ -16,6 +16,7 @@ import {
   UsersRound,
   Truck,
   Banknote,
+  BadgeDollarSign,
   ListTodo,
   type LucideIcon,
 } from 'lucide-react'
@@ -32,6 +33,7 @@ export interface NavigationItem {
 }
 
 export const NAVIGATION_ITEMS: NavigationItem[] = [
+  { label: 'نظرة مالية', path: '/finance/viewer', icon: BadgeDollarSign, permissions: ['finance.viewer.read'], roles: ['FINANCE_VIEWER'], section: 'workspace' },
   { label: 'مركز العمل', path: '/operations/work-center', icon: ListTodo, permissions: ['operations.work.view'], section: 'workspace' },
   { label: 'الرئيسية', path: '/dashboard', icon: LayoutDashboard, permissions: ['reports.view'], roles: ['OWNER'], section: 'workspace' },
   { label: 'الاستقبال', path: '/reception/today', icon: CalendarCheck2, allPermissions: ['appointments.view', 'appointments.check_in'], roles: ['OWNER'], section: 'workspace' },

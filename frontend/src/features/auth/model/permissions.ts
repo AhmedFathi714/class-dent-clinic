@@ -6,6 +6,7 @@ export const ROLE_LABELS: Record<UserRole, string> = {
   CALL_CENTER: 'خدمة العملاء',
   CONFIRMATION_AGENT: 'مسؤول تأكيد المواعيد',
   DOCTOR: 'طبيب',
+  FINANCE_VIEWER: 'مراجع مالي',
 }
 
 export function hasPermission(

@@ -66,6 +66,10 @@ describe.skipIf(!enabled)("Settings and compensation PostgreSQL integration", ()
     expect(await db("role_permissions").where({ role_id: roleId }).count<{ count: string }>("* as count").first()).toMatchObject({ count: "2" });
     const ownerRole = await db("roles").where({ clinic_id: clinicId, code: "OWNER" }).first();
     await expect(settings.setRolePermissions(context(), ownerRole.id, { permissions: [] })).rejects.toMatchObject({ code: "OWNER_ROLE_PROTECTED" });
+    const financeViewerRole = await db("roles").where({ clinic_id: clinicId, code: "FINANCE_VIEWER" }).first();
+    await expect(settings.setRolePermissions(context(), financeViewerRole.id, { permissions: ["finance.viewer.read", "reports.view"] })).rejects.toMatchObject({ code: "FINANCE_VIEWER_ROLE_PROTECTED" });
+    await expect(settings.setRolePermissions(context(), roleId, { permissions: ["patients.view", "finance.viewer.read"] })).rejects.toMatchObject({ code: "FINANCE_VIEWER_PERMISSION_RESERVED" });
+    expect(await db("role_permissions as mapping").join("permissions as permission", "permission.id", "mapping.permission_id").where({ "mapping.role_id": financeViewerRole.id }).pluck("permission.code")).toEqual(["finance.viewer.read"]);
   });
 
   it("manages expense categories and preserves effective-dated salary history with manual adjustments", async () => {

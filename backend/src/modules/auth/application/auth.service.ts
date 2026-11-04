@@ -14,6 +14,7 @@ import type {
   CreatedRefreshToken,
   TokenService,
 } from "../contracts/token-service";
+import { assertAllowedAuthorizationScope } from "../domain/role-combination-policy";
 
 const MAXIMUM_LOGIN_ATTEMPTS = 5;
 
@@ -229,6 +230,7 @@ export class AuthService {
     const { userId, sessionId } = this.tokenService.verifyAccessToken(accessToken);
     const context = await this.repository.getAuthorizationStatus(userId, sessionId, new Date());
     if (!context || !context.isActive) throw this.unauthenticated();
+    assertAllowedAuthorizationScope(context.roles, context.permissions, 403);
     const { isActive: _isActive, ...safeContext } = context;
     return safeContext;
   }
@@ -286,6 +288,7 @@ export class AuthService {
   private async loadActiveContext(userId: string): Promise<AuthContext> {
     const context = await this.repository.getAuthContext(userId);
     if (!context || !context.isActive) throw this.unauthenticated();
+    assertAllowedAuthorizationScope(context.roles, context.permissions, 403);
     const { isActive: _isActive, ...safeContext } = context;
     return safeContext;
   }

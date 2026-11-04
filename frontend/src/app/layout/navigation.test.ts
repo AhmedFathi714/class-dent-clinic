@@ -14,4 +14,8 @@ it('shows Owner only implemented owner modules', () => { expect(labels('OWNER', 
   it('keeps patient search available without duplicating it in Call Center primary navigation', () => { expect(labels('CALL_CENTER',['operations.work.view','waitlist.view','followups.manage','appointments.view','appointments.create','appointments.communication.manage','patients.view','patients.search','doctor_schedules.view','leads.view'])).toEqual(['مركز العمل','شغل اليوم','العملاء المحتملون','الحجوزات','التأكيدات','المتابعات','انتظار موعد','جدول الأطباء']) })
   it('limits Confirmation Agent navigation to appointment confirmations', () => { expect(labels('CONFIRMATION_AGENT',['appointments.view','appointments.cancel','appointments.communication.view','appointments.communication.manage','contact_attempts.create','notifications.view'])).toEqual(['التأكيدات']) })
   it('shows the Doctor only connected work, today and own schedule', () => { expect(labels('DOCTOR',['operations.work.view','laboratory.view','visits.view','visits.start','patients.view','patients.search','doctor_schedules.view_own'])).toEqual(['مركز العمل','مرضاي اليوم','جدولي']) })
+  it('isolates Finance Viewer to the dedicated read-only workspace', () => {
+    expect(labels('FINANCE_VIEWER', ['finance.viewer.read'])).toEqual(['نظرة مالية'])
+    expect(labels('FINANCE_VIEWER', ['reports.view', 'patients.view', 'payments.view'])).toEqual([])
+  })
 })

@@ -1,6 +1,7 @@
 import type { Knex } from "knex";
 import { db } from "../../shared/database/knex";
 import { doctorCanAccessCurrentPatient } from "../../shared/authorization/doctor-patient-access";
+import { patientHasBranchRelationship } from "../../shared/authorization/patient-branch-access";
 
 type Connection = Knex | Knex.Transaction;
 type Row = Record<string, any>;
@@ -13,6 +14,9 @@ export class DocumentRepository {
   }
 
   patient(clinicId: string, patientId: string) { return this.connection("patients").where({ clinic_id: clinicId, id: patientId }).first(); }
+  patientHasBranchRelationship(clinicId: string, patientId: string, branchIds: string[]) {
+    return patientHasBranchRelationship(this.connection, clinicId, patientId, branchIds);
+  }
   attachmentByRetry(clinicId: string, userId: string, key: string) { return this.connection("patient_attachments").where({ clinic_id: clinicId, uploaded_by: userId, idempotency_key: key }).first(); }
   attachment(clinicId: string, id: string) { return this.connection("patient_attachments").where({ clinic_id: clinicId, id }).first(); }
   lockAttachment(clinicId: string, id: string) { return this.connection("patient_attachments").where({ clinic_id: clinicId, id }).forUpdate().first(); }

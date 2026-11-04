@@ -47,6 +47,8 @@ import { requestObservabilityMiddleware } from "./shared/middleware/request-obse
 import metricsRouter from "./modules/health/metrics.routes";
 import { createCrmModule } from "./modules/crm/crm.factory";
 import { createCrmRouter } from "./modules/crm/crm.routes";
+import { createFinanceViewerModule } from "./modules/finance/viewer/finance-viewer.factory";
+import { createFinanceViewerRouter } from "./modules/finance/viewer/finance-viewer.routes";
 
 const app = express();
 const journeyModule = createJourneyModule();
@@ -61,6 +63,7 @@ app.use("/api/internal", createClinicAccessMiddleware(), metricsRouter);
 app.use("/api", createClinicAccessMiddleware());
 app.use("/api/auth", authRouter);
 app.use("/api/finance", createFinanceRouter(authModule.authService, createFinanceModule()));
+app.use("/api/finance-viewer", createFinanceViewerRouter(authModule.authService, createFinanceViewerModule()));
 app.use('/api/orthodontic-agreements', createAgreementRouter(authModule.authService, createAgreementModule()));
 app.use('/api/treatment-billing', createTreatmentBillingRouter(authModule.authService));
 app.use('/api/documents', createDocumentRouter(authModule.authService, createDocumentModule()));

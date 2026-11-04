@@ -1,11 +1,17 @@
 import { randomUUID } from "node:crypto";
-import { cp, mkdtemp, readFile, rm } from "node:fs/promises";
+import { cp, mkdtemp, readFile, readdir, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import express from "express";
+import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { db } from "../../shared/database/knex";
+import { errorMiddleware } from "../../shared/middleware/error.middleware";
+import { notFoundMiddleware } from "../../shared/middleware/not-found.middleware";
+import type { RequestAuthenticator } from "../../shared/middleware/auth.middleware";
 import type { AuthContext } from "../auth/auth.types";
 import { DocumentRepository } from "./document.repository";
+import { createDocumentRouter } from "./document.routes";
 import { DocumentService } from "./document.service";
 import { LocalPrivateObjectStorage } from "./infrastructure/local-private-object-storage";
 
@@ -25,6 +31,7 @@ describe.skipIf(!enabled)(
       ownerId = "",
       receptionId = "",
       patientId = "",
+      otherBranchPatientId = "",
       root = "";
     const png = Buffer.from(
       "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
@@ -74,6 +81,71 @@ describe.skipIf(!enabled)(
       idempotencyKey: key,
       ...overrides,
     });
+    const encodedMetadata = (value: Record<string, unknown>) =>
+      Buffer.from(JSON.stringify(value), "utf8").toString("base64url");
+    const uploadApp = () => {
+      const receptionPermissions = [
+        "patient_documents.list",
+        "patient_documents.upload_administrative",
+        "patient_documents.download_administrative",
+        "patient_documents.print_financial",
+      ];
+      const contexts: Record<string, AuthContext> = {
+        finance: {
+          ...context(receptionId, ["finance.viewer.read"]),
+          roles: ["FINANCE_VIEWER"],
+        },
+        noUpload: {
+          ...context(receptionId, ["appointments.view"]),
+          roles: ["CALL_CENTER"],
+        },
+        reception: context(receptionId, receptionPermissions),
+        revokedList: context(receptionId, ["patient_documents.list"]),
+        revokedQuarantine: context(receptionId, ["patient_documents.quarantine"]),
+        clinicalOnly: {
+          ...context(receptionId, [
+            "patient_documents.download_clinical",
+            "patients.view_clinical",
+          ]),
+          roles: ["DOCTOR"],
+        },
+        clinicalUploader: {
+          ...context(receptionId, [
+            "patient_documents.upload_clinical",
+            "patients.view_clinical",
+          ]),
+          roles: ["DOCTOR"],
+        },
+        revokedBranch: context(receptionId, receptionPermissions, []),
+      };
+      const authenticator: RequestAuthenticator = {
+        authenticateRequest: async (token) => ({
+          context: contexts[token] ?? contexts.noUpload,
+          sessionId: token,
+        }),
+      };
+      const app = express();
+      app.use(express.json());
+      app.use("/api/documents", createDocumentRouter(authenticator, service()));
+      app.use(notFoundMiddleware);
+      app.use(errorMiddleware);
+      return app;
+    };
+    const postUpload = (
+      app: ReturnType<typeof express>,
+      token: string,
+      targetPatientId: string,
+      input: Record<string, unknown>,
+      body = png,
+    ) => request(app)
+      .post(`/api/documents/patients/${targetPatientId}/attachments`)
+      .set("Authorization", `Bearer ${token}`)
+      .set("Content-Type", "application/octet-stream")
+      .set("X-Document-Metadata", encodedMetadata(input))
+      .send(body);
+    const storageFiles = async () => (await readdir(root, { recursive: true }))
+      .filter((entry) => !entry.endsWith(".DS_Store"))
+      .sort();
 
     beforeAll(async () => {
       root = await mkdtemp(path.join(os.tmpdir(), "class-dent-documents-"));
@@ -114,10 +186,299 @@ describe.skipIf(!enabled)(
         created_by: ownerId,
         updated_by: ownerId,
       });
+      await db("patient_registration_origins").insert({
+        clinic_id: clinicId,
+        patient_id: patientId,
+        branch_id: branchId,
+        registered_by: ownerId,
+        idempotency_key: "document-patient-origin-branch-a",
+      });
+      otherBranchPatientId = randomUUID();
+      await db("patients").insert({
+        id: otherBranchPatientId,
+        clinic_id: clinicId,
+        file_number: "DOC-000002",
+        full_name: "Synthetic Other Branch Document Patient",
+        phone: "01000000889",
+        normalized_phone: "201000000889",
+        status: "ACTIVE",
+        created_by: ownerId,
+        updated_by: ownerId,
+      });
+      await db("patient_registration_origins").insert({
+        clinic_id: clinicId,
+        patient_id: otherBranchPatientId,
+        branch_id: otherBranchId,
+        registered_by: ownerId,
+        idempotency_key: "document-patient-origin-branch-b",
+      });
     });
     afterAll(async () => {
       await rm(root, { recursive: true, force: true });
       await db.destroy();
+    });
+
+    it("denies callers without document-upload capability before body parsing or patient lookup without side effects", async () => {
+      const app = uploadApp();
+      const missingPatientId = randomUUID();
+      const attachmentCountBefore = await db("patient_attachments").count<{ count: string }>("* as count").first();
+      const auditCountBefore = await db("audit_logs").count<{ count: string }>("* as count").first();
+      const filesBefore = await storageFiles();
+
+      for (const token of ["finance", "noUpload"]) {
+        for (const targetPatientId of [patientId, missingPatientId, otherBranchPatientId]) {
+          const response = await postUpload(
+            app,
+            token,
+            targetPatientId,
+            metadata(`document-oracle-${token}-${targetPatientId}`),
+          );
+          expect(response.status).toBe(403);
+          expect(response.body.error).toMatchObject({ code: "AUTH_FORBIDDEN" });
+        }
+      }
+
+      const missingMetadata = await request(app)
+        .post(`/api/documents/patients/${patientId}/attachments`)
+        .set("Authorization", "Bearer finance")
+        .set("Content-Type", "application/octet-stream")
+        .send(png);
+      expect(missingMetadata.status).toBe(403);
+      expect(missingMetadata.body.error).toMatchObject({ code: "AUTH_FORBIDDEN" });
+      expect(await db("patient_attachments").count<{ count: string }>("* as count").first()).toEqual(attachmentCountBefore);
+      expect(await db("audit_logs").count<{ count: string }>("* as count").first()).toEqual(auditCountBefore);
+      expect(await storageFiles()).toEqual(filesBefore);
+    });
+
+    it("enforces the requested document category permission before patient lookup", async () => {
+      const app = uploadApp();
+      const missingPatientId = randomUUID();
+      for (const targetPatientId of [patientId, missingPatientId]) {
+        const response = await postUpload(
+          app,
+          "reception",
+          targetPatientId,
+          metadata(`document-category-oracle-${targetPatientId}`, {
+            category: "RADIOGRAPH",
+          }),
+        );
+        expect(response.status).toBe(403);
+        expect(response.body.error).toMatchObject({ code: "AUTH_FORBIDDEN" });
+      }
+    });
+
+    it("hides patient existence from clinical uploaders without a current Doctor relationship", async () => {
+      const app = uploadApp();
+      const attachmentCountBefore = await db("patient_attachments").count<{ count: string }>("* as count").first();
+      const auditCountBefore = await db("audit_logs").count<{ count: string }>("* as count").first();
+      const filesBefore = await storageFiles();
+
+      for (const targetPatientId of [patientId, randomUUID()]) {
+        const response = await postUpload(
+          app,
+          "clinicalUploader",
+          targetPatientId,
+          metadata(`document-clinical-patient-oracle-${targetPatientId}`, {
+            category: "RADIOGRAPH",
+          }),
+        );
+        expect(response.status).toBe(404);
+        expect(response.body.error).toMatchObject({ code: "PATIENT_NOT_FOUND" });
+      }
+
+      expect(await db("patient_attachments").count<{ count: string }>("* as count").first()).toEqual(attachmentCountBefore);
+      expect(await db("audit_logs").count<{ count: string }>("* as count").first()).toEqual(auditCountBefore);
+      expect(await storageFiles()).toEqual(filesBefore);
+    });
+
+    it("keeps authorized upload, not-found, and patient branch authorization distinct", async () => {
+      const app = uploadApp();
+      const permitted = await postUpload(
+        app,
+        "reception",
+        patientId,
+        metadata("document-authorized-http-0013"),
+      );
+      expect(permitted.status).toBe(201);
+
+      const missing = await postUpload(
+        app,
+        "reception",
+        randomUUID(),
+        metadata("document-authorized-missing-0014"),
+      );
+      expect(missing.status).toBe(404);
+      expect(missing.body.error).toMatchObject({ code: "PATIENT_NOT_FOUND" });
+
+      const crossBranch = await postUpload(
+        app,
+        "reception",
+        otherBranchPatientId,
+        metadata("document-authorized-cross-branch-0015"),
+      );
+      expect(crossBranch.status).toBe(404);
+      expect(crossBranch.body.error).toMatchObject({ code: "PATIENT_NOT_FOUND" });
+    });
+
+    it("denies document download before attachment lookup for callers without generic download capability", async () => {
+      const attachment = await service().upload(
+        context(),
+        patientId,
+        metadata("document-download-oracle-fixture-0016"),
+        png,
+      );
+      const app = uploadApp();
+      const auditBefore = await db("audit_logs").where({
+        action: "PATIENT_ATTACHMENT_DOWNLOADED",
+        entity_id: attachment.id,
+      }).count<{ count: string }>("* as count").first();
+      const filesBefore = await storageFiles();
+      let attachmentLookups = 0;
+      const countAttachmentLookup = (query: { sql?: string }) => {
+        if (query.sql?.includes('from "patient_attachments"')) attachmentLookups += 1;
+      };
+      db.on("query", countAttachmentLookup);
+      try {
+        for (const token of ["finance", "noUpload"]) {
+          const existing = await request(app)
+            .get(`/api/documents/attachments/${attachment.id}/content`)
+            .set("Authorization", `Bearer ${token}`);
+          const missing = await request(app)
+            .get(`/api/documents/attachments/${randomUUID()}/content`)
+            .set("Authorization", `Bearer ${token}`);
+          for (const response of [existing, missing]) {
+            expect(response.status).toBe(403);
+            expect(response.body.error).toMatchObject({ code: "AUTH_FORBIDDEN" });
+            expect(JSON.stringify(response.body)).not.toMatch(/DOCUMENT_NOT_FOUND|synthetic\.png|PATIENT_DOCUMENT/i);
+          }
+        }
+      } finally {
+        db.off("query", countAttachmentLookup);
+      }
+      expect(attachmentLookups).toBe(0);
+      expect(await db("audit_logs").where({
+        action: "PATIENT_ATTACHMENT_DOWNLOADED",
+        entity_id: attachment.id,
+      }).count<{ count: string }>("* as count").first()).toEqual(auditBefore);
+      expect(await storageFiles()).toEqual(filesBefore);
+    });
+
+    it("closes patient attachment-list branch or partial-permission oracles", async () => {
+      const app = uploadApp();
+      const missingPatientId = randomUUID();
+
+      for (const targetPatientId of [patientId, missingPatientId]) {
+        const partialList = await request(app)
+          .get(`/api/documents/patients/${targetPatientId}/attachments`)
+          .set("Authorization", "Bearer revokedList");
+        expect(partialList.status).toBe(403);
+        expect(partialList.body.error).toMatchObject({ code: "AUTH_FORBIDDEN" });
+      }
+
+      await request(app)
+        .get(`/api/documents/patients/${patientId}/attachments`)
+        .set("Authorization", "Bearer reception")
+        .expect(200);
+      const crossBranchList = await request(app)
+        .get(`/api/documents/patients/${otherBranchPatientId}/attachments`)
+        .set("Authorization", "Bearer reception");
+      expect(crossBranchList.status).toBe(404);
+      expect(crossBranchList.body.error).toMatchObject({ code: "PATIENT_NOT_FOUND" });
+    });
+
+    it("closes agreement-version patient branch oracle while preserving authorized reads", async () => {
+      const app = uploadApp();
+      await request(app)
+        .get(`/api/documents/patients/${patientId}/agreement-versions`)
+        .set("Authorization", "Bearer reception")
+        .expect(200);
+      const crossBranchVersions = await request(app)
+        .get(`/api/documents/patients/${otherBranchPatientId}/agreement-versions`)
+        .set("Authorization", "Bearer reception");
+      expect(crossBranchVersions.status).toBe(404);
+      expect(crossBranchVersions.body.error).toMatchObject({ code: "PATIENT_NOT_FOUND" });
+    });
+
+    it("closes quarantine lookup-before-category-authorization oracle without writes", async () => {
+      const attachment = await service().upload(
+        context(),
+        patientId,
+        metadata("document-endpoint-audit-fixture-0017"),
+        png,
+      );
+      const app = uploadApp();
+      const missingAttachmentId = randomUUID();
+      const rowBefore = await db("patient_attachments").where({ id: attachment.id }).first();
+      const auditBefore = await db("audit_logs").count<{ count: string }>("* as count").first();
+
+      for (const targetAttachmentId of [attachment.id, missingAttachmentId]) {
+        const response = await request(app)
+          .post(`/api/documents/attachments/${targetAttachmentId}/quarantine`)
+          .set("Authorization", "Bearer revokedQuarantine")
+          .send({ reason: "Synthetic revoked permission attempt" });
+        expect(response.status).toBe(403);
+        expect(response.body.error).toMatchObject({ code: "AUTH_FORBIDDEN" });
+      }
+
+      expect(await db("patient_attachments").where({ id: attachment.id }).first()).toEqual(rowBefore);
+      expect(await db("audit_logs").count<{ count: string }>("* as count").first()).toEqual(auditBefore);
+    });
+
+    it("closes print-snapshot patient lookup-before-authorization oracle without audit writes", async () => {
+      const app = uploadApp();
+      const missingPatientId = randomUUID();
+      const auditBefore = await db("audit_logs").count<{ count: string }>("* as count").first();
+      for (const token of ["finance", "noUpload"]) {
+        for (const targetPatientId of [patientId, missingPatientId]) {
+          const response = await request(app)
+            .post(`/api/documents/patients/${targetPatientId}/print-snapshots`)
+            .set("Authorization", `Bearer ${token}`)
+            .send({ type: "ACCOUNT_STATEMENT" });
+          expect(response.status).toBe(403);
+          expect(response.body.error).toMatchObject({ code: "AUTH_FORBIDDEN" });
+        }
+      }
+      expect(await db("audit_logs").count<{ count: string }>("* as count").first()).toEqual(auditBefore);
+    });
+
+    it("hides existing attachment metadata outside category and branch scope while preserving authorized download", async () => {
+      const branchAAttachment = await service().upload(
+        context(),
+        patientId,
+        metadata("document-download-matrix-branch-a-0018"),
+        png,
+      );
+      const otherBranchOwner = context(ownerId, [
+        "patient_documents.list",
+        "patient_documents.upload_administrative",
+        "patient_documents.download_administrative",
+        "patient_documents.quarantine",
+      ], [otherBranchId]);
+      const branchBAttachment = await service().upload(
+        otherBranchOwner,
+        otherBranchPatientId,
+        metadata("document-download-matrix-branch-b-0019", { branchId: otherBranchId }),
+        png,
+      );
+      const app = uploadApp();
+
+      await request(app)
+        .get(`/api/documents/attachments/${branchAAttachment.id}/content`)
+        .set("Authorization", "Bearer reception")
+        .expect(200);
+
+      for (const [token, attachmentId] of [
+        ["clinicalOnly", branchAAttachment.id],
+        ["revokedBranch", branchAAttachment.id],
+        ["reception", branchBAttachment.id],
+      ]) {
+        const response = await request(app)
+          .get(`/api/documents/attachments/${attachmentId}/content`)
+          .set("Authorization", `Bearer ${token}`);
+        expect(response.status).toBe(404);
+        expect(response.body.error).toMatchObject({ code: "DOCUMENT_NOT_FOUND" });
+        expect(JSON.stringify(response.body)).not.toMatch(/synthetic\.png|PATIENT_DOCUMENT/i);
+      }
     });
 
     it("persists exact bytes across reload and a new storage adapter, and retries once", async () => {
@@ -184,7 +545,7 @@ describe.skipIf(!enabled)(
       const branchAOwner = context(ownerId, administrativePermissions, [branchId]);
       const protectedDocument = await service().upload(
         otherBranchOwner,
-        patientId,
+        otherBranchPatientId,
         metadata("document-cross-branch-0011", { branchId: otherBranchId }),
         png,
       );
@@ -193,22 +554,38 @@ describe.skipIf(!enabled)(
         entity_id: protectedDocument.id,
       }).count<{ count: string }>("* as count").first();
 
-      await expect(service().download(branchAOwner, protectedDocument.id)).rejects.toMatchObject({ statusCode: 403, code: "AUTH_FORBIDDEN" });
-      await expect(service().quarantine(branchAOwner, protectedDocument.id, "Synthetic unauthorized attempt")).rejects.toMatchObject({ statusCode: 403, code: "AUTH_FORBIDDEN" });
-      await expect(service().quarantine(branchAOwner, protectedDocument.id, "Synthetic repeated unauthorized attempt")).rejects.toMatchObject({ statusCode: 403, code: "AUTH_FORBIDDEN" });
+      await expect(service().download(branchAOwner, protectedDocument.id)).rejects.toMatchObject({ statusCode: 404, code: "DOCUMENT_NOT_FOUND" });
+      await expect(service().quarantine(branchAOwner, protectedDocument.id, "Synthetic unauthorized attempt")).rejects.toMatchObject({ statusCode: 404, code: "DOCUMENT_NOT_FOUND" });
+      await expect(service().quarantine(branchAOwner, protectedDocument.id, "Synthetic repeated unauthorized attempt")).rejects.toMatchObject({ statusCode: 404, code: "DOCUMENT_NOT_FOUND" });
       expect(await db("patient_attachments").where({ id: protectedDocument.id }).first()).toMatchObject({ availability_status: "AVAILABLE", quarantined_by: null, quarantined_at: null, quarantine_reason: null });
       expect(await db("audit_logs").where({ action: "PATIENT_ATTACHMENT_QUARANTINED", entity_id: protectedDocument.id }).count<{ count: string }>("* as count").first()).toEqual(auditBefore);
 
       await expect(service().upload(
         branchAOwner,
-        patientId,
+        otherBranchPatientId,
         metadata("document-cross-branch-replacement-0012", {
           supersedesAttachmentId: protectedDocument.id,
           supersessionReason: "Synthetic forbidden cross-branch replacement",
         }),
         png,
-      )).rejects.toMatchObject({ statusCode: 403, code: "AUTH_FORBIDDEN" });
+      )).rejects.toMatchObject({ statusCode: 404, code: "PATIENT_NOT_FOUND" });
       expect(await db("patient_attachments").where({ idempotency_key: "document-cross-branch-replacement-0012" }).count<{ count: string }>("* as count").first()).toMatchObject({ count: "0" });
+
+      for (const [supersedesAttachmentId, idempotencyKey] of [
+        [protectedDocument.id, "document-hidden-replacement-existing-0020"],
+        [randomUUID(), "document-hidden-replacement-missing-0021"],
+      ]) {
+        await expect(service().upload(
+          branchAOwner,
+          patientId,
+          metadata(idempotencyKey, {
+            supersedesAttachmentId,
+            supersessionReason: "Synthetic hidden replacement target",
+          }),
+          png,
+        )).rejects.toMatchObject({ statusCode: 400, code: "DOCUMENT_INVALID_INPUT" });
+        expect(await db("patient_attachments").where({ idempotency_key: idempotencyKey }).count<{ count: string }>("* as count").first()).toMatchObject({ count: "0" });
+      }
 
       const quarantined = await service().quarantine(otherBranchOwner, protectedDocument.id, "Synthetic authorized quarantine");
       expect(quarantined.status).toBe("QUARANTINED");

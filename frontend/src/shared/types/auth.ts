@@ -1,4 +1,4 @@
-export const ROLES = ['OWNER', 'RECEPTION', 'CALL_CENTER', 'CONFIRMATION_AGENT', 'DOCTOR'] as const
+export const ROLES = ['OWNER', 'RECEPTION', 'CALL_CENTER', 'CONFIRMATION_AGENT', 'DOCTOR', 'FINANCE_VIEWER'] as const
 
 export type UserRole = (typeof ROLES)[number]
 export type UserStatus = 'INVITED' | 'ACTIVE' | 'LOCKED' | 'DISABLED'
@@ -56,6 +56,7 @@ export const PERMISSIONS = [
   'finance.today.view',
   'finance.history.view',
   'finance.transaction.void',
+  'finance.viewer.read',
   'clinical.visit.view',
   'clinical.visit.create',
   'clinical.visit.edit',

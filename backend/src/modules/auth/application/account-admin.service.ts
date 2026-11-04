@@ -4,6 +4,7 @@ import type { EmailSender } from "../contracts/email-sender";
 import type { AuthRepository } from "../contracts/auth.repository";
 import type { OneTimeTokenService } from "../contracts/one-time-token-service";
 import type { SecurityAuditWriter } from "../contracts/security-audit-writer";
+import { assertAllowedRoleCombination } from "../domain/role-combination-policy";
 
 export class AccountAdminService {
   constructor(
@@ -153,6 +154,11 @@ export class AccountAdminService {
         "AUTH_INVALID_ROLES",
       );
     }
+    const reference = await this.repository.getAccountReferenceData(actor.clinic.id);
+    const requested = new Set(roleIds);
+    assertAllowedRoleCombination(
+      reference.roles.filter((role) => requested.has(role.id)).map((role) => role.code),
+    );
     const result = await this.repository.setUserRoles(userId, actor.clinic.id, [
       ...new Set(roleIds),
     ]);

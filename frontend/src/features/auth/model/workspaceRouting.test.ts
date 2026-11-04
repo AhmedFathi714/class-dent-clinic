@@ -7,4 +7,5 @@ describe('defaultWorkspace',()=>{
   it('lands Call Center on its workspace',()=>expect(defaultWorkspace(['followups.manage','appointments.create'])).toBe('/call-center'))
   it('lands Confirmation Agent on the confirmation queue',()=>expect(defaultWorkspace(['appointments.view','appointments.communication.manage'])).toBe('/call-center/confirmations'))
   it('lands Doctor on the Doctor workspace',()=>expect(defaultWorkspace(['visits.view','visits.start'])).toBe('/doctor'))
+  it('lands Finance Viewer on the dedicated read-only workspace',()=>expect(defaultWorkspace(['finance.viewer.read'])).toBe('/finance/viewer'))
 })

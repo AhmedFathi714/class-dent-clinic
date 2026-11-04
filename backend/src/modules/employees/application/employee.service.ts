@@ -4,6 +4,7 @@ import { AuthIdentityConflictError } from "../../auth/contracts/auth-identity-co
 import type { EmailSender } from "../../auth/contracts/email-sender";
 import type { OneTimeTokenService } from "../../auth/contracts/one-time-token-service";
 import type { SecurityAuditWriter } from "../../auth/contracts/security-audit-writer";
+import { assertAllowedRoleCombination } from "../../auth/domain/role-combination-policy";
 import type { EmployeeRepository } from "../contracts/employee.repository";
 import type { EmployeeUnitOfWork } from "../contracts/employee-unit-of-work";
 import {
@@ -72,6 +73,7 @@ export class EmployeeService {
     try {
       result = await this.unitOfWork.execute(async ({ employees, accounts, audit }) => {
         if (!await employees.roleIdsBelongToClinic(clinicId, roleIds)) throw this.invalid("roleIds", "AUTH_INVALID_ROLES");
+        assertAllowedRoleCombination(await employees.roleCodesForIds(clinicId, roleIds));
         if (!await employees.branchIdsBelongToClinic(clinicId, employeeFields.workBranchIds)) throw this.invalid("workBranchIds", "EMPLOYEE_BRANCH_ACCESS_INVALID");
         if (!await employees.branchIdsBelongToClinic(clinicId, accessBranchIds)) throw this.invalid("accessBranchIds", "EMPLOYEE_BRANCH_ACCESS_INVALID");
         const owner = await employees.roleIdsIncludeOwner(clinicId, roleIds);

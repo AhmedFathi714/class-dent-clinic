@@ -111,6 +111,7 @@ const permissions = [
   "leads.close",
   "leads.reopen",
   "leads.convert",
+  "finance.viewer.read",
 ];
 
 const receptionPermissions = [
@@ -223,6 +224,7 @@ const roleDefinitions = [
   { code: "DOCTOR", name: "طبيب" },
   { code: "CALL_CENTER", name: "خدمة العملاء" },
   { code: "CONFIRMATION_AGENT", name: "مسؤول تأكيد المواعيد" },
+  { code: "FINANCE_VIEWER", name: "مراجع مالي" },
 ];
 
 /** @param {import('knex').Knex} knex */
@@ -643,7 +645,7 @@ exports.seed = async function seed(knex) {
     .whereIn("role_id", Object.values(roleId))
     .delete();
   await knex("role_permissions").insert([
-    ...permissionRows.map((permission) => ({
+    ...permissionRows.filter((permission) => permission.code !== "finance.viewer.read").map((permission) => ({
       clinic_id: clinic.id,
       role_id: roleId.OWNER,
       permission_id: permission.id,
@@ -668,5 +670,10 @@ exports.seed = async function seed(knex) {
       role_id: roleId.CONFIRMATION_AGENT,
       permission_id: permissionId[code],
     })),
+    {
+      clinic_id: clinic.id,
+      role_id: roleId.FINANCE_VIEWER,
+      permission_id: permissionId["finance.viewer.read"],
+    },
   ]);
 };

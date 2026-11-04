@@ -77,6 +77,15 @@ export class KnexEmployeeRepository implements EmployeeRepository {
     return Number(count) === new Set(roleIds).size;
   }
 
+  async roleCodesForIds(clinicId: string, roleIds: string[]): Promise<string[]> {
+    const rows = await this.connection("roles")
+      .select("code")
+      .where({ clinic_id: clinicId, is_active: true })
+      .whereIn("id", [...new Set(roleIds)])
+      .orderBy("code");
+    return rows.map((row) => String(row.code));
+  }
+
   async branchIdsBelongToClinic(clinicId: string, branchIds: string[]): Promise<boolean> {
     if (branchIds.length === 0) return false;
     const [{ count }] = await this.connection("branches").where({ clinic_id: clinicId, is_active: true })

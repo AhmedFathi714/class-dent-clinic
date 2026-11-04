@@ -55,6 +55,7 @@ describe.skipIf(!runDatabaseTests)("Employee PostgreSQL integration", () => {
   const branchB = randomUUID();
   const ownerRole = randomUUID();
   const receptionRole = randomUUID();
+  const financeViewerRole = randomUUID();
   const actorUserId = randomUUID();
   const actorEmployeeId = randomUUID();
   const tokens = new TestTokens();
@@ -100,8 +101,9 @@ describe.skipIf(!runDatabaseTests)("Employee PostgreSQL integration", () => {
     await db("roles").insert([
       { id: ownerRole, clinic_id: clinicA, code: "OWNER", name: "Owner" },
       { id: receptionRole, clinic_id: clinicA, code: "RECEPTION", name: "Reception" },
+      { id: financeViewerRole, clinic_id: clinicA, code: "FINANCE_VIEWER", name: "Finance Viewer" },
     ]);
-    const canonicalPermissionIds = await db("permissions").where({ is_active: true }).pluck("id");
+    const canonicalPermissionIds = await db("permissions").where({ is_active: true }).whereNot({ code: "finance.viewer.read" }).pluck("id");
     await db("role_permissions").insert(canonicalPermissionIds.map((permissionId) => ({ clinic_id: clinicA, role_id: ownerRole, permission_id: permissionId })));
     await db("users").insert({
       id: actorUserId,
@@ -176,6 +178,18 @@ describe.skipIf(!runDatabaseTests)("Employee PostgreSQL integration", () => {
       .rejects.toMatchObject({ code: "EMPLOYEE_BRANCH_ACCESS_INVALID" });
     await expect(service.createWithAccount(ownerContext(), { ...validInput("105"), accessBranchIds: [branchA2] }))
       .rejects.toMatchObject({ code: "EMPLOYEE_BRANCH_ACCESS_INVALID" });
+  });
+
+  it("rejects an invited account that combines FINANCE_VIEWER with another role", async () => {
+    await expect(service.createWithAccount(ownerContext(), {
+      ...validInput("finance-mixed"),
+      roleIds: [financeViewerRole, receptionRole],
+    })).rejects.toMatchObject({
+      statusCode: 409,
+      code: "AUTH_FINANCE_VIEWER_ROLE_EXCLUSIVE",
+    });
+    expect(await db("users").where({ clinic_id: clinicA, username: "employee.finance-mixed" }).first()).toBeUndefined();
+    expect(await db("employees").where({ clinic_id: clinicA, full_name: "موظف اختبار finance-mixed" }).first()).toBeUndefined();
   });
 
   it("enforces unique User links and cross-clinic relationships in PostgreSQL", async () => {
@@ -402,7 +416,7 @@ describe.skipIf(!runDatabaseTests)("Employee PostgreSQL integration", () => {
     const [firstOwnerAuth, secondOwnerAuth, canonicalPermissions] = await Promise.all([
       authRepository.getAuthContext(actorUserId),
       authRepository.getAuthContext(second.account.id),
-      db("permissions").where({ is_active: true }).orderBy("code").pluck("code"),
+      db("permissions").where({ is_active: true }).whereNot({ code: "finance.viewer.read" }).orderBy("code").pluck("code"),
     ]);
     expect(firstOwnerAuth?.permissions).toEqual(canonicalPermissions);
     expect(secondOwnerAuth?.permissions).toEqual(canonicalPermissions);

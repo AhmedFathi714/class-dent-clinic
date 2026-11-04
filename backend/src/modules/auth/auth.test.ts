@@ -32,6 +32,7 @@ class MemoryAuthRepository implements AuthRepository {
   resets = new Map<string, OneTimeTokenRecord>();
   roleIds = new Map<string, string[]>([["owner-1", ["role-owner"]], ["user-1", ["role-reception"]]]);
   branchIds = new Map<string, string[]>([["owner-1", ["branch-1"]], ["user-1", ["branch-1"]]]);
+  permissionOverrides = new Map<string, string[]>();
 
   async findUserByIdentifier(identifier: string) {
     const value = identifier.toLowerCase();
@@ -50,13 +51,13 @@ class MemoryAuthRepository implements AuthRepository {
     const user = this.users.get(userId);
     if (!user) return null;
     const assignedRoleIds = this.roleIds.get(userId) ?? [];
-    const roles = assignedRoleIds.map((id) => id === "role-owner" ? "OWNER" : id === "role-confirmation" ? "CONFIRMATION_AGENT" : "RECEPTION");
+    const roles = assignedRoleIds.map((id) => id === "role-owner" ? "OWNER" : id === "role-confirmation" ? "CONFIRMATION_AGENT" : id === "role-finance-viewer" ? "FINANCE_VIEWER" : "RECEPTION");
     return {
       user: { id: user.id, username: user.username, email: user.email, name: user.name, initials: user.initials, status: user.status },
       clinic: { id: user.clinicId, name: "Class Dent" },
       branches: [{ id: "branch-1", name: "الشيخ زايد" }],
       roles,
-      permissions: assignedRoleIds.includes("role-owner") ? ["users.manage", "appointments.view"] : ["appointments.view"],
+      permissions: this.permissionOverrides.get(userId) ?? (assignedRoleIds.includes("role-owner") ? ["users.manage", "appointments.view"] : assignedRoleIds.includes("role-finance-viewer") ? ["finance.viewer.read"] : ["appointments.view"]),
       isActive: user.status === "ACTIVE",
     };
   }
@@ -137,8 +138,8 @@ class MemoryAuthRepository implements AuthRepository {
     session.revokedReason = "OWNER_TERMINATED";
     return true;
   }
-  async getAccountReferenceData(_clinicId: string) { return { roles: [{ id: "role-owner", code: "OWNER", name: "Owner" }, { id: "role-reception", code: "RECEPTION", name: "Reception" }, { id: "role-confirmation", code: "CONFIRMATION_AGENT", name: "Confirmation Agent" }], branches: [{ id: "branch-1", name: "الشيخ زايد" }] }; }
-  async roleIdsBelongToClinic(_clinicId: string, roleIds: string[]) { return roleIds.every((id) => ["role-owner", "role-reception", "role-confirmation"].includes(id)); }
+  async getAccountReferenceData(_clinicId: string) { return { roles: [{ id: "role-owner", code: "OWNER", name: "Owner" }, { id: "role-reception", code: "RECEPTION", name: "Reception" }, { id: "role-confirmation", code: "CONFIRMATION_AGENT", name: "Confirmation Agent" }, { id: "role-finance-viewer", code: "FINANCE_VIEWER", name: "Finance Viewer" }], branches: [{ id: "branch-1", name: "الشيخ زايد" }] }; }
+  async roleIdsBelongToClinic(_clinicId: string, roleIds: string[]) { return roleIds.every((id) => ["role-owner", "role-reception", "role-confirmation", "role-finance-viewer"].includes(id)); }
   async branchIdsBelongToClinic(_clinicId: string, branchIds: string[]) { return branchIds.every((id) => id === "branch-1"); }
   async userIdentityExists(clinicId: string, username: string, email: string) {
     return [...this.users.values()].some((user) => (user.clinicId === clinicId && user.username === username) || user.email === email);
@@ -208,7 +209,7 @@ class MemoryAuthRepository implements AuthRepository {
   private activeOwnerCount() { return [...this.users.values()].filter((item) => item.status === "ACTIVE" && this.roleIds.get(item.id)?.includes("role-owner")).length; }
 
   private summary(user: AuthUserRecord): AdminUserSummary {
-    const roles = (this.roleIds.get(user.id) ?? []).map((id) => ({ id, code: id === "role-owner" ? "OWNER" : id === "role-confirmation" ? "CONFIRMATION_AGENT" : "RECEPTION" }));
+    const roles = (this.roleIds.get(user.id) ?? []).map((id) => ({ id, code: id === "role-owner" ? "OWNER" : id === "role-confirmation" ? "CONFIRMATION_AGENT" : id === "role-finance-viewer" ? "FINANCE_VIEWER" : "RECEPTION" }));
     const branches = (this.branchIds.get(user.id) ?? []).map((id) => ({ id, name: "الشيخ زايد" }));
     return { id: user.id, username: user.username, email: user.email, name: user.name, status: user.status, roles, branches };
   }
@@ -540,6 +541,37 @@ describe("complete auth lifecycle", () => {
       .expect(200);
     expect(audit.events.map((event) => event.action)).toEqual(expect.arrayContaining(["ROLES_CHANGED", "BRANCH_ACCESS_CHANGED"]));
     expect(JSON.stringify(audit.events)).not.toContain("opaque-");
+  });
+
+  it("rejects FINANCE_VIEWER mixed with an operational or Owner role", async () => {
+    const owner = await login("owner");
+    await request(app).put("/api/auth/users/user-1/roles")
+      .set("Authorization", `Bearer ${owner.body.data.accessToken}`)
+      .send({ roleIds: ["role-finance-viewer", "role-reception"] })
+      .expect(409)
+      .expect(({ body }) => expect(body.error.code).toBe("AUTH_FINANCE_VIEWER_ROLE_EXCLUSIVE"));
+    await request(app).put("/api/auth/users/user-1/roles")
+      .set("Authorization", `Bearer ${owner.body.data.accessToken}`)
+      .send({ roleIds: ["role-finance-viewer", "role-owner"] })
+      .expect(409);
+    expect(repository.roleIds.get("user-1")).toEqual(["role-reception"]);
+  });
+
+  it("fails closed when persisted FINANCE_VIEWER roles are already mixed", async () => {
+    repository.roleIds.set("user-1", ["role-finance-viewer", "role-reception"]);
+    await request(app).post("/api/auth/login")
+      .send({ identifier: "reception", password: "ReceptionDev!2026" })
+      .expect(403)
+      .expect(({ body }) => expect(body.error.code).toBe("AUTH_FINANCE_VIEWER_ROLE_EXCLUSIVE"));
+  });
+
+  it("fails closed when the persisted FINANCE_VIEWER template contains another permission", async () => {
+    repository.roleIds.set("user-1", ["role-finance-viewer"]);
+    repository.permissionOverrides.set("user-1", ["finance.viewer.read", "reports.view"]);
+    await request(app).post("/api/auth/login")
+      .send({ identifier: "reception", password: "ReceptionDev!2026" })
+      .expect(403)
+      .expect(({ body }) => expect(body.error.code).toBe("AUTH_FINANCE_VIEWER_PERMISSION_SCOPE_INVALID"));
   });
 
   it("returns 429 with Retry-After when a sensitive operation is rate limited", async () => {
