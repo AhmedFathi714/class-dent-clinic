@@ -490,6 +490,92 @@ describe.skipIf(!enabled)("Supplier finance PostgreSQL integration", () => {
     expect(await db("supplier_payments").where({ supplier_id: supplier.id })).toHaveLength(1);
   });
 
+  it("rejects a canonical no-op correction before creating reversal, replacement, or audit rows", async () => {
+    const supplier = await createSupplier("مورد تصحيح بلا تغيير");
+    const paymentKey = randomUUID();
+    const correctionKey = randomUUID();
+    const externalReference = evidence("NO-OP-CORRECTION");
+    commandKeys.push(paymentKey, correctionKey);
+    const original = await service.payment(context(), supplier.id, {
+      branchId,
+      amount: "100.00",
+      method: "INSTAPAY",
+      paymentDate: "2026-10-29",
+      externalReference,
+      idempotencyKey: paymentKey,
+      allocations: [],
+    }) as { id: string };
+    const auditBefore = Number((await db("audit_logs").where({ clinic_id: clinicId }).count({ count: "*" }).first())?.count ?? 0);
+
+    await expect(service.correctPayment(context(), supplier.id, original.id, {
+      reason: "محاولة تصحيح بدون تغيير فعلي",
+      idempotencyKey: correctionKey,
+      replacement: {
+        branchId,
+        amount: "100",
+        method: "INSTAPAY",
+        paymentDate: "2026-10-29",
+        externalReference: `  ${externalReference.toLowerCase()}  `,
+        allocations: [],
+      },
+    })).rejects.toMatchObject({ statusCode: 409, code: "SUPPLIER_PAYMENT_CORRECTION_NO_CHANGE" });
+
+    expect(await db("supplier_payment_reversals").where({ supplier_payment_id: original.id })).toHaveLength(0);
+    expect(await db("supplier_payments").where({ supplier_id: supplier.id })).toHaveLength(1);
+    expect(Number((await db("audit_logs").where({ clinic_id: clinicId }).count({ count: "*" }).first())?.count ?? 0)).toBe(auditBefore);
+  });
+
+  it("requires explicit duplicate-risk acknowledgement when a correction matches another active payment", async () => {
+    const supplier = await createSupplier("مورد تصحيح مشابه");
+    const originalKey = randomUUID();
+    const existingKey = randomUUID();
+    const correctionKey = randomUUID();
+    commandKeys.push(originalKey, existingKey, correctionKey);
+    const original = await service.payment(context(), supplier.id, {
+      branchId,
+      amount: "100.00",
+      method: "BANK_TRANSFER",
+      paymentDate: "2026-10-28",
+      externalReference: evidence("CORRECTION-ORIGINAL"),
+      idempotencyKey: originalKey,
+      allocations: [],
+    }) as { id: string };
+    await service.payment(context(), supplier.id, {
+      branchId,
+      amount: "120.00",
+      method: "BANK_TRANSFER",
+      paymentDate: "2026-10-29",
+      externalReference: evidence("CORRECTION-EXISTING"),
+      idempotencyKey: existingKey,
+      allocations: [],
+    });
+    const replacement = {
+      branchId,
+      amount: "120.00",
+      method: "BANK_TRANSFER",
+      paymentDate: "2026-10-29",
+      externalReference: evidence("CORRECTION-REPLACEMENT"),
+      allocations: [],
+    };
+
+    await expect(service.correctPayment(context(), supplier.id, original.id, {
+      reason: "تصحيح مبلغ وتاريخ الدفعة",
+      idempotencyKey: correctionKey,
+      replacement,
+    })).rejects.toMatchObject({ statusCode: 409, code: "SUPPLIER_PAYMENT_DUPLICATE_REVIEW_REQUIRED" });
+    expect(await db("supplier_payment_reversals").where({ supplier_payment_id: original.id })).toHaveLength(0);
+    expect(await db("supplier_payments").where({ supplier_id: supplier.id })).toHaveLength(2);
+
+    const result = await service.correctPayment(context(), supplier.id, original.id, {
+      reason: "تصحيح مبلغ وتاريخ الدفعة",
+      idempotencyKey: correctionKey,
+      replacement: { ...replacement, duplicateRiskAcknowledged: true },
+    });
+    expect(result).toMatchObject({ amount: "120.00", paymentDate: "2026-10-29" });
+    expect(await db("supplier_payment_reversals").where({ supplier_payment_id: original.id })).toHaveLength(1);
+    expect(await db("supplier_payments").where({ supplier_id: supplier.id })).toHaveLength(3);
+  });
+
   it("corrects a posted payment through immutable reversal and replacement records", async () => {
     await ensureCashDay("2026-10-29");
     const supplier = await createSupplier("مورد تصحيح دفعة");
@@ -526,6 +612,84 @@ describe.skipIf(!enabled)("Supplier finance PostgreSQL integration", () => {
     expect(await db("supplier_payment_allocation_reversals").where({ supplier_payment_id: original.id })).toHaveLength(1);
     expect(await db("supplier_payments").where({ supplier_id: supplier.id })).toHaveLength(2);
     expect(await db("supplier_payment_evidence_claims").where({ supplier_payment_id: replacement.id })).toHaveLength(1);
+  });
+
+  it("fails closed when correcting a CASH payment from a closed original Cash Day to an electronic method", async () => {
+    const dayId = await ensureCashDay("2026-10-27");
+    const supplier = await createSupplier("مورد تصحيح يوم أصلي مغلق");
+    const paymentKey = randomUUID();
+    const correctionKey = randomUUID();
+    commandKeys.push(paymentKey, correctionKey);
+    const original = await service.payment(context(), supplier.id, {
+      branchId,
+      amount: "140.00",
+      method: "CASH",
+      paymentDate: "2026-10-27",
+      externalReference: evidence("CLOSED-ORIGINAL-CASH"),
+      idempotencyKey: paymentKey,
+      allocations: [],
+    }) as { id: string };
+    await db("cash_days").where({ id: dayId }).update({ status: "CLOSED", closed_by: ownerId, closed_at: new Date("2026-10-27T22:00:00+02:00") });
+    const auditBefore = Number((await db("audit_logs").where({ clinic_id: clinicId }).count({ count: "*" }).first())?.count ?? 0);
+    const evidenceBefore = Number((await db("supplier_payment_evidence_claims").where({ supplier_id: supplier.id }).count({ count: "*" }).first())?.count ?? 0);
+
+    await expect(service.correctPayment(context(), supplier.id, original.id, {
+      reason: "تصحيح وسيلة الدفع",
+      idempotencyKey: correctionKey,
+      replacement: {
+        branchId,
+        amount: "140.00",
+        method: "INSTAPAY",
+        paymentDate: "2026-10-27",
+        externalReference: evidence("CLOSED-ORIGINAL-ELECTRONIC"),
+        allocations: [],
+      },
+    })).rejects.toMatchObject({ statusCode: 409, code: "CASH_DAY_CLOSED" });
+
+    expect(await db("supplier_payments").where({ supplier_id: supplier.id })).toHaveLength(1);
+    expect(await db("supplier_payment_reversals").where({ supplier_payment_id: original.id })).toHaveLength(0);
+    expect(await db("finance_idempotency_commands").where({ idempotency_key: correctionKey })).toHaveLength(0);
+    expect(Number((await db("supplier_payment_evidence_claims").where({ supplier_id: supplier.id }).count({ count: "*" }).first())?.count ?? 0)).toBe(evidenceBefore);
+    expect(Number((await db("audit_logs").where({ clinic_id: clinicId }).count({ count: "*" }).first())?.count ?? 0)).toBe(auditBefore);
+  });
+
+  it("fails closed when a date-changing correction targets a closed replacement Cash Day", async () => {
+    const dayId = await ensureCashDay("2026-10-28");
+    const supplier = await createSupplier("مورد تصحيح يوم بديل مغلق");
+    const paymentKey = randomUUID();
+    const correctionKey = randomUUID();
+    commandKeys.push(paymentKey, correctionKey);
+    const original = await service.payment(context(), supplier.id, {
+      branchId,
+      amount: "160.00",
+      method: "BANK_TRANSFER",
+      paymentDate: "2026-10-27",
+      externalReference: evidence("CLOSED-REPLACEMENT-ORIGINAL"),
+      idempotencyKey: paymentKey,
+      allocations: [],
+    }) as { id: string };
+    await db("cash_days").where({ id: dayId }).update({ status: "CLOSED", closed_by: ownerId, closed_at: new Date("2026-10-28T22:00:00+02:00") });
+    const auditBefore = Number((await db("audit_logs").where({ clinic_id: clinicId }).count({ count: "*" }).first())?.count ?? 0);
+    const evidenceBefore = Number((await db("supplier_payment_evidence_claims").where({ supplier_id: supplier.id }).count({ count: "*" }).first())?.count ?? 0);
+
+    await expect(service.correctPayment(context(), supplier.id, original.id, {
+      reason: "تصحيح التاريخ والوسيلة",
+      idempotencyKey: correctionKey,
+      replacement: {
+        branchId,
+        amount: "160.00",
+        method: "CASH",
+        paymentDate: "2026-10-28",
+        externalReference: evidence("CLOSED-REPLACEMENT-CASH"),
+        allocations: [],
+      },
+    })).rejects.toMatchObject({ statusCode: 409, code: "CASH_DAY_CLOSED" });
+
+    expect(await db("supplier_payments").where({ supplier_id: supplier.id })).toHaveLength(1);
+    expect(await db("supplier_payment_reversals").where({ supplier_payment_id: original.id })).toHaveLength(0);
+    expect(await db("finance_idempotency_commands").where({ idempotency_key: correctionKey })).toHaveLength(0);
+    expect(Number((await db("supplier_payment_evidence_claims").where({ supplier_id: supplier.id }).count({ count: "*" }).first())?.count ?? 0)).toBe(evidenceBefore);
+    expect(Number((await db("audit_logs").where({ clinic_id: clinicId }).count({ count: "*" }).first())?.count ?? 0)).toBe(auditBefore);
   });
 
   it("serializes competing corrections from two Owner identities without duplicate replacements", async () => {

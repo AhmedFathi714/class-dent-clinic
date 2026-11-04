@@ -4,7 +4,7 @@ import { Copy, Landmark, MoreHorizontal, Plus, ReceiptText, Search, WalletCards 
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import { Button } from '../../../shared/components/ui/Button'
 import { Card } from '../../../shared/components/ui/Card'
-import { Dialog as SharedDialog } from '../../../shared/components/ui/Dialog'
+import { Dialog as SharedDialog, DialogActions } from '../../../shared/components/ui/Dialog'
 import { confirmActionWithReason } from '../../../shared/lib/confirmAction'
 import { showSuccess } from '../../../shared/lib/notifications'
 import { useAuth } from '../../auth/hooks/useAuth'
@@ -12,6 +12,7 @@ import { journeyApi, type CollectionOverview, type DailySummary, type FinanceApp
 import { patientApi } from '../../patients/api/patientApi'
 import type { Patient } from '../../patients/model/types'
 import { patientFileLabel } from '../../patients/model/patientFile'
+import { financeRequestActions, financeRequestConfirmation } from '../model/financeRequestReview'
 
 type Tab = 'payments' | 'expenses' | 'cash-movements'
 const today = () => new Date().toLocaleDateString('en-CA', { timeZone: 'Africa/Cairo' })
@@ -28,7 +29,7 @@ export function ReceptionAccountsPage() {
   const summary = useQuery({ queryKey: ['daily-summary', requestedDate ?? 'server-today', branchId], queryFn: () => journeyApi.dailySummary(accessToken!, requestedDate, branchId), enabled: Boolean(accessToken && branchId) })
   const rows = useQuery({ queryKey: ['finance', tab, requestedDate ?? 'server-today', branchId,search], queryFn: () => tab === 'payments' ? journeyApi.payments(accessToken!, requestedDate, branchId,search) : tab === 'expenses' ? journeyApi.expenses(accessToken!, requestedDate, branchId) : journeyApi.cashMovements(accessToken!, requestedDate, branchId), enabled: Boolean(accessToken && branchId) })
   const transactionResults=useQuery({queryKey:['transaction-reference-search',referenceSearch,branchId],queryFn:()=>journeyApi.transactionSearch(accessToken!,referenceSearch,branchId),enabled:Boolean(accessToken&&branchId&&referenceSearch.trim().length>=2)})
-  const requests=useQuery({queryKey:['finance-requests'],queryFn:async()=>{const[pending,approved,legacy]=await Promise.all([journeyApi.financeRequests(accessToken!,'PENDING'),journeyApi.financeRequests(accessToken!,'APPROVED'),journeyApi.financeRequests(accessToken!,'READY_TO_EXECUTE')]);return[...pending,...approved,...legacy]},enabled:Boolean(accessToken&&can('finance_requests.view'))})
+  const requests=useQuery({queryKey:['finance-requests'],queryFn:async()=>{const[pending,approved,legacy]=await Promise.all([journeyApi.financeRequests(accessToken!,'PENDING'),journeyApi.financeRequests(accessToken!,'APPROVED'),journeyApi.financeRequests(accessToken!,'READY_TO_EXECUTE')]);return[...pending,...approved,...legacy]},enabled:Boolean(accessToken&&can('finance_requests.view')),refetchInterval:15_000})
   const collections=useQuery({queryKey:['finance-collections'],queryFn:()=>journeyApi.collectionOverview(accessToken!),enabled:Boolean(accessToken&&(can('patient_accounts.view')||can('payments.view')))})
   const recognizeTerms=useMutation({mutationFn:()=>journeyApi.recognizeFixedDateTerms(accessToken!,branchId),onSuccess:async(result)=>{refresh();void qc.invalidateQueries({queryKey:['finance-collections']});await showSuccess(result.recognized?`تم إثبات ${result.recognized} استحقاق مؤرخ بنجاح`:'لا توجد استحقاقات مؤرخة جديدة حتى اليوم')}})
   const s = summary.data; const totalPayments = Number(s?.payments ?? 0)
@@ -112,14 +113,67 @@ function ExpenseDialog({ branchId,businessDate, onClose, onSaved }: { branchId: 
   </Modal>
 }
 
-function FinanceRequests({requests,onChanged,onReopen}:{requests:FinanceApprovalRequest[];onChanged:()=>void;onReopen:(request:FinanceApprovalRequest)=>void}){
-  const{accessToken,can}=useAuth();const navigate=useNavigate();const[error,setError]=useState('')
-  async function reject(request:FinanceApprovalRequest){const reason=await confirmActionWithReason({title:'رفض الطلب المالي؟',description:'لن ينتج عن الطلب أي أثر محاسبي.',inputLabel:'سبب الرفض',confirmLabel:'رفض الطلب',cancelLabel:'رجوع'});if(!reason)return;try{await journeyApi.rejectFinanceRequest(accessToken!,request.id,reason);onChanged()}catch(cause){setError(cause instanceof Error?cause.message:'تعذر رفض الطلب')}}
-  async function approve(request:FinanceApprovalRequest){try{await journeyApi.approveFinanceRequest(accessToken!,request.id);onChanged()}catch(cause){setError(cause instanceof Error?cause.message:'تعذر اعتماد الطلب')}}
-  async function execute(request:FinanceApprovalRequest){try{await journeyApi.executeFinanceRequest(accessToken!,request.id,request.request_version);onChanged()}catch(cause){const api=cause as JourneyApiError;if(api.code==='FINANCE_REQUEST_DAY_CLOSED'){setError('اليومية الخاصة بهذه الحركة مغلقة. أعد فتحها بسبب واضح ثم نفّذ الطلب.');return}if(api.code==='FINANCE_REQUEST_STALE'){setError('تغيّر الطلب بعد فتح الصفحة. تم إيقاف التنفيذ بأمان؛ حدّث القائمة وراجعه من جديد.');void onChanged();return}setError(cause instanceof Error?cause.message:'تعذر تنفيذ الطلب')}}
-  return <Card className="mt-5 overflow-hidden"><div className="border-b border-black/[0.06] p-5"><h2 className="text-lg font-bold">طلبات مالية معلقة</h2><p className="mt-1 text-xs text-ink-500">الطلب المعلق أو المعتمد لا يغيّر الحسابات إلا بعد التنفيذ.</p></div>{error&&<p className="m-4 rounded-xl bg-danger/[0.07] p-3 text-sm text-danger">{error}</p>}<div className="divide-y divide-black/[0.06]">{requests.map(request=>{
-    const sourceReference=request.source_payment_reference??request.source_credit_reference
-    return <div key={request.id} className="grid gap-3 p-4 lg:grid-cols-[1fr_auto] lg:items-center"><div><b>{money(request.amount)} · {financeRequestTypeLabel(request.request_type)}</b><p className="mt-1 text-xs text-ink-500">{request.paid_to||'بدون مستفيد محدد'} · طلب بواسطة {request.requested_by_name} · {String(request.requested_business_date).slice(0,10)}</p>{request.note&&<p className="mt-2 text-sm"><span className="font-bold">السبب:</span> {request.note}</p>}<div className="mt-2 flex flex-wrap gap-2 text-xs">{request.patient_id&&<button type="button" className="focus-ring rounded-lg bg-black/[0.05] px-2 py-1 font-bold text-gold-700" onClick={()=>navigate(`/patients/${request.patient_id}?tab=account`)}>المريض: {request.patient_name??request.patient_file_number??'فتح الحساب'}</button>}{sourceReference&&<span className="number-ltr rounded-lg border border-gold-400/40 bg-gold-50 px-2 py-1 font-bold">الإيصال المصدر: {sourceReference}</span>}</div><span className="mt-2 inline-flex rounded-full bg-amber-50 px-2 py-1 text-[10px] font-bold text-amber-700">{request.status==='PENDING'?'في انتظار المراجعة':'معتمد — لم يُنفذ بعد'}</span></div><div className="flex flex-wrap gap-2">{request.request_type==='CLOSED_DAY_EXPENSE'&&['APPROVED','READY_TO_EXECUTE'].includes(request.status)&&<Button size="sm" variant="secondary" onClick={()=>onReopen(request)}>إعادة فتح اليومية</Button>}{request.status==='PENDING'&&can('finance_requests.review')&&<Button size="sm" variant="gold" onClick={()=>void approve(request)}>اعتماد الطلب فقط</Button>}{['APPROVED','READY_TO_EXECUTE'].includes(request.status)&&can('finance_requests.execute')&&<Button size="sm" variant="gold" onClick={()=>void execute(request)}>تنفيذ الحركة المعتمدة</Button>}{request.status==='PENDING'&&<Button size="sm" variant="ghost" onClick={()=>void reject(request)}>رفض</Button>}</div></div>
-  })}{!requests.length&&<p className="p-8 text-center text-sm text-ink-500">لا توجد طلبات مالية معلقة.</p>}</div></Card>
+function FinanceRequests({ requests, onChanged, onReopen }: { requests: FinanceApprovalRequest[]; onChanged: () => void; onReopen: (request: FinanceApprovalRequest) => void }) {
+  const { accessToken, can } = useAuth()
+  const navigate = useNavigate()
+  const [error, setError] = useState('')
+  const [confirming, setConfirming] = useState<{ request: FinanceApprovalRequest; action: 'APPROVE' | 'EXECUTE' } | null>(null)
+  const [busy, setBusy] = useState(false)
+
+  async function reject(request: FinanceApprovalRequest) {
+    if (busy) return
+    const reason = await confirmActionWithReason({ title: 'رفض الطلب المالي؟', description: 'لن ينتج عن الطلب أي أثر محاسبي.', inputLabel: 'سبب الرفض', confirmLabel: 'رفض الطلب', cancelLabel: 'رجوع' })
+    if (!reason) return
+    setBusy(true); setError('')
+    try {
+      await journeyApi.rejectFinanceRequest(accessToken!, request.id, reason)
+      onChanged(); await showSuccess('تم رفض الطلب بدون تنفيذ أثر مالي')
+    } catch (cause) {
+      const api = cause as JourneyApiError
+      if (api.status === 409) { setError('تغيّر الطلب بعد فتح الصفحة. حدّث القائمة وراجعه من جديد.'); onChanged() }
+      else setError(cause instanceof Error ? cause.message : 'تعذر رفض الطلب')
+    } finally { setBusy(false) }
+  }
+
+  async function confirmAction() {
+    if (!confirming || busy) return
+    setBusy(true); setError('')
+    try {
+      if (confirming.action === 'APPROVE') {
+        await journeyApi.approveFinanceRequest(accessToken!, confirming.request.id)
+        await showSuccess('تم اعتماد الطلب فقط — لم يتم صرف المبلغ بعد')
+      } else {
+        await journeyApi.executeFinanceRequest(accessToken!, confirming.request.id, confirming.request.request_version)
+        await showSuccess('تم تنفيذ الحركة المالية المعتمدة')
+      }
+      setConfirming(null); onChanged()
+    } catch (cause) {
+      const api = cause as JourneyApiError
+      if (api.code === 'FINANCE_REQUEST_DAY_CLOSED') setError('اليومية الخاصة بهذه الحركة مغلقة. أعد فتحها بسبب واضح ثم نفّذ الطلب.')
+      else if (api.status === 409 || api.code === 'FINANCE_REQUEST_STALE') {
+        setError('تغيّر الطلب بعد فتح الصفحة. تم إيقاف الإجراء بأمان؛ حدّث القائمة وراجعه من جديد.')
+        setConfirming(null); onChanged()
+      } else setError(cause instanceof Error ? cause.message : 'تعذر تنفيذ الإجراء')
+    } finally { setBusy(false) }
+  }
+
+  const confirmation = confirming ? financeRequestConfirmation(confirming.request, confirming.action) : null
+  return <>
+    <Card className="mt-5 overflow-hidden"><div className="border-b border-black/[0.06] p-5"><h2 className="text-lg font-bold">طلبات مالية معلقة</h2><p className="mt-1 text-xs text-ink-500">الطلب المعلق أو المعتمد لا يغيّر الحسابات إلا بعد التنفيذ.</p></div>{error&&<p className="m-4 rounded-xl bg-danger/[0.07] p-3 text-sm text-danger">{error}</p>}<div className="divide-y divide-black/[0.06]">{requests.map(request=>{
+      const sourceReference=request.source_payment_reference??request.source_credit_reference
+      const actions = financeRequestActions(request, can)
+      return <div key={request.id} className="grid gap-3 p-4 lg:grid-cols-[1fr_auto] lg:items-center"><div><b>{money(request.amount)} · {financeRequestTypeLabel(request.request_type)}</b><p className="mt-1 text-xs text-ink-500">{request.paid_to||'بدون مستفيد محدد'} · طلب بواسطة {request.requested_by_name} · {String(request.requested_business_date).slice(0,10)}</p>{request.note&&<p className="mt-2 text-sm"><span className="font-bold">السبب:</span> {request.note}</p>}<div className="mt-2 flex flex-wrap gap-2 text-xs">{request.patient_id&&<button type="button" className="focus-ring rounded-lg bg-black/[0.05] px-2 py-1 font-bold text-gold-700" onClick={()=>navigate(`/patients/${request.patient_id}?tab=account`)}>المريض: {request.patient_name??request.patient_file_number??'فتح الحساب'}</button>}{sourceReference&&<span className="number-ltr rounded-lg border border-gold-400/40 bg-gold-50 px-2 py-1 font-bold">الإيصال المصدر: {sourceReference}</span>}</div><span className="mt-2 inline-flex rounded-full bg-amber-50 px-2 py-1 text-[10px] font-bold text-amber-700">{request.status==='PENDING'?'في انتظار المراجعة':'معتمد — لم يُنفذ بعد'}</span></div><div className="flex flex-wrap gap-2">{request.request_type==='CLOSED_DAY_EXPENSE'&&['APPROVED','READY_TO_EXECUTE'].includes(request.status)&&<Button size="sm" variant="secondary" disabled={busy} onClick={()=>onReopen(request)}>إعادة فتح اليومية</Button>}{actions.approve&&<Button size="sm" variant="gold" disabled={busy} onClick={()=>setConfirming({request,action:'APPROVE'})}>اعتماد الطلب فقط</Button>}{actions.execute&&<Button size="sm" variant="gold" disabled={busy} onClick={()=>setConfirming({request,action:'EXECUTE'})}>تنفيذ الحركة المعتمدة</Button>}{actions.reject&&<Button size="sm" variant="ghost" disabled={busy} onClick={()=>void reject(request)}>رفض</Button>}</div></div>
+    })}{!requests.length&&<p className="p-8 text-center text-sm text-ink-500">لا توجد طلبات مالية معلقة.</p>}</div></Card>
+    {confirming && confirmation && <SharedDialog
+      title={confirmation.title}
+      description={confirmation.effect}
+      onClose={() => setConfirming(null)}
+      busy={busy}
+      size="sm"
+      footer={<DialogActions><Button variant="secondary" disabled={busy} onClick={() => setConfirming(null)}>رجوع</Button><Button variant="gold" disabled={busy} onClick={() => void confirmAction()}>{busy ? 'جارٍ التنفيذ…' : confirmation.confirmLabel}</Button></DialogActions>}
+    >
+      <dl className="space-y-3 text-sm">{confirmation.details.map(([label, value]) => <div key={label} className="grid gap-1 border-b border-black/[0.06] pb-3 sm:grid-cols-[7rem_1fr]"><dt className="text-ink-500">{label}</dt><dd className="font-bold">{value}</dd></div>)}</dl>
+    </SharedDialog>}
+  </>
 }
 function financeRequestTypeLabel(value:FinanceApprovalRequest['request_type']){return({CLOSED_DAY_EXPENSE:'مصروف يوم مغلق',PAYMENT_REFUND:'استرداد تحصيل',CREDIT_REFUND:'استرداد رصيد مقدم',DISCOUNT:'خصم',WRITE_OFF:'شطب رصيد',CHARGE_CORRECTION:'تصحيح مبلغ علاج',PAYMENT_REVERSAL:'عكس تحصيل'}as const)[value]}

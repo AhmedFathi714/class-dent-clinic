@@ -16,6 +16,9 @@ import {
   type SupplierPayment,
 } from '../api/supplierApi'
 import {
+  createSupplierPaymentCorrectionDraft,
+  hasMaterialSupplierPaymentCorrection,
+  supplierPaymentAmountsEqual,
   loadPendingSupplierPayment,
   loadPendingSupplierAction,
   removePendingSupplierAction,
@@ -271,30 +274,53 @@ function PaymentDialog({ supplier, branchId, ledger, close, saved }: { supplier:
 
 function PaymentActionDialog({ supplier, suppliers, action, ledger, close, saved }: { supplier: Supplier; suppliers: Supplier[]; action: PaymentAction; ledger?: SupplierLedger; close: () => void; saved: () => Promise<void> }) {
   const { accessToken, currentUser } = useAuth()
-  const [amount, setAmount] = useState(action.mode === 'correct' ? action.payment.amount : '')
+  const correctionDraft = createSupplierPaymentCorrectionDraft({
+    supplierId: action.payment.supplierId,
+    branchId: action.payment.branchId ?? '',
+    amount: action.payment.amount,
+    method: action.payment.method,
+    paymentDate: action.payment.paymentDate ?? action.payment.businessDate ?? '',
+    externalReference: action.payment.externalReference,
+  })
+  const [amount, setAmount] = useState(action.mode === 'correct' ? correctionDraft.amount : '')
   const [reason, setReason] = useState('')
-  const [method, setMethod] = useState<SupplierPaymentMethod>(action.payment.method)
-  const [date, setDate] = useState(today())
-  const [targetSupplierId, setTargetSupplierId] = useState(supplier.id)
-  const [externalReference, setExternalReference] = useState(action.payment.externalReference ?? '')
+  const [method, setMethod] = useState<SupplierPaymentMethod>(correctionDraft.method)
+  const [date, setDate] = useState(action.mode === 'correct' ? correctionDraft.paymentDate : today())
+  const [targetSupplierId, setTargetSupplierId] = useState(correctionDraft.supplierId)
+  const [externalReference, setExternalReference] = useState(correctionDraft.externalReference ?? '')
   const [allocationAmounts, setAllocationAmounts] = useState<Record<string, string>>({})
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
+  const [duplicateRiskAcknowledged, setDuplicateRiskAcknowledged] = useState(false)
+  const [serverDuplicateRisk, setServerDuplicateRisk] = useState(false)
+  const [actionKey] = useState(() => crypto.randomUUID())
   const invoices = ledger?.invoices.filter((invoice) => invoice.branchId === action.payment.branchId && invoice.recordOrigin === 'ERP_V1' && Number(invoice.outstandingAmount) > 0) ?? []
   const kind: SupplierActionKind = action.mode === 'allocate' ? 'SUPPLIER_ALLOCATION' : action.mode === 'reverse' ? 'SUPPLIER_ALLOCATION_REVERSAL' : action.mode === 'correct' ? 'SUPPLIER_PAYMENT_CORRECTION' : 'SUPPLIER_REFUND'
   const allocationId = action.mode === 'reverse' ? action.allocation.id : null
   const scope = useMemo<SupplierPaymentScope>(() => ({ userId: currentUser!.id, clinicId: currentUser!.clinic.id, supplierId: supplier.id, branchId: action.payment.branchId! }), [action.payment.branchId, currentUser, supplier.id])
   const [pending, setPending] = useState<PendingSupplierAction | null>(() => loadPendingSupplierAction(window.sessionStorage, scope, kind, action.payment.id, allocationId))
   const title = action.mode === 'allocate' ? 'ربط دفعة بفواتير' : action.mode === 'reverse' ? 'فك ربط خاطئ' : action.mode === 'correct' ? 'تصحيح دفعة مسجلة' : 'تسجيل مبلغ رجع من المورد'
+  const replacementFields = { supplierId: targetSupplierId, branchId: action.payment.branchId ?? '', amount, method, paymentDate: date, externalReference }
+  const hasMaterialChange = action.mode !== 'correct' || hasMaterialSupplierPaymentCorrection(correctionDraft, replacementFields)
+  const duplicateRisk = action.mode === 'correct' && (serverDuplicateRisk || Boolean(ledger?.payments.some((payment) =>
+    payment.id !== action.payment.id
+    && !payment.reversed
+    && payment.supplierId === targetSupplierId
+    && payment.branchId === action.payment.branchId
+    && payment.method === method
+    && payment.paymentDate === date
+    && supplierPaymentAmountsEqual(payment.amount, amount),
+  )))
+  useEffect(() => { setDuplicateRiskAcknowledged(false); setServerDuplicateRisk(false) }, [targetSupplierId, amount, date, method])
 
   function command(): PendingSupplierAction {
-    const idempotencyKey = crypto.randomUUID()
+    const idempotencyKey = actionKey
     const payload = action.mode === 'allocate'
       ? { allocations: invoices.map((invoice) => ({ invoiceId: invoice.id, amount: allocationAmounts[invoice.id] ?? '' })).filter((row) => Number(row.amount) > 0), idempotencyKey }
       : action.mode === 'reverse'
         ? { reason, idempotencyKey }
         : action.mode === 'correct'
-          ? { reason, idempotencyKey, replacement: { supplierId: targetSupplierId, branchId: action.payment.branchId, amount, method, paymentDate: date, externalReference, allocations: [] } }
+          ? { reason: reason.trim(), idempotencyKey, replacement: { supplierId: targetSupplierId, branchId: action.payment.branchId, amount, method, paymentDate: date, externalReference: externalReference.trim(), duplicateRiskAcknowledged, allocations: [] } }
           : { amount, method, refundDate: date, idempotencyKey }
     return { createdAt: new Date().toISOString(), kind, paymentId: action.payment.id, allocationId, command: payload }
   }
@@ -311,7 +337,11 @@ function PaymentActionDialog({ supplier, suppliers, action, ledger, close, saved
       await saved(); await showSuccess(action.mode === 'refund' ? 'تم تسجيل المبلغ المرتجع' : 'تم تسجيل التصحيح بدون حذف التاريخ'); close()
     } catch (cause) {
       if (cause instanceof SupplierApiError && cause.status < 500) {
-        removePendingSupplierAction(window.sessionStorage, scope, value); setPending(null); setError(cause.message)
+        removePendingSupplierAction(window.sessionStorage, scope, value); setPending(null)
+        if (cause.code === 'SUPPLIER_PAYMENT_DUPLICATE_REVIEW_REQUIRED') { setServerDuplicateRisk(true); setError('توجد دفعة نشطة بنفس المورد والفرع والمبلغ والطريقة والتاريخ. راجعها ثم فعّل إقرار التكرار لو التصحيح مقصود.') }
+        else if (cause.code === 'SUPPLIER_PAYMENT_CORRECTION_NO_CHANGE') setError('لم يتغير أي بيان مالي مؤثر. عدّل بيانًا واحدًا على الأقل قبل الحفظ.')
+        else if (cause.code === 'CASH_DAY_CLOSED' || cause.code === 'CASH_DAY_NOT_OPEN') setError('لا يمكن تصحيح دفعة نقدية على يوم مالي مغلق أو غير مفتوح.')
+        else setError(cause.message)
       } else setError('نتيجة العملية غير مؤكدة. لا تنشئ عملية جديدة؛ تحقق أو أعد إرسال نفس العملية.')
     } finally { setBusy(false) }
   }
@@ -337,12 +367,30 @@ function PaymentActionDialog({ supplier, suppliers, action, ledger, close, saved
     </div> : <form onSubmit={(event) => { event.preventDefault(); void submit(command()) }} className="space-y-3">
       {action.mode === 'allocate' && <><Notice>الربط لا يخرج فلوس جديدة؛ هو يوزع جزءًا من دفعة مسجلة بالفعل.</Notice>{invoices.map((invoice) => <Field key={invoice.id} label={`${invoice.invoiceNumber} — متبقي ${money(invoice.outstandingAmount)}`} type="number" value={allocationAmounts[invoice.id] ?? ''} set={(value) => setAllocationAmounts((current) => ({ ...current, [invoice.id]: value }))} />)}</>}
       {action.mode === 'reverse' && <><Notice>سيتم فك ربط {money(action.allocation.amount)} عن الفاتورة {action.allocation.invoiceNumber} بدون حركة كاش جديدة.</Notice><Field label="سبب التصحيح" value={reason} set={setReason} /></>}
-      {action.mode === 'correct' && <><Notice>القيد الأصلي لن يُحذف. سيتم عكسه وإنشاء دفعة بديلة بدون حركة مالية ثانية. روابط الفواتير الحالية ستُفتح وتحتاج ربطًا صريحًا بعد التصحيح.</Notice><Field label="سبب التصحيح" value={reason} set={setReason} /><label className="block text-xs font-bold">المورد الصحيح<select aria-label="المورد الصحيح" className="field mt-1.5" value={targetSupplierId} onChange={(event) => setTargetSupplierId(event.target.value)} required>{suppliers.map((option) => <option key={option.id} value={option.id}>{option.name}</option>)}</select></label><Field label="المبلغ الصحيح" type="number" value={amount} set={setAmount} /><Field label="تاريخ الدفع الصحيح" type="date" value={date} set={setDate} /><SelectMethod value={method} set={setMethod} /><Field label={method === 'CASH' ? 'رقم إيصال المورد أو سند الصرف' : 'مرجع العملية البنكية أو الإلكترونية'} value={externalReference} set={setExternalReference} /></>}
+      {action.mode === 'correct' && <>
+        <Notice>القيد الأصلي لن يُحذف. سيتم عكسه وإنشاء دفعة بديلة بدون حركة مالية ثانية. تاريخ الدفع الأصلي محفوظ افتراضيًا، وأي تغيير عليه مقصود ومسجل.</Notice>
+        <div className="grid gap-3 rounded-xl border border-black/[0.08] bg-white p-3 text-xs sm:grid-cols-2">
+          <CorrectionSummary title="قبل التصحيح" supplier={supplier.name} date={correctionDraft.paymentDate} amount={correctionDraft.amount} method={correctionDraft.method} />
+          <CorrectionSummary title="بعد التصحيح" supplier={suppliers.find((option) => option.id === targetSupplierId)?.name ?? 'مورد غير متاح'} date={date} amount={amount || '0.00'} method={method} />
+        </div>
+        <Field label="سبب التصحيح" value={reason} set={setReason} />
+        <label className="block text-xs font-bold">المورد الصحيح<select aria-label="المورد الصحيح" className="field mt-1.5" value={targetSupplierId} onChange={(event) => setTargetSupplierId(event.target.value)} required>{suppliers.map((option) => <option key={option.id} value={option.id}>{option.name}</option>)}</select></label>
+        <Field label="المبلغ الصحيح" type="number" value={amount} set={setAmount} />
+        <Field label="تاريخ الدفع الصحيح" type="date" value={date} set={setDate} />
+        <SelectMethod value={method} set={setMethod} />
+        <Field label={method === 'CASH' ? 'رقم إيصال المورد أو سند الصرف' : 'مرجع العملية البنكية أو الإلكترونية'} value={externalReference} set={setExternalReference} />
+        {!hasMaterialChange && <p className="rounded-xl bg-amber-50 p-3 text-xs font-bold text-amber-900">لم يتغير أي بيان مالي مؤثر. لن يتم إنشاء عكس أو دفعة بديلة.</p>}
+        {duplicateRisk && <label className="flex items-start gap-2 rounded-xl border border-amber-300 bg-amber-50 p-3 text-xs leading-5 text-amber-950"><input className="mt-1 size-4" type="checkbox" checked={duplicateRiskAcknowledged} onChange={(event) => setDuplicateRiskAcknowledged(event.target.checked)} /><span><b className="block">مراجعة تكرار مطلوبة</b>توجد دفعة نشطة مطابقة للبيانات الجديدة. راجع المرجع ثم أكد أن الاستبدال مقصود.</span></label>}
+      </>}
       {action.mode === 'refund' && <><Notice>ده مبلغ رجع فعليًا من المورد. الحد الأقصى هو الجزء غير المربوط حاليًا: {money(action.payment.unallocatedAmount)}. لو محتاج ترجع مبلغ مربوط، فك الربط الأول بشكل صريح.</Notice><Field label="المبلغ المرتجع" type="number" value={amount} set={setAmount} /><Field label="تاريخ الاستلام" type="date" value={date} set={setDate} /><SelectMethod value={method} set={setMethod} /></>}
       {error && <p className="rounded-xl bg-danger/[0.07] p-3 text-sm text-danger">{error}</p>}
-      <Button type="submit" variant="gold" disabled={busy}>{busy ? 'جاري الحفظ…' : 'حفظ'}</Button>
+      <Button type="submit" variant="gold" disabled={busy || (action.mode === 'correct' && (!reason.trim() || !hasMaterialChange || !date || !externalReference.trim() || (duplicateRisk && !duplicateRiskAcknowledged)))}>{busy ? 'جاري الحفظ…' : 'حفظ'}</Button>
     </form>}
   </Modal>
+}
+
+function CorrectionSummary({ title, supplier, date, amount, method }: { title: string; supplier: string; date: string; amount: string; method: SupplierPaymentMethod }) {
+  return <section><h3 className="font-bold text-gold-700">{title}</h3><dl className="mt-2 space-y-1 text-ink-600"><div className="flex justify-between gap-2"><dt>المورد</dt><dd className="font-bold text-ink-950">{supplier}</dd></div><div className="flex justify-between gap-2"><dt>التاريخ</dt><dd className="number-ltr font-bold text-ink-950">{date || '—'}</dd></div><div className="flex justify-between gap-2"><dt>المبلغ</dt><dd className="number-ltr font-bold text-ink-950">{money(amount)}</dd></div><div className="flex justify-between gap-2"><dt>الطريقة</dt><dd className="font-bold text-ink-950">{methodLabel[method]}</dd></div></dl></section>
 }
 
 function GoodsDialog({ supplier, branchId, close, saved }: { supplier: Supplier; branchId: string; close: () => void; saved: () => Promise<void> }) {

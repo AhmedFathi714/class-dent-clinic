@@ -11,6 +11,7 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-
 const METHODS = ["CASH", "CARD", "INSTAPAY", "BANK_TRANSFER", "ELECTRONIC_WALLET"] as const;
 type PaymentMethod = (typeof METHODS)[number];
 type AllocationInput = { invoiceId: string; amount: string };
+const normalizePaymentEvidence = (value: unknown) => String(value ?? "").trim().replace(/\s+/g, " ").toUpperCase();
 
 export class SupplierService {
   constructor(
@@ -370,6 +371,27 @@ export class SupplierService {
           this.assertReplayBinding(replay, { supplierId: replacement.supplierId, branchId: replacement.branchId });
           return replay;
         }
+        const lockedOriginal = await repo.lockPayment(context.clinic.id, normalizedSupplierId, originalBranchId, normalizedPaymentId);
+        if (!lockedOriginal) throw this.notFound("SUPPLIER_PAYMENT_NOT_FOUND");
+        const materialChange = replacement.supplierId !== normalizedSupplierId
+          || replacement.branchId !== originalBranchId
+          || replacement.amount !== normalizeMoney(lockedOriginal.amount)
+          || replacement.method !== lockedOriginal.method
+          || replacement.paymentDate !== calendarDate(lockedOriginal.payment_date)
+          || normalizePaymentEvidence(replacement.externalReference) !== normalizePaymentEvidence(lockedOriginal.external_reference ?? lockedOriginal.reference);
+        if (!materialChange) throw this.conflict("SUPPLIER_PAYMENT_CORRECTION_NO_CHANGE");
+        const similarity = {
+          clinicId: context.clinic.id,
+          supplierId: replacement.supplierId,
+          branchId: replacement.branchId,
+          amount: replacement.amount,
+          method: replacement.method,
+          paymentDate: replacement.paymentDate,
+        };
+        await repo.lockSimilarPaymentSignature(similarity);
+        const duplicateRisk = await repo.hasSimilarActivePayment(similarity, normalizedPaymentId);
+        if (duplicateRisk && !replacement.duplicateRiskAcknowledged)
+          throw this.conflict("SUPPLIER_PAYMENT_DUPLICATE_REVIEW_REQUIRED");
         await repo.lockPaymentEvidence(
           context.clinic.id,
           replacement.branchId,
@@ -388,8 +410,6 @@ export class SupplierService {
         await this.assertSupplier(repo, context, normalizedSupplierId);
         if (replacement.supplierId !== normalizedSupplierId)
           await this.assertSupplier(repo, context, replacement.supplierId);
-        const lockedOriginal = await repo.lockPayment(context.clinic.id, normalizedSupplierId, originalBranchId, normalizedPaymentId);
-        if (!lockedOriginal) throw this.notFound("SUPPLIER_PAYMENT_NOT_FOUND");
         const refunds = moneyToCents(await repo.paymentRefundTotal(context.clinic.id, normalizedPaymentId));
         if (refunds > 0n) throw this.conflict("REFUNDED_SUPPLIER_PAYMENT_CANNOT_BE_CORRECTED");
         const allocations = await repo.activePaymentAllocations(context.clinic.id, normalizedPaymentId, true);

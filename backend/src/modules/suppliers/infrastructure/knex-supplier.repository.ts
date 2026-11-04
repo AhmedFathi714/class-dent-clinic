@@ -193,8 +193,8 @@ export class KnexSupplierRepository {
     amount: string;
     method: string;
     paymentDate: string;
-  }) {
-    const row = await this.connection("supplier_payments as payment")
+  }, excludePaymentId?: string) {
+    const query = this.connection("supplier_payments as payment")
       .leftJoin("supplier_payment_reversals as reversal", "reversal.supplier_payment_id", "payment.id")
       .where({
         "payment.clinic_id": input.clinicId,
@@ -205,9 +205,9 @@ export class KnexSupplierRepository {
         "payment.payment_date": input.paymentDate,
         "payment.record_origin": "ERP_V1",
       })
-      .whereNull("reversal.id")
-      .select("payment.id")
-      .first();
+      .whereNull("reversal.id");
+    if (excludePaymentId) query.whereNot("payment.id", excludePaymentId);
+    const row = await query.select("payment.id").first();
     return Boolean(row);
   }
 
