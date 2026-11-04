@@ -1,7 +1,12 @@
 import { randomUUID } from "node:crypto";
+import express from "express";
+import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { db } from "../../shared/database/knex";
+import { errorMiddleware } from "../../shared/middleware/error.middleware";
+import type { RequestAuthenticator } from "../../shared/middleware/auth.middleware";
 import type { AuthContext } from "../auth/auth.types";
+import { createReportRouter } from "./report.routes";
 import { ReportService } from "./report.service";
 
 const enabled = process.env.RUN_DB_INTEGRATION === "true";
@@ -29,6 +34,8 @@ describe.skipIf(!enabled)("Reports PostgreSQL integration", () => {
     expect(report).toHaveProperty("clinical.normalVisits");
     expect(report).toHaveProperty("clinical.interruptedVisits");
     expect(report).toHaveProperty("finance.payments");
+    expect(report.finance.outstanding).toBeNull();
+    expect(report.limitations.patientOutstanding).toEqual(expect.any(String));
     expect(report).toHaveProperty("finance.cashVariance");
     expect(report).toHaveProperty("finance.expectedCash");
     expect(report).toHaveProperty("callCenter.employees");
@@ -192,7 +199,6 @@ describe.skipIf(!enabled)("Reports PostgreSQL integration", () => {
     const newPatients = await service.details(context, { kind: "NEW_PATIENT", from: "2026-10-01", to: "2026-10-31" });
     const contacted = await service.details(context, { kind: "CONTACT_ATTEMPT", result: "CONTACTED", from: "2026-10-01", to: "2026-10-31" });
     const followUps = await service.details(context, { kind: "FOLLOW_UP", bucket: "DUE", from: "2026-10-01", to: "2026-10-31" });
-    const balances = await service.details(context, { kind: "OUTSTANDING_BALANCE", from: "2026-10-01", to: "2026-10-31" });
     const cashDays = await service.details(context, { kind: "CASH_DAY", from: "2026-10-01", to: "2026-10-31" });
     const payments = await service.details(context, { kind: "PAYMENT", from: "2026-10-01", to: "2026-10-31" });
     expect(Array.isArray(cancelled)).toBe(true);
@@ -200,7 +206,6 @@ describe.skipIf(!enabled)("Reports PostgreSQL integration", () => {
     expect(Array.isArray(newPatients)).toBe(true);
     expect(Array.isArray(contacted)).toBe(true);
     expect(Array.isArray(followUps)).toBe(true);
-    expect(Array.isArray(balances)).toBe(true);
     expect(Array.isArray(cashDays)).toBe(true);
     expect(appointments).toHaveLength(overview.operations.appointments);
     expect(completedVisits).toHaveLength(overview.clinical.visits);
@@ -216,6 +221,43 @@ describe.skipIf(!enabled)("Reports PostgreSQL integration", () => {
       expect(row).toHaveProperty("doctorName");
       expect(row).toHaveProperty("markedBy");
     }
+  });
+
+  it("fails closed for the unaudited patient outstanding aggregate without bypassing branch authorization or writing finance", async () => {
+    class Authenticator implements RequestAuthenticator {
+      async authenticateRequest() { return { context, sessionId: "reports-test-session" }; }
+    }
+    const app = express();
+    app.use("/api/reports", createReportRouter(new Authenticator()));
+    app.use(errorMiddleware);
+    const inaccessibleBranch = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    const before = {
+      charges: Number((await db("charges").where({ clinic_id: context.clinic.id }).count<{ count: string }>("* as count").first())?.count ?? 0),
+      payments: Number((await db("payments").where({ clinic_id: context.clinic.id }).count<{ count: string }>("* as count").first())?.count ?? 0),
+      refunds: Number((await db("refunds").where({ clinic_id: context.clinic.id }).count<{ count: string }>("* as count").first())?.count ?? 0),
+      audit: Number((await db("audit_logs").where({ clinic_id: context.clinic.id }).count<{ count: string }>("* as count").first())?.count ?? 0),
+    };
+
+    await expect(service.details(context, { kind: "OUTSTANDING_BALANCE", from: "2026-10-01", to: "2026-10-31" }))
+      .rejects.toMatchObject({ statusCode: 409, code: "REPORT_METRIC_UNAVAILABLE" });
+    const direct = await request(app)
+      .get("/api/reports/details?kind=OUTSTANDING_BALANCE&from=2026-10-01&to=2026-10-31")
+      .set("Authorization", "Bearer reports-test");
+    expect(direct.status).toBe(409);
+    expect(direct.body.error?.code).toBe("REPORT_METRIC_UNAVAILABLE");
+    const forbidden = await request(app)
+      .get(`/api/reports/details?kind=OUTSTANDING_BALANCE&from=2026-10-01&to=2026-10-31&branchId=${inaccessibleBranch}`)
+      .set("Authorization", "Bearer reports-test");
+    expect(forbidden.status).toBe(403);
+    expect(forbidden.body.error?.code).toBe("AUTH_FORBIDDEN");
+
+    const after = {
+      charges: Number((await db("charges").where({ clinic_id: context.clinic.id }).count<{ count: string }>("* as count").first())?.count ?? 0),
+      payments: Number((await db("payments").where({ clinic_id: context.clinic.id }).count<{ count: string }>("* as count").first())?.count ?? 0),
+      refunds: Number((await db("refunds").where({ clinic_id: context.clinic.id }).count<{ count: string }>("* as count").first())?.count ?? 0),
+      audit: Number((await db("audit_logs").where({ clinic_id: context.clinic.id }).count<{ count: string }>("* as count").first())?.count ?? 0),
+    };
+    expect(after).toEqual(before);
   });
 
   it("requires reports permission for drill-down and rejects unknown kinds", async () => {

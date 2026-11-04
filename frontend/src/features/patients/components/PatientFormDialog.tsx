@@ -1,7 +1,7 @@
-import { X } from 'lucide-react'
 import { useRef, useState, type FormEvent } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { Button } from '../../../shared/components/ui/Button'
+import { Dialog, DialogActions } from '../../../shared/components/ui/Dialog'
 import { useUnsavedChanges } from '../../../shared/hooks/useUnsavedChanges'
 import { confirmAction } from '../../../shared/lib/confirmAction'
 import { showSuccess } from '../../../shared/lib/notifications'
@@ -103,19 +103,21 @@ export function PatientFormDialog({ mode, patient, onClose, onSaved, onOpenExist
     mutation.mutate(false)
   }
 
+  const isDuplicateReview = view === 'duplicates'
   return (
-    <div className="fixed inset-0 z-40 grid place-items-center bg-ink-950/50 p-0 backdrop-blur-[2px] sm:p-5" onMouseDown={() => void closeSafely()}>
-      <section role="dialog" aria-modal="true" aria-labelledby={view === 'duplicates' ? 'duplicate-title' : 'patient-form-title'} onMouseDown={(event) => event.stopPropagation()} className="flex max-h-screen w-full max-w-2xl flex-col overflow-hidden bg-cream-50 shadow-2xl sm:max-h-[92vh] sm:rounded-2xl">
-        {view === 'duplicates' ? <DuplicateWarningDialog
+    <Dialog
+      title={isDuplicateReview ? 'قد يكون هذا المريض مسجلًا بالفعل' : mode === 'create' ? 'تسجيل شخص جديد' : 'تعديل بيانات المريض'}
+      description={isDuplicateReview ? 'وجدنا ملفًا أو أكثر ببيانات قريبة من البيانات التي أدخلتها. راجع الملفات قبل إنشاء مريض جديد.' : mode === 'create' ? 'سجّل بيانات التواصل الأساسية للحجز. رقم الملف يصدر عند أول حضور.' : patient?.fileNumber}
+      onClose={closeSafely}
+      size="lg"
+      busy={mutation.isPending}
+      footer={isDuplicateReview ? <DialogActions><Button variant="ghost" onClick={() => setView('form')} disabled={mutation.isPending}>الرجوع للبيانات</Button><Button className="bg-danger hover:bg-[#a83f3f]" onClick={() => mutation.mutate(true)} disabled={mutation.isPending}>{mutation.isPending ? 'جاري التسجيل…' : 'تسجيل شخص جديد رغم التشابه'}</Button></DialogActions> : <DialogActions><Button variant="ghost" onClick={() => void closeSafely()} disabled={mutation.isPending}>إلغاء</Button><Button type="submit" form="patient-form" disabled={(mode === 'edit' && !dirty) || mutation.isPending}>{mutation.isPending ? 'جاري الحفظ…' : mode === 'create' ? 'تسجيل الشخص' : 'حفظ التغييرات'}</Button></DialogActions>}
+    >
+        {isDuplicateReview ? <DuplicateWarningDialog
           candidates={duplicates}
-          busy={mutation.isPending}
-          onBack={() => setView('form')}
-          onOverride={() => mutation.mutate(true)}
           onOpenPatient={(id) => { onClose(); onOpenExisting?.(id) }}
         /> : <>
-          <header className="flex items-center justify-between border-b border-black/[0.07] px-5 py-4 sm:px-6"><div><h2 id="patient-form-title" className="text-xl font-bold">{mode === 'create' ? 'تسجيل شخص جديد' : 'تعديل بيانات المريض'}</h2><p className="mt-1 text-sm text-ink-500">{mode === 'create' ? 'سجّل بيانات التواصل الأساسية للحجز. رقم الملف يصدر عند أول حضور.' : patient?.fileNumber}</p></div><button type="button" aria-label="إغلاق" onClick={() => void closeSafely()} className="focus-ring grid size-10 place-items-center rounded-lg hover:bg-black/5"><X className="size-5" /></button></header>
-          <form onSubmit={submit} noValidate className="scrollbar-subtle flex-1 overflow-y-auto">
-            <div className="p-5 sm:p-6">
+          <form id="patient-form" onSubmit={submit} noValidate>
               {mode === 'create' && <label className="mb-5 block text-sm font-bold text-ink-800">
                 فرع التسجيل
                 <select aria-label="فرع التسجيل" value={registrationBranchId} onChange={(event) => setRegistrationBranchId(event.target.value)} disabled={mutation.isPending} className="focus-ring mt-2 min-h-11 w-full rounded-xl border border-black/10 bg-white px-3 text-sm font-semibold text-ink-950">
@@ -125,11 +127,8 @@ export function PatientFormDialog({ mode, patient, onClose, onSaved, onOpenExist
                 <span className="mt-1.5 block text-xs font-medium text-ink-500">يحدد الفرع المصرح له بفتح الملف قبل أول حجز.</span>
               </label>}
               <PatientFormFields value={form} onChange={(value) => { setForm(value); setErrors({}) }} showAdditionalInitially={mode === 'edit'} disabled={mutation.isPending} errors={errors} />{message && <p role="alert" className="mt-4 rounded-xl bg-danger/[0.07] px-4 py-3 text-sm text-danger">{message}</p>}
-            </div>
-            <footer className="sticky bottom-0 flex flex-col-reverse gap-2 border-t border-black/[0.07] bg-cream-50 p-5 sm:flex-row sm:justify-end sm:p-6"><Button variant="ghost" onClick={() => void closeSafely()} disabled={mutation.isPending}>إلغاء</Button><Button type="submit" disabled={(mode === 'edit' && !dirty) || mutation.isPending}>{mutation.isPending ? 'جاري الحفظ…' : mode === 'create' ? 'تسجيل الشخص' : 'حفظ التغييرات'}</Button></footer>
           </form>
         </>}
-      </section>
-    </div>
+    </Dialog>
   )
 }

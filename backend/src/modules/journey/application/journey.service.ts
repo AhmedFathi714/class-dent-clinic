@@ -2703,6 +2703,8 @@ export class JourneyService {
       financeByBranch.every((row) => row.cashDay?.status === "CLOSED");
     const charges = sum(financeByBranch.map((row) => row.charges));
     const payments = sum(financeByBranch.map((row) => row.payments));
+    const prepayments = sum(financeByBranch.map((row) => row.prepayments));
+    const moneyReceived = sum(financeByBranch.map((row) => row.moneyReceived));
     const expenses = sum(financeByBranch.map((row) => row.expenses));
     const cashExpenses = sum(financeByBranch.map((row) => row.cashExpenses));
     const variance = allClosed
@@ -2722,7 +2724,8 @@ export class JourneyService {
       finance: {
         charges,
         payments,
-        outstanding: formatCents(cents(charges) - cents(payments)),
+        prepayments,
+        moneyReceived,
         paymentMethods: {
           CASH: sum(financeByBranch.map((row) => row.paymentMethods.CASH)),
           CARD: sum(financeByBranch.map((row) => row.paymentMethods.CARD)),

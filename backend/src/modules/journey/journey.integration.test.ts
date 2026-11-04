@@ -1430,6 +1430,8 @@ describe.skipIf(!enabled)("Patient Journey V1 PostgreSQL integration", () => {
   it("returns the Owner dashboard with five branch-scoped canonical transactions", async () => {
     const dashboard: any = await journey.ownerDashboard(ctx(ownerId, [...ownerPermissions, "reports.view"]), { date: "2026-10-12" });
     expect(dashboard.appointments.total).toBeGreaterThan(0); expect(dashboard.doctors.length).toBeGreaterThan(0); expect(dashboard.finance.payments).toBe("950.00");
+    expect(dashboard.finance.moneyReceived).toBe(centsToMoney(moneyToCents(dashboard.finance.payments) + moneyToCents(dashboard.finance.prepayments)));
+    expect(dashboard.finance).not.toHaveProperty("outstanding");
     expect(dashboard.callCenter).toBeUndefined();
     expect(dashboard.latestTransactions.length).toBeGreaterThan(0);
     expect(dashboard.latestTransactions.length).toBeLessThanOrEqual(5);

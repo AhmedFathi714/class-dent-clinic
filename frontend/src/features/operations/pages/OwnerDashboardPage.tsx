@@ -81,10 +81,9 @@ export function OwnerDashboardPage() {
 
       <section className="mt-6" aria-labelledby="owner-finance-title">
         <div className="flex items-end justify-between gap-3"><div><p className="text-xs font-bold text-gold-500">الملخص المالي اليوم</p><h2 id="owner-finance-title" className="mt-1 text-xl font-bold">المال أولًا</h2></div><Link className="text-sm font-bold text-gold-500" to="/reception/accounts">فتح الحسابات اليومية ←</Link></div>
-        <div className="mt-3 grid grid-cols-2 gap-3 lg:grid-cols-4">
-          <Link to="/reception/accounts?tab=payments" className="rounded-card bg-ink-950 p-5 text-white shadow-soft"><p className="text-xs text-white/60">تحصيلات اليوم</p><p className="number-ltr mt-3 text-right text-3xl font-bold text-gold-400">{data.finance.payments} <span className="text-sm">ج.م</span></p></Link>
+        <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-3">
+          <Link to="/reception/accounts?tab=payments" className="rounded-card bg-ink-950 p-5 text-white shadow-soft"><p className="text-xs text-white/60">إجمالي المقبوضات اليوم</p><p className="number-ltr mt-3 text-right text-3xl font-bold text-gold-400">{data.finance.moneyReceived} <span className="text-sm">ج.م</span></p><p className="mt-2 text-[10px] leading-4 text-white/55">دفعات عادية + دفعات مقدمة، بدون إعادة احتساب استخدام الرصيد.</p></Link>
           <OwnerFinanceMetric label="مصروفات اليوم" value={data.finance.expenses} path="/reception/accounts?tab=expenses" />
-          <OwnerFinanceMetric label="صافي مبالغ العلاج ناقص التحصيل اليوم" value={data.finance.outstanding} path="/reception/accounts" hint="قد يكون سالبًا عند تحصيل ديون سابقة؛ ليس رصيد المرضى الحالي" />
           <OwnerFinanceMetric label="النقدية المتوقعة" value={data.finance.expectedPhysicalCash} path="/reception/accounts" />
         </div>
       </section>

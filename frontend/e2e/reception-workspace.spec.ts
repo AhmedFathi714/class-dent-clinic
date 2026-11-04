@@ -99,6 +99,73 @@ test('quick search hides Add Patient without patients.create permission', async 
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true)
 })
 
+test('release-critical dialogs stay above app chrome, inside every target viewport, and preserve keyboard focus', async ({ page }, testInfo) => {
+  await authenticate(page)
+  await page.route('**/api/patients?*', (route) => fulfill(route, { items: [], page: 1, limit: 5, total: 0, totalPages: 0 }))
+  await page.goto('/reception/today')
+
+  const trigger = page.getByPlaceholder('ابحث عن مريض بالاسم، رقم الهاتف أو رقم الملف')
+  await trigger.fill('غير موجود')
+  await expect(page.getByText('لم يتم العثور على مريض مطابق')).toBeVisible()
+
+  for (const viewport of [
+    { width: 390, height: 844 },
+    { width: 768, height: 900 },
+    { width: 1366, height: 768 },
+    { width: 1920, height: 1080 },
+  ]) {
+    await page.setViewportSize(viewport)
+    await page.getByRole('button', { name: 'تسجيل شخص جديد' }).click()
+    const dialog = page.getByRole('dialog', { name: 'تسجيل شخص جديد' })
+    await expect(dialog).toBeVisible()
+    await expect(dialog.locator('[data-dialog-body]')).toHaveCount(1)
+    await expect(dialog.locator('[data-dialog-footer]')).toBeVisible()
+    expect(await dialog.evaluate((element) => {
+      const box = element.getBoundingClientRect()
+      return box.left >= 0 && box.top >= 0 && box.right <= window.innerWidth && box.bottom <= window.innerHeight
+    })).toBe(true)
+    expect(await page.evaluate(() => {
+      const dialog = document.querySelector<HTMLElement>('[role="dialog"]')
+      const sidebar = document.querySelector<HTMLElement>('aside')
+      return dialog && sidebar ? Number(getComputedStyle(dialog.parentElement!).zIndex) > Number(getComputedStyle(sidebar).zIndex) : false
+    })).toBe(true)
+    await expect.poll(() => dialog.evaluate((element) => element.contains(document.activeElement))).toBe(true)
+    expect(await page.evaluate(() => document.body.style.overflow)).toBe('hidden')
+    await page.keyboard.press('Shift+Tab')
+    expect(await dialog.evaluate((element) => element.contains(document.activeElement))).toBe(true)
+    await page.keyboard.press('Tab')
+    expect(await dialog.evaluate((element) => element.contains(document.activeElement))).toBe(true)
+    await page.screenshot({ path: testInfo.outputPath(`patient-dialog-${viewport.width}x${viewport.height}.png`), fullPage: true })
+    await page.keyboard.press('Escape')
+    await expect(dialog).toHaveCount(0)
+    await expect(page.getByRole('button', { name: 'تسجيل شخص جديد' })).toBeFocused()
+    expect(await page.evaluate(() => document.body.style.overflow)).not.toBe('hidden')
+  }
+
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.goto('/reception/appointments')
+  const bookingTrigger = page.getByRole('button', { name: 'حجز موعد' })
+  await bookingTrigger.click()
+  const bookingDialog = page.getByRole('dialog', { name: 'حجز موعد جديد' })
+  await expect(bookingDialog.locator('[data-dialog-body]')).toHaveCount(1)
+  await expect(bookingDialog.locator('[data-dialog-footer]')).toBeVisible()
+  await page.screenshot({ path: testInfo.outputPath('appointment-dialog-390x844.png'), fullPage: true })
+  await bookingDialog.getByPlaceholder('رقم الهاتف، الاسم أو رقم الملف').fill('غير موجود')
+  await bookingDialog.getByRole('button', { name: 'تسجيل شخص جديد' }).click()
+  const nestedPatientDialog = page.getByRole('dialog', { name: 'تسجيل شخص جديد' })
+  await expect(nestedPatientDialog).toBeVisible()
+  await expect(page.getByRole('dialog')).toHaveCount(2)
+  expect(await page.evaluate(() => document.body.style.overflow)).toBe('hidden')
+  await page.keyboard.press('Escape')
+  await expect(nestedPatientDialog).toHaveCount(0)
+  await expect(bookingDialog).toBeVisible()
+  expect(await page.evaluate(() => document.body.style.overflow)).toBe('hidden')
+  await page.keyboard.press('Escape')
+  await expect(bookingDialog).toHaveCount(0)
+  await expect(bookingTrigger).toBeFocused()
+  expect(await page.evaluate(() => document.body.style.overflow)).not.toBe('hidden')
+})
+
 test('Reception Today removes doctor status and keeps finance navigation', async ({ page }) => {
   await authenticate(page)
   await page.goto('/reception/today')

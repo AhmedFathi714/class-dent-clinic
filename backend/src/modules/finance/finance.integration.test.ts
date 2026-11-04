@@ -109,7 +109,8 @@ describe.skipIf(!enabled)("Finance V1 PostgreSQL integration", () => {
     const report = await new ReportService().overview(context({ permissions: ["reports.view"] }), { from: "2026-10-13", to: "2026-10-13", branchId, serviceId: serviceIds[0] });
     expect(report.finance.charges).toBe("600.00");
     expect(report.finance.payments).toBe("600.00");
-    expect(report.finance.outstanding).toBe("0.00");
+    expect(report.finance.outstanding).toBeNull();
+    expect(report.limitations.patientOutstanding).toContain("غير متاح");
     expect(report.finance.unattributedPayments).toBe("0.00");
     expect(report.clinical.services.every((row: any) => row.serviceId === serviceIds[0])).toBe(true);
   });

@@ -270,10 +270,12 @@ export const REPORT_METRICS: ReportMetricDefinition[] = [
 ];
 
 export const REPORT_LIMITATIONS = {
+  patientOutstanding:
+    "إجمالي أرصدة المرضى غير متاح مؤقتًا لأن تجميعه حسب الفرع ومصدر الاستحقاق لم يجتز المراجعة المالية. استخدم حساب المريض الفردي الموثوق بدلًا منه.",
   payrollSnapshot:
     "There is no approved monthly payroll-run snapshot; only salary versions and compensation ledger events exist.",
   historicalBalances:
-    "Outstanding, available credit, inventory balance, and agreement remaining are current snapshots, not reconstructed historical closing balances.",
+    "Available credit, inventory balance, and agreement remaining are current snapshots, not reconstructed historical closing balances.",
   generalVisitAddenda:
     "General non-orthodontic Visit addenda are not implemented.",
 } as const;

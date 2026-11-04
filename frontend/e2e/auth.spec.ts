@@ -16,8 +16,17 @@ async function json(page: Page, pattern: string, body: unknown, status = 200) {
 async function authenticated(page: Page, session = ownerSession) {
   await json(page, '**/api/auth/refresh', { success: true, data: session })
   await json(page, '**/api/auth/{me,status}', { success: true, data: session })
-  await json(page, '**/api/operations/today-summary', { success: true, data: { date: '2026-10-12', appointments: { total: 0 }, doctors: [], callCenter: [], latestTransactions: [], finance: { charges: '0.00', payments: '0.00', outstanding: '0.00', paymentMethods: { CASH: '0.00', CARD: '0.00', INSTAPAY: '0.00', BANK_TRANSFER: '0.00' }, expenses: '0.00', cashExpenses: '0.00', nonCashExpenses: '0.00', openingCash: null, cashMovementIn: '0.00', cashMovementOut: '0.00', expectedPhysicalCash: null, actualCountedCash: null, variance: null }, alerts: { waitingTooLong: 0, noShowEligible: 0, readyForCheckout: 0 } } })
+  await json(page, '**/api/operations/today-summary', { success: true, data: { date: '2026-10-12', appointments: { total: 0 }, doctors: [], callCenter: [], latestTransactions: [], finance: { charges: '0.00', payments: '0.00', prepayments: '150.00', moneyReceived: '150.00', outstanding: '-150.00', paymentMethods: { CASH: '0.00', CARD: '0.00', INSTAPAY: '0.00', BANK_TRANSFER: '0.00' }, expenses: '0.00', cashExpenses: '0.00', nonCashExpenses: '0.00', openingCash: null, cashMovementIn: '0.00', cashMovementOut: '0.00', expectedPhysicalCash: null, actualCountedCash: null, variance: null }, alerts: { waitingTooLong: 0, noShowEligible: 0, readyForCheckout: 0 } } })
 }
+
+test('Owner dashboard shows canonical receipts and hides the misleading charges-minus-collections metric', async ({ page }) => {
+  await authenticated(page)
+  await page.goto('/dashboard')
+  await expect(page.getByText('إجمالي المقبوضات اليوم')).toBeVisible()
+  await expect(page.getByText('150.00')).toBeVisible()
+  await expect(page.getByText('صافي مبالغ العلاج ناقص التحصيل اليوم')).toHaveCount(0)
+  await expect(page.getByText('-150.00')).toHaveCount(0)
+})
 
 test('login and public password recovery routes are operational', async ({ page }) => {
   await json(page, '**/api/auth/refresh', { error: { code: 'AUTH_UNAUTHENTICATED' } }, 401)

@@ -1,9 +1,10 @@
 import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { AlertTriangle, Banknote, FilePlus2, PackageCheck, Plus, RefreshCw, Truck, WalletCards, X } from 'lucide-react'
+import { AlertTriangle, Banknote, FilePlus2, PackageCheck, Plus, RefreshCw, Truck, WalletCards } from 'lucide-react'
 import { Link } from 'react-router-dom'
 import { Button } from '../../../shared/components/ui/Button'
 import { Card } from '../../../shared/components/ui/Card'
+import { Dialog as SharedDialog } from '../../../shared/components/ui/Dialog'
 import { showSuccess } from '../../../shared/lib/notifications'
 import { useAuth } from '../../auth/hooks/useAuth'
 import { inventoryApi } from '../../inventory/api/inventoryApi'
@@ -391,5 +392,5 @@ function Field({ label, value, set, type = 'text' }: { label: string; value: str
 }
 
 function Modal({ title, close, children }: { title: string; close: () => void; children: ReactNode }) {
-  return <div className="fixed inset-0 z-50 grid place-items-center bg-black/45 p-4" onMouseDown={close} role="presentation"><div role="dialog" aria-modal="true" aria-label={title} className="max-h-[92vh] w-full max-w-xl overflow-y-auto rounded-2xl bg-cream-50 p-5 shadow-2xl" onMouseDown={(event) => event.stopPropagation()}><div className="flex items-center justify-between gap-3"><h2 className="text-xl font-bold">{title}</h2><Button size="icon" variant="ghost" aria-label="إغلاق" icon={<X className="size-5" />} onClick={close} /></div><div className="mt-4">{children}</div></div></div>
+  return <SharedDialog title={title} onClose={close} size="md">{children}</SharedDialog>
 }
