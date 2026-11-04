@@ -21,6 +21,7 @@ import { errorMiddleware } from "../../shared/middleware/error.middleware";
 import { centsToMoney, moneyToCents } from "../../shared/money";
 import { SupplierService } from "../suppliers/application/supplier.service";
 import { KnexSupplierRepository } from "../suppliers/infrastructure/knex-supplier.repository";
+import app from "../../app";
 
 const enabled = process.env.RUN_DB_INTEGRATION === "true";
 const { assertSafeTestDatabase } = require("../../../scripts/test-database-guard") as { assertSafeTestDatabase: () => string };
@@ -718,6 +719,341 @@ describe.skipIf(!enabled)("Patient Journey V1 PostgreSQL integration", () => {
     expect(Number((await db("appointment_history").where({ appointment_id: racing.id }).count<{ count: string }>("* as count").first())?.count ?? 0)).toBe(historyBeforeRace + 1);
   });
 
+  it("authorizes the source appointment branch before version and reschedule checks", async () => {
+    const hiddenBranchId = randomUUID();
+    await db("branches").insert({
+      id: hiddenBranchId,
+      clinic_id: clinicId,
+      name: "Hidden Reschedule Branch",
+      code: `RS-${hiddenBranchId.slice(0, 6)}`,
+    });
+    const hiddenAppointments = await db("appointments").insert([
+      {
+        clinic_id: clinicId,
+        branch_id: hiddenBranchId,
+        patient_id: patientId,
+        doctor_id: doctorId,
+        planned_start_at: new Date("2198-02-01T10:00:00.000Z"),
+        planned_end_at: new Date("2198-02-01T10:10:00.000Z"),
+        planned_duration_minutes: 10,
+        source: "RECEPTION",
+        purpose: "GENERAL_FOLLOW_UP",
+        idempotency_key: randomUUID(),
+        created_by: ownerId,
+      },
+      {
+        clinic_id: clinicId,
+        branch_id: hiddenBranchId,
+        patient_id: patientId,
+        doctor_id: doctorId,
+        planned_start_at: new Date("2198-02-01T10:20:00.000Z"),
+        planned_end_at: new Date("2198-02-01T10:30:00.000Z"),
+        planned_duration_minutes: 10,
+        source: "RECEPTION",
+        purpose: "GENERAL_FOLLOW_UP",
+        idempotency_key: randomUUID(),
+        created_by: ownerId,
+      },
+    ]).returning("*");
+    const actor = ctx(receptionUserId, ownerPermissions, ["RECEPTION"]);
+    const availability = await journey.nearestAvailability(actor, {
+      branchId,
+      doctorId,
+      fromDate: "2026-10-12",
+      purpose: "GENERAL_FOLLOW_UP",
+      lookahead: 14,
+    });
+    expect(availability.slots.length).toBeGreaterThan(0);
+    const startsLocal = new Date(availability.slots[0].start)
+      .toLocaleString("sv-SE", { timeZone: "Africa/Cairo" })
+      .replace(" ", "T")
+      .slice(0, 16);
+    const snapshot = async (appointmentId: string) => ({
+      appointment: await db("appointments").where({ id: appointmentId }).first(),
+      history: Number((await db("appointment_history").where({ appointment_id: appointmentId }).count<{ count: string }>("* as count").first())?.count ?? 0),
+      audit: Number((await db("audit_logs").where({ entity_id: appointmentId }).count<{ count: string }>("* as count").first())?.count ?? 0),
+      communication: Number((await db("appointment_communications").where({ appointment_id: appointmentId }).count<{ count: string }>("* as count").first())?.count ?? 0),
+      contactAttempts: Number((await db("contact_attempts").where({ appointment_id: appointmentId }).count<{ count: string }>("* as count").first())?.count ?? 0),
+      idempotencyCommands: Number((await db("finance_idempotency_commands").count<{ count: string }>("* as count").first())?.count ?? 0),
+    });
+
+    for (const [index, hidden] of hiddenAppointments.entries()) {
+      const before = await snapshot(hidden.id);
+      await expect(journey.reschedule(actor, hidden.id, {
+        expectedVersion: index === 0 ? hidden.version + 1 : hidden.version,
+        branchId,
+        doctorId,
+        startsLocal,
+        reason: "Synthetic unauthorized source branch attempt",
+      })).rejects.toMatchObject({ code: "APPOINTMENT_NOT_FOUND", statusCode: 404 });
+      expect(await snapshot(hidden.id)).toEqual(before);
+    }
+
+    const authorizedBothBranches = {
+      ...actor,
+      branches: [
+        ...actor.branches,
+        { id: hiddenBranchId, name: "Hidden Reschedule Branch" },
+      ],
+    };
+    await journey.cancel(authorizedBothBranches, hiddenAppointments[0].id, {
+      expectedVersion: hiddenAppointments[0].version,
+      reason: "Synthetic hidden-branch cancellation",
+    });
+    await expect(journey.reschedule(authorizedBothBranches, hiddenAppointments[1].id, {
+      expectedVersion: hiddenAppointments[1].version,
+      branchId,
+      doctorId,
+      startsLocal,
+      reason: "Synthetic authorized cross-branch reschedule",
+    })).resolves.toMatchObject({ branchId, version: hiddenAppointments[1].version + 1 });
+
+    const hiddenQueue = await journey.listAppointments(actor, { date: "2198-02-01" });
+    expect(hiddenQueue.items.map((item: any) => item.id)).not.toContain(hiddenAppointments[0].id);
+
+    const authorizedSource = await journey.createAppointment(actor, {
+      branchId,
+      patientId,
+      doctorId,
+      startsLocal: "2026-10-26T17:00",
+      source: "RECEPTION",
+      purpose: "GENERAL_FOLLOW_UP",
+      idempotencyKey: randomUUID(),
+    });
+    const beforeTargetDenial = await snapshot(authorizedSource.id);
+    await expect(journey.reschedule(actor, authorizedSource.id, {
+      expectedVersion: authorizedSource.version,
+      branchId: hiddenBranchId,
+      doctorId,
+      startsLocal: "2026-10-26T17:10",
+      reason: "Synthetic unauthorized destination branch attempt",
+    })).rejects.toMatchObject({ code: "AUTH_FORBIDDEN", statusCode: 403 });
+    expect(await snapshot(authorizedSource.id)).toEqual(beforeTargetDenial);
+  });
+
+  it("does not disclose source appointment existence through the real reschedule route", async () => {
+    const hiddenBranchId = randomUUID();
+    const hiddenAppointmentId = randomUUID();
+    const accessibleAppointmentId = randomUUID();
+    await db("branches").insert({
+      id: hiddenBranchId,
+      clinic_id: clinicId,
+      name: "Revoked Reschedule Branch",
+      code: `RV-${hiddenBranchId.slice(0, 6)}`,
+    });
+    await db("appointments").insert([
+      {
+        id: hiddenAppointmentId,
+        clinic_id: clinicId,
+        branch_id: hiddenBranchId,
+        patient_id: patientId,
+        doctor_id: doctorId,
+        planned_start_at: new Date("2198-03-01T10:00:00.000Z"),
+        planned_end_at: new Date("2198-03-01T10:10:00.000Z"),
+        planned_duration_minutes: 10,
+        source: "RECEPTION",
+        purpose: "GENERAL_FOLLOW_UP",
+        idempotency_key: randomUUID(),
+        created_by: ownerId,
+      },
+      {
+        id: accessibleAppointmentId,
+        clinic_id: clinicId,
+        branch_id: branchId,
+        patient_id: patientId,
+        doctor_id: doctorId,
+        planned_start_at: new Date("2198-03-01T11:00:00.000Z"),
+        planned_end_at: new Date("2198-03-01T11:10:00.000Z"),
+        planned_duration_minutes: 10,
+        source: "RECEPTION",
+        purpose: "GENERAL_FOLLOW_UP",
+        idempotency_key: randomUUID(),
+        created_by: ownerId,
+      },
+    ]);
+
+    const receptionEmployee = await db("employees").where({
+      clinic_id: clinicId,
+      user_id: receptionUserId,
+    }).first();
+    await db("user_branches").insert({
+      clinic_id: clinicId,
+      user_id: receptionUserId,
+      branch_id: hiddenBranchId,
+    });
+    await db("employee_branches").insert({
+      clinic_id: clinicId,
+      employee_id: receptionEmployee.id,
+      branch_id: hiddenBranchId,
+    });
+    const receptionLogin = await request(app).post("/api/auth/login").send({
+      identifier: "reception",
+      password: process.env.DEV_RECEPTION_PASSWORD,
+    });
+    expect(receptionLogin.status).toBe(200);
+    const receptionAuthorization = `Bearer ${receptionLogin.body.data.accessToken}`;
+    await db("employee_branches").where({ employee_id: receptionEmployee.id, branch_id: hiddenBranchId }).delete();
+    await db("user_branches").where({ user_id: receptionUserId, branch_id: hiddenBranchId }).delete();
+
+    const clinicTemplate = await db("clinics").where({ id: clinicId }).first();
+    const branchTemplate = await db("branches").where({ id: branchId }).first();
+    const userTemplate = await db("users").where({ id: ownerId }).first();
+    const employeeTemplate = await db("employees").where({ user_id: ownerId }).first();
+    const doctorTemplate = await db("doctor_profiles").where({ id: doctorId }).first();
+    const patientTemplate = await db("patients").where({ id: patientId }).first();
+    const crossClinicId = randomUUID();
+    const crossBranchId = randomUUID();
+    const crossUserId = randomUUID();
+    const crossEmployeeId = randomUUID();
+    const crossDoctorId = randomUUID();
+    const crossPatientId = randomUUID();
+    const crossAppointmentId = randomUUID();
+    await db("clinics").insert({
+      ...clinicTemplate,
+      id: crossClinicId,
+      name: "Synthetic Cross Clinic",
+      code: `XC-${crossClinicId.slice(0, 8)}`,
+    });
+    await db("branches").insert({
+      ...branchTemplate,
+      id: crossBranchId,
+      clinic_id: crossClinicId,
+      name: "Synthetic Cross Clinic Branch",
+      code: "MAIN",
+    });
+    await db("users").insert({
+      ...userTemplate,
+      id: crossUserId,
+      clinic_id: crossClinicId,
+      username: `cross-${crossUserId.slice(0, 8)}`,
+      display_name: "Synthetic Cross Clinic User",
+      email: `cross-${crossUserId.slice(0, 8)}@example.invalid`,
+      phone: null,
+      failed_login_attempts: 0,
+      locked_at: null,
+      last_login_at: null,
+    });
+    await db("employees").insert({
+      ...employeeTemplate,
+      id: crossEmployeeId,
+      clinic_id: crossClinicId,
+      user_id: crossUserId,
+      full_name: "Synthetic Cross Clinic Doctor",
+      created_by: crossUserId,
+      updated_by: crossUserId,
+    });
+    await db("doctor_profiles").insert({
+      ...doctorTemplate,
+      id: crossDoctorId,
+      clinic_id: crossClinicId,
+      employee_id: crossEmployeeId,
+    });
+    await db("patients").insert({
+      ...patientTemplate,
+      id: crossPatientId,
+      clinic_id: crossClinicId,
+      file_number: "XC-000001",
+      full_name: "Synthetic Cross Clinic Patient",
+      phone: "01000000981",
+      normalized_phone: "201000000981",
+      email: null,
+      created_by: crossUserId,
+      updated_by: crossUserId,
+    });
+    await db("appointments").insert({
+      id: crossAppointmentId,
+      clinic_id: crossClinicId,
+      branch_id: crossBranchId,
+      patient_id: crossPatientId,
+      doctor_id: crossDoctorId,
+      planned_start_at: new Date("2198-03-01T12:00:00.000Z"),
+      planned_end_at: new Date("2198-03-01T12:10:00.000Z"),
+      planned_duration_minutes: 10,
+      source: "RECEPTION",
+      purpose: "GENERAL_FOLLOW_UP",
+      idempotency_key: randomUUID(),
+      created_by: crossUserId,
+    });
+
+    const missingAppointmentId = randomUUID();
+    const payload = {
+      expectedVersion: 1,
+      branchId,
+      doctorId,
+      startsLocal: "2198-03-02T17:00",
+      reason: "Synthetic non-disclosing source authorization check",
+    };
+    const patchAppointment = (token: string, id: string, expectedVersion = 1) => request(app)
+      .patch(`/api/appointments/${id}/reschedule`)
+      .set("Authorization", token)
+      .send({ ...payload, expectedVersion });
+    const stableDenial = (response: Awaited<ReturnType<typeof patchAppointment>>) => {
+      const { requestId: _requestId, ...error } = response.body.error;
+      return {
+        status: response.status,
+        error,
+        headers: {
+          cacheControl: response.headers["cache-control"] ?? null,
+          contentType: response.headers["content-type"] ?? null,
+          wwwAuthenticate: response.headers["www-authenticate"] ?? null,
+        },
+      };
+    };
+    const businessSnapshot = async () => ({
+      appointments: await db("appointments")
+        .select("id", "branch_id", "planned_start_at", "planned_end_at", "version", "journey_state", "outcome")
+        .whereIn("id", [hiddenAppointmentId, accessibleAppointmentId, crossAppointmentId])
+        .orderBy("id"),
+      history: Number((await db("appointment_history").whereIn("appointment_id", [hiddenAppointmentId, accessibleAppointmentId, crossAppointmentId]).count<{ count: string }>("* as count").first())?.count ?? 0),
+      audit: Number((await db("audit_logs").whereIn("entity_id", [hiddenAppointmentId, accessibleAppointmentId, crossAppointmentId, missingAppointmentId]).count<{ count: string }>("* as count").first())?.count ?? 0),
+      communications: Number((await db("appointment_communications").whereIn("appointment_id", [hiddenAppointmentId, accessibleAppointmentId, crossAppointmentId]).count<{ count: string }>("* as count").first())?.count ?? 0),
+      contactAttempts: Number((await db("contact_attempts").whereIn("appointment_id", [hiddenAppointmentId, accessibleAppointmentId, crossAppointmentId]).count<{ count: string }>("* as count").first())?.count ?? 0),
+      visits: Number((await db("visits").whereIn("appointment_id", [hiddenAppointmentId, accessibleAppointmentId, crossAppointmentId]).count<{ count: string }>("* as count").first())?.count ?? 0),
+      charges: Number((await db("charges").count<{ count: string }>("* as count").first())?.count ?? 0),
+      payments: Number((await db("payments").count<{ count: string }>("* as count").first())?.count ?? 0),
+      commands: Number((await db("finance_idempotency_commands").count<{ count: string }>("* as count").first())?.count ?? 0),
+    });
+    const before = await businessSnapshot();
+    const missing = await patchAppointment(receptionAuthorization, missingAppointmentId);
+    const hiddenCurrent = await patchAppointment(receptionAuthorization, hiddenAppointmentId);
+    const hiddenStale = await patchAppointment(receptionAuthorization, hiddenAppointmentId, 999);
+    const crossClinic = await patchAppointment(receptionAuthorization, crossAppointmentId);
+
+    const expectedSafeDenial = stableDenial(missing);
+    expect(expectedSafeDenial).toMatchObject({
+      status: 404,
+      error: { code: "APPOINTMENT_NOT_FOUND", message: "Record was not found" },
+    });
+    expect(stableDenial(hiddenCurrent)).toEqual(expectedSafeDenial);
+    expect(stableDenial(hiddenStale)).toEqual(expectedSafeDenial);
+    expect(stableDenial(crossClinic)).toEqual(expectedSafeDenial);
+
+    const doctorLogin = await request(app).post("/api/auth/login").send({
+      identifier: "dr.belal",
+      password: process.env.DEV_TEAM_PASSWORD,
+    });
+    expect(doctorLogin.status).toBe(200);
+    const doctorAuthorization = `Bearer ${doctorLogin.body.data.accessToken}`;
+    const genericDenials = await Promise.all([
+      patchAppointment(doctorAuthorization, accessibleAppointmentId),
+      patchAppointment(doctorAuthorization, hiddenAppointmentId),
+      patchAppointment(doctorAuthorization, missingAppointmentId),
+      patchAppointment(doctorAuthorization, crossAppointmentId),
+    ]);
+    const expectedGenericDenial = stableDenial(genericDenials[0]);
+    expect(expectedGenericDenial).toMatchObject({
+      status: 403,
+      error: { code: "AUTH_FORBIDDEN", message: "Permission is required" },
+    });
+    expect(genericDenials.map(stableDenial)).toEqual([
+      expectedGenericDenial,
+      expectedGenericDenial,
+      expectedGenericDenial,
+      expectedGenericDenial,
+    ]);
+    expect(await businessSnapshot()).toEqual(before);
+  });
+
   it("allows multiple waiting patients but transactionally permits only one active consultation per Doctor", async () => {
     const first = await patientService.create(ctx(receptionUserId, ownerPermissions, ["RECEPTION"]), { fullName: "Concurrent Consultation One", phone: "01000000201" });
     const second = await patientService.create(ctx(receptionUserId, ownerPermissions, ["RECEPTION"]), { fullName: "Concurrent Consultation Two", phone: "01000000202" });
@@ -1017,7 +1353,24 @@ describe.skipIf(!enabled)("Patient Journey V1 PostgreSQL integration", () => {
     await journey.recordPatientContactAttempt(agent, patientId, { attemptId: randomUUID(), appointmentId, channel: "CALL", result: "CONTACTED", appointmentDisposition: "CANCEL_REQUESTED", note: "Patient explicitly requested cancellation" });
     await expect(journey.cancel(agent, appointmentId, { expectedVersion: 1 })).rejects.toMatchObject({ code: "JOURNEY_INVALID_INPUT" });
     const cancelled = await journey.cancel(agent, appointmentId, { expectedVersion: 1, reason: "Patient explicitly requested cancellation" });
-    expect(cancelled.outcome).toBe("CANCELLED");
+    expect(cancelled).toMatchObject({
+      outcome: "CANCELLED",
+      cancelledByName: "Confirmation Fixture",
+      cancellationReason: "Patient explicitly requested cancellation",
+    });
+    const historyBeforeRefresh = await db("appointment_history").where({ appointment_id: appointmentId }).count<{ count: string }>("* as count").first();
+    const auditBeforeRefresh = await db("audit_logs").where({ entity_id: appointmentId }).count<{ count: string }>("* as count").first();
+    const refreshedCancellation = (await journey.listAppointments(
+      ctx(receptionUserId, ["appointments.view"], ["RECEPTION"]),
+      { date: "2026-10-13" },
+    )).items.find((item: any) => item.id === appointmentId);
+    expect(refreshedCancellation).toMatchObject({
+      cancelledByName: "Confirmation Fixture",
+      cancellationReason: "Patient explicitly requested cancellation",
+    });
+    expect(refreshedCancellation.cancelledAt).toBeTruthy();
+    expect(await db("appointment_history").where({ appointment_id: appointmentId }).count<{ count: string }>("* as count").first()).toEqual(historyBeforeRefresh);
+    expect(await db("audit_logs").where({ entity_id: appointmentId }).count<{ count: string }>("* as count").first()).toEqual(auditBeforeRefresh);
     expect(await db("audit_logs").where({ actor_user_id: userId, entity_id: appointmentId, action: "APPOINTMENT_CANCELLED" }).first()).toBeTruthy();
     await expect(journey.correctOutcome(agent, appointmentId, { expectedVersion: cancelled.version, reason: "Agent must not restore" })).rejects.toMatchObject({ statusCode: 403, code: "AUTH_FORBIDDEN" });
     await request(directApi)

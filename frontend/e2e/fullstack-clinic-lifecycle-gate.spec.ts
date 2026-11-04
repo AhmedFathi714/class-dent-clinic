@@ -184,6 +184,17 @@ test('General Dentistry stays connected from Call Center booking through reports
   )
   expect(cancelledByAgent).toMatchObject({ id: cancellationBooking.id, outcome: 'CANCELLED' })
   await expect(cancellationRow).toHaveCount(0)
+  await browserLogin(page, 'reception', receptionPassword)
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.goto(`/reception/appointments?date=${fixture.businessDate}&state=CANCELLED`)
+  const cancellationAuditRow = page.locator('article').filter({ hasText: cancellationRegistration.patient.fullName })
+  await expect(cancellationAuditRow.getByText('بيانات الإلغاء')).toBeVisible()
+  await expect(cancellationAuditRow.getByText(confirmationIdentity.user.name, { exact: true })).toBeVisible()
+  await expect(cancellationAuditRow.getByText('طلب المريض الإلغاء صراحةً', { exact: true })).toBeVisible()
+  await page.reload()
+  await expect(cancellationAuditRow.getByText('بيانات الإلغاء')).toBeVisible()
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true)
+  await page.setViewportSize({ width: 1280, height: 900 })
   const deniedCorrection = await request.post(`/api/appointments/${cancellationBooking.id}/correct-outcome`, {
     headers: { Authorization: `Bearer ${confirmationToken}` },
     data: { expectedVersion: cancelledByAgent.version, reason: 'Agent cannot restore cancellation' },

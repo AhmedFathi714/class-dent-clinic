@@ -741,6 +741,8 @@ export class JourneyService {
         appointmentId,
       );
       if (!current) throw this.notFound("APPOINTMENT_NOT_FOUND");
+      if (!context.branches.some((branch) => branch.id === current.branch_id))
+        throw this.notFound("APPOINTMENT_NOT_FOUND");
       if (current.version !== expected)
         throw this.conflict("APPOINTMENT_VERSION_CONFLICT");
       if (current.outcome || current.journey_state !== "NOT_STARTED")

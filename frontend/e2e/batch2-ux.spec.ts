@@ -70,3 +70,26 @@ test('Cancelled appointment is historical and shows recorded actor, time, and re
   await expect(page.getByText('لا يوجد',{exact:true}).first()).toBeVisible()
   await page.screenshot({path:path.join(evidenceDirectory,'patient-cancellation-history.png'),fullPage:true})
 })
+
+test('Reception cancellation audit remains visible after refresh on mobile',async({page})=>{
+  await authenticate(page,'RECEPTION')
+  const date=today();const cancelledAt=`${date}T09:30:00.000Z`
+  const appointment={id:'cancelled-reception-1',branchId:'branch-1',branchName:'فيصل',patientId:'patient-cancelled-reception',patientName:'مريض إلغاء الاستقبال',fileNumber:'CD-B2-003',phone:'01000000002',doctorId:'doctor-1',doctorName:'د. أحمد سالم',doctorSpecialty:'أسنان',plannedStartAt:`${date}T13:00:00.000Z`,plannedEndAt:`${date}T13:30:00.000Z`,durationMinutes:30,source:'RECEPTION',purpose:'DENTAL_EXAM',journeyState:'NOT_STARTED',outcome:'CANCELLED',version:2,cancelledAt,cancelledByName:'موظف الاستقبال',cancellationReason:'طلب المريض إلغاء الموعد',visitStartedAt:null,visitEndedAt:null,noShowAt:null,noShowByName:null,noShowFollowUpStatus:null,lastContactResult:null,lastContactAt:null,noShowReason:null,rebookResult:null,communicationStatus:'NOT_CONTACTED',communicationNote:null}
+  const historical={...appointment,id:'cancelled-reception-historical',patientId:'patient-cancelled-historical',patientName:'مريض سجل قديم',fileNumber:'CD-B2-004',phone:'01000000003',cancelledAt:null,cancelledByName:null,cancellationReason:null}
+  let mutationRequests=0
+  page.on('request',request=>{if(request.method()!=='GET'&&request.url().includes('/api/appointments'))mutationRequests+=1})
+  await page.route('**/api/appointments?*',route=>fulfill(route,{date,items:[appointment,historical],counts:{CANCELLED:2},doctors:[{id:'doctor-1',name:'د. أحمد سالم',specialty:'أسنان',waiting:0,withDoctor:0,ready:0,completed:0,total:2}]}))
+  await page.setViewportSize({width:390,height:844})
+  await page.goto(`/reception/appointments?date=${date}`)
+  const row=page.locator('article').filter({hasText:appointment.patientName})
+  await expect(row.getByText('بيانات الإلغاء')).toBeVisible()
+  await expect(row.getByText(/موظف الاستقبال/)).toBeVisible()
+  await expect(row.getByText(/طلب المريض إلغاء الموعد/)).toBeVisible()
+  await page.reload()
+  await expect(row.getByText('بيانات الإلغاء')).toBeVisible()
+  await expect(row.getByText(/موظف الاستقبال/)).toBeVisible()
+  const historicalRow=page.locator('article').filter({hasText:historical.patientName})
+  await expect(historicalRow.getByText('غير متاح في السجل القديم')).toHaveCount(3)
+  expect(mutationRequests).toBe(0)
+  expect(await page.evaluate(()=>document.documentElement.scrollWidth<=document.documentElement.clientWidth)).toBe(true)
+})

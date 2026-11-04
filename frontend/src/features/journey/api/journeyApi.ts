@@ -9,7 +9,7 @@ export interface Appointment {
   id: string; branchId: string; branchName: string; patientId: string; patientName: string; fileNumber: string | null; phone: string
   doctorId: string; doctorName: string; doctorSpecialty: string | null; plannedStartAt: string; plannedEndAt: string
   durationMinutes: number; source: 'RECEPTION' | 'CALL_CENTER' | 'WALK_IN'; purpose: AppointmentPurpose
-  journeyState: JourneyState; outcome: AppointmentOutcome; version: number; cancelledAt:string|null; cancellationReason: string | null
+  journeyState: JourneyState; outcome: AppointmentOutcome; version: number; cancelledAt:string|null; cancelledByName?:string|null; cancellationReason: string | null
   patientClassification?: 'NEW' | 'RETURNING'
   initialExamination?:null|{id:string;outcomeStatus:'PENDING'|'COMPLETED';feeAmount:string;chargeId:string|null;paid:string;remaining:string}
   visitStartedAt: string|null; visitEndedAt: string|null
