@@ -6,7 +6,6 @@ const DESTINATIONS: Record<string, { path: string; permission: Permission }> = {
   'system:no-show-followups': { path: '/call-center/followups?reason=no-show', permission: 'followups.manage' },
   'system:followups-actionable': { path: '/call-center/followups?queue=actionable', permission: 'followups.manage' },
   'system:followups-unassigned': { path: '/call-center/followups?assignment=unassigned', permission: 'followups.assign' },
-  'system:low-stock': { path: '/inventory', permission: 'inventory.view' },
   'system:cash-variance': { path: '/reception/accounts', permission: 'cash_day.view' },
   'system:pending-finance': { path: '/reception/accounts', permission: 'finance_requests.review' },
 }

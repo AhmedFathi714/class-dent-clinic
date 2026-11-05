@@ -19,7 +19,7 @@ function NavigationLink({ item, onClick }: { item: NavigationItem; onClick: () =
   return (
     <NavLink
       to={item.path}
-      end={item.path === '/' || item.path === '/call-center' || item.path === '/inventory'}
+      end={item.path === '/' || item.path === '/call-center'}
       onClick={onClick}
       className={({ isActive }) => cn(
         'focus-ring relative flex min-h-11 w-full items-center gap-3 rounded-xl px-3.5 text-sm font-medium transition',

@@ -1,0 +1,11 @@
+// Excluded from the approved Core V1 release. Preserved as non-executable WIP.
+import type { Appointment } from '../../journey/api/journeyApi'
+
+export const PAPER_TRANSCRIPTION_RELEASE_ENABLED = false
+
+export function paperVisitAction(appointment: Pick<Appointment, 'journeyState' | 'visitDocumentationSource'>) {
+  if (!PAPER_TRANSCRIPTION_RELEASE_ENABLED) return null
+  if (appointment.journeyState === 'WAITING') return 'START' as const
+  if (appointment.journeyState === 'WITH_DOCTOR' && appointment.visitDocumentationSource === 'PAPER_TRANSCRIPTION') return 'CONTINUE' as const
+  return null
+}

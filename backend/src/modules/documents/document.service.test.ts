@@ -4,6 +4,12 @@ import type { AuthContext } from "../auth/auth.types";
 import { DocumentService } from "./document.service";
 
 describe("DocumentService production upload safety", () => {
+  it("reports uploads unavailable when the production safety gate is closed", () => {
+    const dependency = {} as never;
+    const service = new DocumentService(dependency, dependency, dependency, dependency, dependency, dependency, 1024, () => new Date("2026-10-20T00:00:00Z"), false);
+    expect(service.capabilities()).toEqual({ uploadEnabled: false, malwareScanningConfigured: false });
+  });
+
   it("fails closed before persistence when unscanned uploads are disabled", async () => {
     const dependency = {} as never;
     const service = new DocumentService(dependency, dependency, dependency, dependency, dependency, dependency, 1024, () => new Date("2026-10-20T00:00:00Z"), false);

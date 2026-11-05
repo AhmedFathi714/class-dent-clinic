@@ -1,0 +1,28 @@
+// Excluded from the approved Core V1 release. Preserved as non-executable WIP.
+export type PaperLineDraft={clientLineId:string;serviceId:string;treatmentPlanItemId:string;executionOutcome:''|'PARTIAL'|'COMPLETE';priceSource:'DOCTOR_PAPER'|'AUTHORIZED_TREATMENT'|'AGREEMENT_COVERED';actualCharge:string;teeth:string;surfaces:string;note:string}
+
+export function paperPriceSourcesForLine(line:Pick<PaperLineDraft,'treatmentPlanItemId'>):PaperLineDraft['priceSource'][]{
+  return line.treatmentPlanItemId?['AUTHORIZED_TREATMENT','AGREEMENT_COVERED']:['DOCTOR_PAPER']
+}
+
+export function validatePaperVisit(paperReference:string,lines:PaperLineDraft[]){
+  if(!paperReference.trim())return'اكتب مرجع الورقة الموجود في الملف الورقي.'
+  if(lines.some(line=>!line.serviceId))return'اختر الخدمة لكل بند مكتوب في الورقة.'
+  if(lines.some(line=>line.priceSource==='DOCTOR_PAPER'&&(!line.actualCharge||Number(line.actualCharge)<=0)))return'اكتب السعر الموجود في الورقة لكل خدمة مباشرة.'
+  if(lines.some(line=>line.treatmentPlanItemId&&!line.executionOutcome))return'حدد هل تنفيذ بند الخطة جزئي أم كامل.'
+  return null
+}
+
+export function paperServiceLines(lines:PaperLineDraft[]){
+  return lines.map(line=>({
+    clientLineId:line.clientLineId,
+    serviceId:line.serviceId,
+    treatmentPlanItemId:line.treatmentPlanItemId||null,
+    executionOutcome:line.executionOutcome||null,
+    paperPriceSource:line.priceSource,
+    actualCharge:line.priceSource==='DOCTOR_PAPER'?line.actualCharge:'0.00',
+    toothNumbers:line.teeth.split(/[،,\s]+/).map(value=>value.trim()).filter(Boolean).map(Number).filter(Number.isInteger),
+    surfaces:line.surfaces.split(/[،,]+/).map(value=>value.trim()).filter(Boolean),
+    note:line.note.trim()||null,
+  }))
+}

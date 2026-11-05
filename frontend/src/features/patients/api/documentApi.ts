@@ -18,6 +18,7 @@ async function responseError(response:Response){const body=await response.json()
 async function request<T>(token:string,path:string,init?:RequestInit):Promise<T>{const response=await fetch(`/api/documents${path}`,{...init,credentials:'include',headers:{Authorization:`Bearer ${token}`,...init?.headers}});if(!response.ok)await responseError(response);return((await response.json())as Envelope<T>).data}
 
 export const documentApi={
+  capabilities:(token:string)=>request<{uploadEnabled:boolean;malwareScanningConfigured:boolean}>(token,'/capabilities'),
   list:(token:string,patientId:string)=>request<PatientAttachment[]>(token,`/patients/${patientId}/attachments`),
   agreementVersions:(token:string,patientId:string)=>request<AgreementVersionOption[]>(token,`/patients/${patientId}/agreement-versions`),
   upload:(token:string,patientId:string,file:File,metadata:Record<string,unknown>)=>request<PatientAttachment>(token,`/patients/${patientId}/attachments`,{method:'POST',headers:{'Content-Type':'application/octet-stream','X-Document-Metadata':toBase64Url(JSON.stringify({...metadata,originalFilename:file.name}))},body:file}),

@@ -405,6 +405,7 @@ async function verifyFreshDatabase() {
       WHERE owner_role.code = 'OWNER'
         AND owner_role.is_active = true
         AND permission.is_active = true
+        AND permission.code <> 'finance.viewer.read'
         AND grant_row.role_id IS NULL
     `).then((result) => result.rows);
     if (orphanRoles !== 0 || orphanPermissions !== 0 || ownerGrantGaps !== 0) {

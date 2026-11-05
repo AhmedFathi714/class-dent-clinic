@@ -1,0 +1,218 @@
+// Excluded from the approved Core V1 release. Preserved as non-executable WIP.
+const PERMISSION = "visits.paper_transcribe";
+
+/** @param {import('knex').Knex} knex */
+exports.up = async function up(knex) {
+  await knex.raw(`
+    ALTER TABLE visits
+      ADD COLUMN documentation_source varchar(30) NOT NULL DEFAULT 'DIGITAL_DOCTOR',
+      ADD CONSTRAINT visits_documentation_source_check
+        CHECK (documentation_source IN ('DIGITAL_DOCTOR','PAPER_TRANSCRIPTION'));
+
+    CREATE TABLE paper_visit_transcriptions (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      clinic_id uuid NOT NULL,
+      appointment_id uuid NOT NULL,
+      visit_id uuid NOT NULL,
+      responsible_doctor_id uuid NOT NULL,
+      started_by uuid NOT NULL,
+      transcribed_by uuid,
+      paper_reference varchar(160),
+      paper_date date,
+      status varchar(20) NOT NULL DEFAULT 'IN_PROGRESS',
+      finalization_idempotency_key varchar(120),
+      request_fingerprint char(64),
+      finalized_at timestamptz,
+      created_at timestamptz NOT NULL DEFAULT now(),
+      updated_at timestamptz NOT NULL DEFAULT now(),
+      CONSTRAINT paper_visit_transcriptions_clinic_fk FOREIGN KEY (clinic_id) REFERENCES clinics(id) ON DELETE RESTRICT,
+      CONSTRAINT paper_visit_transcriptions_appointment_fk FOREIGN KEY (clinic_id, appointment_id) REFERENCES appointments(clinic_id, id) ON DELETE RESTRICT,
+      CONSTRAINT paper_visit_transcriptions_visit_fk FOREIGN KEY (clinic_id, visit_id) REFERENCES visits(clinic_id, id) ON DELETE RESTRICT,
+      CONSTRAINT paper_visit_transcriptions_doctor_fk FOREIGN KEY (clinic_id, responsible_doctor_id) REFERENCES doctor_profiles(clinic_id, id) ON DELETE RESTRICT,
+      CONSTRAINT paper_visit_transcriptions_starter_fk FOREIGN KEY (clinic_id, started_by) REFERENCES users(clinic_id, id) ON DELETE RESTRICT,
+      CONSTRAINT paper_visit_transcriptions_transcriber_fk FOREIGN KEY (clinic_id, transcribed_by) REFERENCES users(clinic_id, id) ON DELETE RESTRICT,
+      CONSTRAINT paper_visit_transcriptions_clinic_id_unique UNIQUE (clinic_id, id),
+      CONSTRAINT paper_visit_transcriptions_appointment_unique UNIQUE (appointment_id),
+      CONSTRAINT paper_visit_transcriptions_visit_unique UNIQUE (visit_id),
+      CONSTRAINT paper_visit_transcriptions_status_check CHECK (status IN ('IN_PROGRESS','COMPLETED')),
+      CONSTRAINT paper_visit_transcriptions_shape_check CHECK (
+        (status = 'IN_PROGRESS' AND finalized_at IS NULL)
+        OR
+        (status = 'COMPLETED' AND finalized_at IS NOT NULL AND transcribed_by IS NOT NULL
+          AND paper_reference IS NOT NULL AND paper_date IS NOT NULL
+          AND finalization_idempotency_key IS NOT NULL AND request_fingerprint IS NOT NULL)
+      )
+    );
+    CREATE UNIQUE INDEX paper_visit_transcriptions_idempotency_unique
+      ON paper_visit_transcriptions (clinic_id, finalization_idempotency_key)
+      WHERE finalization_idempotency_key IS NOT NULL;
+    CREATE INDEX paper_visit_transcriptions_doctor_status_idx
+      ON paper_visit_transcriptions (clinic_id, responsible_doctor_id, status);
+    CREATE TRIGGER paper_visit_transcriptions_set_updated_at
+      BEFORE UPDATE ON paper_visit_transcriptions
+      FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+    ALTER TABLE visit_service_lines
+      ADD COLUMN documentation_source varchar(30) NOT NULL DEFAULT 'DIGITAL_DOCTOR',
+      ADD COLUMN paper_transcription_id uuid,
+      ADD CONSTRAINT visit_service_lines_documentation_source_check
+        CHECK (documentation_source IN ('DIGITAL_DOCTOR','PAPER_TRANSCRIPTION')),
+      ADD CONSTRAINT visit_service_lines_paper_transcription_fk
+        FOREIGN KEY (clinic_id, paper_transcription_id) REFERENCES paper_visit_transcriptions(clinic_id, id) ON DELETE RESTRICT,
+      ADD CONSTRAINT visit_service_lines_paper_source_shape_check CHECK (
+        (documentation_source = 'DIGITAL_DOCTOR' AND paper_transcription_id IS NULL)
+        OR
+        (documentation_source = 'PAPER_TRANSCRIPTION' AND paper_transcription_id IS NOT NULL)
+      );
+
+    ALTER TABLE visit_service_lines DROP CONSTRAINT visit_service_lines_price_source_check;
+    ALTER TABLE visit_service_lines ADD CONSTRAINT visit_service_lines_price_source_check
+      CHECK (price_source IN ('MANUAL','APPROVED_DEFAULT','DOCTOR_PAPER','AUTHORIZED_TREATMENT','AGREEMENT_COVERED'));
+
+    ALTER TABLE clinical_executions
+      ADD COLUMN documentation_source varchar(30) NOT NULL DEFAULT 'DIGITAL_DOCTOR',
+      ADD COLUMN source_doctor_id uuid,
+      ADD COLUMN recorded_by_user_id uuid,
+      ADD CONSTRAINT clinical_executions_documentation_source_check
+        CHECK (documentation_source IN ('DIGITAL_DOCTOR','PAPER_TRANSCRIPTION')),
+      ADD CONSTRAINT clinical_executions_source_doctor_fk
+        FOREIGN KEY (clinic_id, source_doctor_id) REFERENCES doctor_profiles(clinic_id, id) ON DELETE RESTRICT,
+      ADD CONSTRAINT clinical_executions_recorded_by_fk
+        FOREIGN KEY (clinic_id, recorded_by_user_id) REFERENCES users(clinic_id, id) ON DELETE RESTRICT,
+      ADD CONSTRAINT clinical_executions_documentation_shape_check CHECK (
+        (documentation_source = 'DIGITAL_DOCTOR' AND source_doctor_id IS NULL AND recorded_by_user_id IS NULL)
+        OR
+        (documentation_source = 'PAPER_TRANSCRIPTION' AND source_doctor_id IS NOT NULL AND recorded_by_user_id IS NOT NULL)
+      );
+
+    ALTER TABLE orthodontic_cases
+      ADD COLUMN documentation_source varchar(30) NOT NULL DEFAULT 'DIGITAL_DOCTOR',
+      ADD COLUMN paper_transcription_id uuid,
+      ADD CONSTRAINT orthodontic_cases_documentation_source_check
+        CHECK (documentation_source IN ('DIGITAL_DOCTOR','PAPER_TRANSCRIPTION')),
+      ADD CONSTRAINT orthodontic_cases_paper_transcription_fk
+        FOREIGN KEY (clinic_id, paper_transcription_id) REFERENCES paper_visit_transcriptions(clinic_id, id) ON DELETE RESTRICT,
+      ADD CONSTRAINT orthodontic_cases_paper_source_shape_check CHECK (
+        (documentation_source = 'DIGITAL_DOCTOR' AND paper_transcription_id IS NULL)
+        OR
+        (documentation_source = 'PAPER_TRANSCRIPTION' AND paper_transcription_id IS NOT NULL)
+      );
+
+    ALTER TABLE orthodontic_follow_up_notes
+      ADD COLUMN documentation_source varchar(30) NOT NULL DEFAULT 'DIGITAL_DOCTOR',
+      ADD COLUMN paper_transcription_id uuid,
+      ADD COLUMN transcribed_by uuid,
+      ADD CONSTRAINT orthodontic_notes_documentation_source_check
+        CHECK (documentation_source IN ('DIGITAL_DOCTOR','PAPER_TRANSCRIPTION')),
+      ADD CONSTRAINT orthodontic_notes_paper_transcription_fk
+        FOREIGN KEY (clinic_id, paper_transcription_id) REFERENCES paper_visit_transcriptions(clinic_id, id) ON DELETE RESTRICT,
+      ADD CONSTRAINT orthodontic_notes_transcriber_fk FOREIGN KEY (clinic_id, transcribed_by) REFERENCES users(clinic_id, id) ON DELETE RESTRICT,
+      ADD CONSTRAINT orthodontic_notes_paper_source_shape_check CHECK (
+        (documentation_source = 'DIGITAL_DOCTOR' AND paper_transcription_id IS NULL AND transcribed_by IS NULL)
+        OR
+        (documentation_source = 'PAPER_TRANSCRIPTION' AND paper_transcription_id IS NOT NULL AND transcribed_by IS NOT NULL)
+      );
+
+    CREATE TABLE paper_transcription_corrections (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      clinic_id uuid NOT NULL,
+      visit_id uuid NOT NULL,
+      service_line_id uuid,
+      paper_transcription_id uuid NOT NULL,
+      corrected_paper_reference varchar(160) NOT NULL,
+      clarification text NOT NULL,
+      reason text NOT NULL,
+      created_by uuid NOT NULL,
+      created_at timestamptz NOT NULL DEFAULT now(),
+      CONSTRAINT paper_transcription_corrections_visit_fk FOREIGN KEY (clinic_id, visit_id) REFERENCES visits(clinic_id, id) ON DELETE RESTRICT,
+      CONSTRAINT paper_transcription_corrections_line_fk FOREIGN KEY (service_line_id) REFERENCES visit_service_lines(id) ON DELETE RESTRICT,
+      CONSTRAINT paper_transcription_corrections_source_fk FOREIGN KEY (clinic_id, paper_transcription_id) REFERENCES paper_visit_transcriptions(clinic_id, id) ON DELETE RESTRICT,
+      CONSTRAINT paper_transcription_corrections_actor_fk FOREIGN KEY (clinic_id, created_by) REFERENCES users(clinic_id, id) ON DELETE RESTRICT,
+      CONSTRAINT paper_transcription_corrections_reference_check CHECK (length(btrim(corrected_paper_reference)) > 0),
+      CONSTRAINT paper_transcription_corrections_clarification_check CHECK (length(btrim(clarification)) > 0),
+      CONSTRAINT paper_transcription_corrections_reason_check CHECK (length(btrim(reason)) > 0)
+    );
+    CREATE INDEX paper_transcription_corrections_visit_created_idx
+      ON paper_transcription_corrections (clinic_id, visit_id, created_at, id);
+
+    ALTER TABLE appointment_history DROP CONSTRAINT appointment_history_event_check;
+    ALTER TABLE appointment_history ADD CONSTRAINT appointment_history_event_check
+      CHECK (event_type IN (
+        'CREATED','RESCHEDULED','CANCELLED','NO_SHOW','CHECKED_IN','WAITING',
+        'LEFT_BEFORE_SEEN','VISIT_STARTED','PAPER_VISIT_STARTED','VISIT_SENT_TO_CASHIER',
+        'CASHIER_PAYMENT_CONFIRMED','VISIT_RETURNED_FROM_CASHIER',
+        'VISIT_COMPLETED','PAPER_VISIT_COMPLETED','VISIT_INTERRUPTED','OUTCOME_CORRECTED','CHECKOUT_COMPLETED'
+      ));
+  `);
+
+  await knex("permissions")
+    .insert({ id: knex.raw("gen_random_uuid()"), code: PERMISSION, description: "Transcribe a Doctor paper Visit through the limited Reception workflow", is_active: true })
+    .onConflict("code")
+    .merge({ description: "Transcribe a Doctor paper Visit through the limited Reception workflow", is_active: true });
+  const permission = await knex("permissions").select("id").where({ code: PERMISSION }).first();
+  const roles = await knex("roles").select("id", "clinic_id").whereIn("code", ["OWNER", "RECEPTION"]);
+  if (roles.length) {
+    await knex("role_permissions")
+      .insert(roles.map((role) => ({ clinic_id: role.clinic_id, role_id: role.id, permission_id: permission.id })))
+      .onConflict(["role_id", "permission_id"])
+      .ignore();
+  }
+};
+
+/** @param {import('knex').Knex} knex */
+exports.down = async function down(knex) {
+  const [{ count: transcriptions }] = await knex("paper_visit_transcriptions").count("id as count");
+  const [{ count: corrections }] = await knex("paper_transcription_corrections").count("id as count");
+  if (Number(transcriptions) > 0 || Number(corrections) > 0) throw new Error("Cannot roll back paper Visit schema after paper history exists");
+
+  const permission = await knex("permissions").select("id").where({ code: PERMISSION }).first();
+  if (permission) {
+    await knex("role_permissions").where({ permission_id: permission.id }).delete();
+    await knex("permissions").where({ id: permission.id }).delete();
+  }
+
+  await knex.raw(`
+    ALTER TABLE appointment_history DROP CONSTRAINT appointment_history_event_check;
+    ALTER TABLE appointment_history ADD CONSTRAINT appointment_history_event_check
+      CHECK (event_type IN (
+        'CREATED','RESCHEDULED','CANCELLED','NO_SHOW','CHECKED_IN','WAITING',
+        'LEFT_BEFORE_SEEN','VISIT_STARTED','VISIT_SENT_TO_CASHIER',
+        'CASHIER_PAYMENT_CONFIRMED','VISIT_RETURNED_FROM_CASHIER',
+        'VISIT_COMPLETED','VISIT_INTERRUPTED','OUTCOME_CORRECTED','CHECKOUT_COMPLETED'
+      ));
+    DROP TABLE paper_transcription_corrections;
+    ALTER TABLE orthodontic_follow_up_notes
+      DROP CONSTRAINT orthodontic_notes_paper_source_shape_check,
+      DROP CONSTRAINT orthodontic_notes_transcriber_fk,
+      DROP CONSTRAINT orthodontic_notes_paper_transcription_fk,
+      DROP CONSTRAINT orthodontic_notes_documentation_source_check,
+      DROP COLUMN transcribed_by,
+      DROP COLUMN paper_transcription_id,
+      DROP COLUMN documentation_source;
+    ALTER TABLE orthodontic_cases
+      DROP CONSTRAINT orthodontic_cases_paper_source_shape_check,
+      DROP CONSTRAINT orthodontic_cases_paper_transcription_fk,
+      DROP CONSTRAINT orthodontic_cases_documentation_source_check,
+      DROP COLUMN paper_transcription_id,
+      DROP COLUMN documentation_source;
+    ALTER TABLE visit_service_lines DROP CONSTRAINT visit_service_lines_price_source_check;
+    ALTER TABLE visit_service_lines ADD CONSTRAINT visit_service_lines_price_source_check CHECK (price_source IN ('MANUAL','APPROVED_DEFAULT'));
+    ALTER TABLE clinical_executions
+      DROP CONSTRAINT clinical_executions_documentation_shape_check,
+      DROP CONSTRAINT clinical_executions_recorded_by_fk,
+      DROP CONSTRAINT clinical_executions_source_doctor_fk,
+      DROP CONSTRAINT clinical_executions_documentation_source_check,
+      DROP COLUMN recorded_by_user_id,
+      DROP COLUMN source_doctor_id,
+      DROP COLUMN documentation_source;
+    ALTER TABLE visit_service_lines
+      DROP CONSTRAINT visit_service_lines_paper_source_shape_check,
+      DROP CONSTRAINT visit_service_lines_paper_transcription_fk,
+      DROP CONSTRAINT visit_service_lines_documentation_source_check,
+      DROP COLUMN paper_transcription_id,
+      DROP COLUMN documentation_source;
+    DROP TRIGGER paper_visit_transcriptions_set_updated_at ON paper_visit_transcriptions;
+    DROP TABLE paper_visit_transcriptions;
+    ALTER TABLE visits DROP CONSTRAINT visits_documentation_source_check, DROP COLUMN documentation_source;
+  `);
+};

@@ -1,0 +1,23 @@
+// Excluded from the approved Core V1 release. Preserved as non-executable WIP.
+import { describe,expect,it } from 'vitest'
+import { paperPriceSourcesForLine,paperServiceLines,validatePaperVisit,type PaperLineDraft } from './paperVisitForm'
+
+const line=(patch:Partial<PaperLineDraft>={}):PaperLineDraft=>({clientLineId:'line-1',serviceId:'service-1',treatmentPlanItemId:'',executionOutcome:'',priceSource:'DOCTOR_PAPER',actualCharge:'500.00',teeth:'12، 13',surfaces:'OCCLUSAL, MESIAL',note:' synthetic ',...patch})
+
+describe('paper Visit transcription form',()=>{
+  it('requires an explicit positive paper price for direct services',()=>{
+    expect(validatePaperVisit('FILE-1',[line({actualCharge:''})])).toContain('السعر')
+    expect(validatePaperVisit('FILE-1',[line()])).toBeNull()
+  })
+  it('never turns an agreement or authorized plan line into a direct charge',()=>{
+    expect(paperServiceLines([line({treatmentPlanItemId:'plan-item-1',executionOutcome:'PARTIAL',priceSource:'AGREEMENT_COVERED',actualCharge:'999.00'})])[0]).toMatchObject({treatmentPlanItemId:'plan-item-1',executionOutcome:'PARTIAL',paperPriceSource:'AGREEMENT_COVERED',actualCharge:'0.00'})
+  })
+  it('offers only a direct paper price for unplanned services and only authorized sources for plan items',()=>{
+    expect(paperPriceSourcesForLine(line())).toEqual(['DOCTOR_PAPER'])
+    expect(paperPriceSourcesForLine(line({treatmentPlanItemId:'plan-item-1'}))).toEqual(['AUTHORIZED_TREATMENT','AGREEMENT_COVERED'])
+  })
+  it('preserves explicitly entered tooth and surface context without requiring it',()=>{
+    expect(paperServiceLines([line()])[0]).toMatchObject({toothNumbers:[12,13],surfaces:['OCCLUSAL','MESIAL'],note:'synthetic'})
+    expect(paperServiceLines([line({teeth:'',surfaces:''})])[0]).toMatchObject({toothNumbers:[],surfaces:[]})
+  })
+})

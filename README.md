@@ -2,7 +2,7 @@
 
 A full-stack dental clinic management system designed to manage the clinic's daily operations from one centralized platform.
 
-The system will cover financial operations, patients, doctors, appointments, reception workflows, clinical visits, inventory, suppliers, call center operations, reporting, and the clinic's public website.
+The repository contains the connected internal clinic ERP. The first operational release exposes the approved Reception, Call Center, Patient, Doctor, Finance and Owner workflows; deferred modules remain in source but are intentionally absent from V1 navigation.
 
 ## Project Goal
 
@@ -24,22 +24,23 @@ The system should allow:
 - Doctors & Schedules
 - Appointments & Reception
 - Clinical Visits & Treatment Plans
-- Inventory & Suppliers
+- Supplier Finance (Inventory delivery remains deferred)
 - Owner Dashboard & Reports
 - Call Center & Follow-ups
 - Clinic Website & Articles
 
 ## User Roles
 
-Initial system roles:
+Approved system roles:
 
-- Owner / Admin
+- Owner (two equal, independent accounts; no Admin role)
 - Reception
 - Doctor
-- Call Center Agent
-- Inventory User
+- Call Center
+- Confirmation Agent
+- Finance Viewer
 
-Additional roles may be introduced later based on clinic requirements.
+Do not introduce additional roles without an approved permission contract.
 
 ## Development Strategy
 
@@ -49,7 +50,7 @@ Current development order:
 
 Foundation / Auth / RBAC / Branch → Patient Core → Doctors → Services Catalog → Doctor Schedule / Availability → Appointment Engine → Booking UI → Reception Operations → Clinical Visit / Doctor Handoff → Finance → Follow-up / Call Center → Inventory → Reporting.
 
-The public website remains a separate future scope. Finance is not implemented yet and requires its own safety review before coding.
+The public website, Inventory and daily-supplies UI, HR and Payroll are outside the first operational release navigation. Their historical code and migrations are preserved. Supplier Finance remains part of Core V1.
 
 ## Tech Stack
 
@@ -94,6 +95,6 @@ class-dent-project/
 
 ## Current Status
 
-Auth and Patient Core have backend/frontend implementations. Reception Today and Appointments still contain clearly marked mock operational data; Accounts awaits Finance. Doctor, Appointment, Services, Clinical, and Finance backends are not implemented.
+The current candidate includes Auth/RBAC, Patient 360, CRM/Call Center, Booking/Schedule, Reception, digital Doctor workflows, Treatment/Orthodontics, Patient Accounts, Finance/Cashier, Daily Cash, Refunds, Supplier Finance and Reports. Reception transcription of Doctor-written services or prices is explicitly outside Core V1. Production infrastructure and document-upload security prerequisites are not yet configured.
 
-Start with [engineering guidelines](docs/engineering-guidelines.md), [architecture ADR](docs/adr/001-modular-monolith.md), [naming conventions](docs/database/naming-conventions.md), and the relevant [product contracts](docs/product/). Historical frontend briefs are not the current source of Business Rules.
+Start with [engineering guidelines](docs/engineering-guidelines.md), [architecture ADR](docs/adr/001-modular-monolith.md), [naming conventions](docs/database/naming-conventions.md), the relevant [product contracts](docs/product/), and the [first operational release runbook](docs/release/first-operational-release.md). Historical frontend briefs are not the current source of Business Rules.

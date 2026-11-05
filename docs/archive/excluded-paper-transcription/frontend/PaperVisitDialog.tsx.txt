@@ -1,0 +1,576 @@
+// Excluded from the approved Core V1 release. Preserved as non-executable WIP.
+import { useMemo, useState, type ReactNode } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { Button } from "../../../shared/components/ui/Button";
+import { Dialog, DialogActions } from "../../../shared/components/ui/Dialog";
+import { useUnsavedChanges } from "../../../shared/hooks/useUnsavedChanges";
+import { useAuth } from "../../auth/hooks/useAuth";
+import {
+  journeyApi,
+  type Appointment,
+  type Visit,
+} from "../../journey/api/journeyApi";
+import {
+  paperPriceSourcesForLine,
+  paperServiceLines,
+  validatePaperVisit,
+  type PaperLineDraft,
+} from "../model/paperVisitForm";
+
+type LineDraft = PaperLineDraft;
+type PlanDraft = {
+  id: string;
+  serviceId: string;
+  description: string;
+  toothNumber: string;
+  surfaces: string;
+  estimatedCost: string;
+  notes: string;
+};
+const newLine = (): LineDraft => ({
+  clientLineId: crypto.randomUUID(),
+  serviceId: "",
+  treatmentPlanItemId: "",
+  executionOutcome: "",
+  priceSource: "DOCTOR_PAPER",
+  actualCharge: "",
+  teeth: "",
+  surfaces: "",
+  note: "",
+});
+const newPlanItem = (): PlanDraft => ({
+  id: crypto.randomUUID(),
+  serviceId: "",
+  description: "",
+  toothNumber: "",
+  surfaces: "",
+  estimatedCost: "",
+  notes: "",
+});
+const priceLabels = {
+  DOCTOR_PAPER: "السعر مكتوب في ورقة الدكتور",
+  AUTHORIZED_TREATMENT: "السعر معتمد في اتفاق العلاج الحالي",
+  AGREEMENT_COVERED: "الخدمة مغطاة في اتفاق التقويم",
+} as const;
+
+export function PaperVisitDialog({
+  appointment,
+  visit,
+  onClose,
+  onSaved,
+}: {
+  appointment: Appointment;
+  visit: Visit;
+  onClose: () => void;
+  onSaved: () => void;
+}) {
+  const { accessToken, currentUser } = useAuth();
+  const services = useQuery({
+    queryKey: ["services-active"],
+    queryFn: () => journeyApi.services(accessToken!),
+    enabled: Boolean(accessToken),
+  });
+  const patientJourney = useQuery({
+    queryKey: ["patient-journey", appointment.patientId],
+    queryFn: () =>
+      journeyApi.patientJourney(accessToken!, appointment.patientId),
+    enabled: Boolean(accessToken),
+  });
+  const [idempotencyKey] = useState(() => crypto.randomUUID());
+  const [paperReference, setPaperReference] = useState(""),
+    [paperDate, setPaperDate] = useState(() =>
+      new Date().toLocaleDateString("en-CA", { timeZone: "Africa/Cairo" }),
+    ),
+    [handoff, setHandoff] = useState(""),
+    [consultationOnly, setConsultationOnly] = useState(false),
+    [lines, setLines] = useState<LineDraft[]>([newLine()]),
+    [planLines, setPlanLines] = useState<PlanDraft[]>([]),
+    [orthodonticNote, setOrthodonticNote] = useState(""),
+    [orthoDiagnosis, setOrthoDiagnosis] = useState(""),
+    [error, setError] = useState(""),
+    [saving, setSaving] = useState(false);
+  const planItems = useMemo(
+    () =>
+      patientJourney.data?.treatmentPlans.flatMap((plan) =>
+        plan.items
+          .filter(
+            (item) =>
+              item.approvalStatus === "APPROVED" &&
+              item.executionStatus !== "COMPLETED",
+          )
+          .map((item) => ({ ...item, planId: plan.id })),
+      ) ?? [],
+    [patientJourney.data],
+  );
+  const activePlan = patientJourney.data?.treatmentPlans.find((plan) =>
+    ["PROPOSED", "IN_PROGRESS"].includes(plan.status),
+  );
+  const dirty = Boolean(
+    paperReference ||
+    handoff ||
+    consultationOnly ||
+    orthodonticNote ||
+    orthoDiagnosis ||
+    planLines.length ||
+    lines.some(
+      (line) => line.serviceId || line.actualCharge || line.teeth || line.note,
+    ),
+  );
+  useUnsavedChanges(dirty && !saving);
+  const update = (id: string, patch: Partial<LineDraft>) =>
+    setLines((current) =>
+      current.map((line) =>
+        line.clientLineId === id ? { ...line, ...patch } : line,
+      ),
+    );
+  const updatePlan = (id: string, patch: Partial<PlanDraft>) =>
+    setPlanLines((current) =>
+      current.map((line) => (line.id === id ? { ...line, ...patch } : line)),
+    );
+  const choosePlan = (line: LineDraft, itemId: string) => {
+    const item = planItems.find((candidate) => candidate.id === itemId);
+    update(line.clientLineId, {
+      treatmentPlanItemId: itemId,
+      serviceId: item?.serviceId ?? "",
+      executionOutcome: itemId ? "PARTIAL" : "",
+      priceSource:
+        item?.orthodonticBillingRelationship === "INCLUDED_IN_AGREEMENT"
+          ? "AGREEMENT_COVERED"
+          : "AUTHORIZED_TREATMENT",
+      actualCharge: "",
+    });
+  };
+  async function save() {
+    setError("");
+    const submittedLines = consultationOnly ? [] : lines;
+    const validation = validatePaperVisit(paperReference, submittedLines);
+    if (validation) {
+      setError(validation);
+      return;
+    }
+    if (planLines.some((line) => !line.serviceId || !line.description.trim())) {
+      setError("أكمل الخدمة والوصف لكل بند خطة مكتوب في الورقة.");
+      return;
+    }
+    if (
+      appointment.purpose === "ORTHODONTIC_FOLLOW_UP" &&
+      !orthodonticNote.trim()
+    ) {
+      setError("انقل ملاحظة متابعة التقويم المكتوبة في الورقة.");
+      return;
+    }
+    setSaving(true);
+    try {
+      await journeyApi.finalizePaperVisit(accessToken!, visit.id, {
+        expectedVisitVersion: visit.version,
+        expectedAppointmentVersion: appointment.version,
+        idempotencyKey,
+        paperReference: paperReference.trim(),
+        paperDate,
+        administrativeHandoffNote: handoff.trim() || null,
+        serviceLines: paperServiceLines(submittedLines),
+        ...(planLines.length
+          ? {
+              treatmentPlan: {
+                expectedVersion: activePlan?.version ?? null,
+                notes: activePlan?.notes ?? "منقول من ورقة الطبيب",
+                items: planLines.map((line, index) => ({
+                  serviceId: line.serviceId,
+                  description: line.description.trim(),
+                  sequence: index + 1,
+                  toothNumber: line.toothNumber
+                    ? Number(line.toothNumber)
+                    : null,
+                  surfaces: line.surfaces
+                    .split(/[،,]+/)
+                    .map((value) => value.trim())
+                    .filter(Boolean),
+                  estimatedCost: line.estimatedCost || null,
+                  notes: line.notes.trim() || null,
+                  approvalStatus: "PENDING",
+                  executionStatus: "PLANNED",
+                })),
+              },
+            }
+          : {}),
+        ...(appointment.purpose === "ORTHODONTIC_FOLLOW_UP"
+          ? {
+              orthodonticNote: {
+                mainNote: orthodonticNote.trim(),
+                upperArchNote: null,
+                lowerArchNote: null,
+                patientInstructions: null,
+                nextStepNote: null,
+              },
+            }
+          : {}),
+        ...(appointment.purpose === "ORTHODONTIC_EXAM" && orthoDiagnosis.trim()
+          ? {
+              orthodonticCase: {
+                diagnosisSummary: orthoDiagnosis.trim(),
+                actualStartDate: null,
+                clinicalStage: null,
+                estimatedDurationMonths: null,
+              },
+            }
+          : {}),
+      });
+      onSaved();
+    } catch (cause) {
+      setError(
+        cause instanceof Error
+          ? cause.message
+          : "تعذر حفظ الخدمات. راجع البيانات وحاول مرة أخرى.",
+      );
+    } finally {
+      setSaving(false);
+    }
+  }
+  return (
+    <Dialog
+      title="تسجيل الخدمات من ورقة الدكتور"
+      description={`${appointment.patientName} · د. ${appointment.doctorName.replace(/^د\.?\s*/, "")}`}
+      size="lg"
+      onClose={onClose}
+      busy={saving}
+      footer={
+        <DialogActions>
+          <Button variant="secondary" disabled={saving} onClick={onClose}>
+            رجوع
+          </Button>
+          <Button
+            variant="gold"
+            disabled={saving || services.isLoading}
+            onClick={() => void save()}
+          >
+            {saving ? "جاري الحفظ…" : "حفظ وإرسال للحساب"}
+          </Button>
+        </DialogActions>
+      }
+    >
+      <p className="rounded-xl bg-gold-400/[0.1] p-3 text-sm text-ink-800">
+        أدخلت بواسطة <b>{currentUser?.name}</b> نقلًا عن ورقة الطبيب{" "}
+        <b>{appointment.doctorName}</b>. الحفظ لا يعني اعتمادًا إلكترونيًا من
+        الطبيب.
+      </p>
+      <div className="mt-4 grid gap-3 sm:grid-cols-2">
+        <Field label="مرجع الورقة في الملف">
+          <input
+            className="field mt-1"
+            value={paperReference}
+            maxLength={160}
+            onChange={(event) => setPaperReference(event.target.value)}
+            placeholder="مثال: ملف ورقي / صفحة 12"
+          />
+        </Field>
+        <Field label="تاريخ الورقة">
+          <input
+            className="field mt-1"
+            type="date"
+            value={paperDate}
+            max={new Date().toLocaleDateString("en-CA", {
+              timeZone: "Africa/Cairo",
+            })}
+            onChange={(event) => setPaperDate(event.target.value)}
+          />
+        </Field>
+      </div>
+      <label className="mt-5 flex items-start gap-3 rounded-xl bg-black/[0.035] p-3 text-sm font-semibold">
+        <input
+          className="mt-1"
+          type="checkbox"
+          checked={consultationOnly}
+          onChange={(event) => setConsultationOnly(event.target.checked)}
+        />
+        <span>
+          الورقة لا تحتوي خدمة منفذة اليوم — كشف أو استشارة فقط. لن تُنشأ Charge
+          خدمة جديدة.
+        </span>
+      </label>
+      {!consultationOnly && (
+        <>
+          <div className="mt-4 space-y-4">
+            {lines.map((line, index) => (
+              <section
+                key={line.clientLineId}
+                className="rounded-2xl border border-black/[0.08] bg-white p-4"
+              >
+                <div className="flex items-center justify-between">
+                  <h3 className="font-bold">الخدمة {index + 1}</h3>
+                  {lines.length > 1 && (
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      onClick={() =>
+                        setLines((current) =>
+                          current.filter(
+                            (item) => item.clientLineId !== line.clientLineId,
+                          ),
+                        )
+                      }
+                    >
+                      حذف البند
+                    </Button>
+                  )}
+                </div>
+                <div className="mt-3 grid gap-3 sm:grid-cols-2">
+                  <Field label="لو الخدمة من خطة علاج معتمدة — اختياري">
+                    <select
+                      className="field mt-1"
+                      value={line.treatmentPlanItemId}
+                      onChange={(event) => choosePlan(line, event.target.value)}
+                    >
+                      <option value="">خدمة مباشرة مكتوبة في الورقة</option>
+                      {planItems.map((item) => (
+                        <option key={item.id} value={item.id}>
+                          {item.description}
+                        </option>
+                      ))}
+                    </select>
+                  </Field>
+                  <Field label="الخدمة">
+                    <select
+                      className="field mt-1"
+                      value={line.serviceId}
+                      disabled={Boolean(line.treatmentPlanItemId)}
+                      onChange={(event) =>
+                        update(line.clientLineId, {
+                          serviceId: event.target.value,
+                        })
+                      }
+                    >
+                      <option value="">اختر الخدمة</option>
+                      {(services.data ?? []).map((service) => (
+                        <option key={service.id} value={service.id}>
+                          {service.name}
+                        </option>
+                      ))}
+                    </select>
+                  </Field>
+                  <Field label="مصدر السعر">
+                    <select
+                      className="field mt-1"
+                      value={line.priceSource}
+                      disabled={Boolean(line.treatmentPlanItemId)}
+                      onChange={(event) =>
+                        update(line.clientLineId, {
+                          priceSource: event.target
+                            .value as LineDraft["priceSource"],
+                        })
+                      }
+                    >
+                      {paperPriceSourcesForLine(line).map((value) => (
+                        <option key={value} value={value}>
+                          {priceLabels[value]}
+                        </option>
+                      ))}
+                    </select>
+                  </Field>
+                  {line.priceSource === "DOCTOR_PAPER" ? (
+                    <Field label="السعر المكتوب في الورقة">
+                      <input
+                        className="field mt-1"
+                        inputMode="decimal"
+                        value={line.actualCharge}
+                        onChange={(event) =>
+                          update(line.clientLineId, {
+                            actualCharge: event.target.value,
+                          })
+                        }
+                        placeholder="0.00"
+                      />
+                    </Field>
+                  ) : (
+                    <Field label="حالة التنفيذ">
+                      <select
+                        className="field mt-1"
+                        value={line.executionOutcome}
+                        onChange={(event) =>
+                          update(line.clientLineId, {
+                            executionOutcome: event.target
+                              .value as LineDraft["executionOutcome"],
+                          })
+                        }
+                      >
+                        <option value="">اختر</option>
+                        <option value="PARTIAL">تنفيذ جزئي</option>
+                        <option value="COMPLETE">اكتمل البند</option>
+                      </select>
+                    </Field>
+                  )}
+                  <Field label="أرقام الأسنان — لو مكتوبة">
+                    <input
+                      className="field mt-1"
+                      value={line.teeth}
+                      onChange={(event) =>
+                        update(line.clientLineId, { teeth: event.target.value })
+                      }
+                      placeholder="12، 13"
+                    />
+                  </Field>
+                  <Field label="الأسطح — لو مكتوبة">
+                    <input
+                      className="field mt-1"
+                      value={line.surfaces}
+                      onChange={(event) =>
+                        update(line.clientLineId, {
+                          surfaces: event.target.value,
+                        })
+                      }
+                      placeholder="OCCLUSAL، MESIAL"
+                    />
+                  </Field>
+                  <Field label="ملاحظة من الورقة — اختياري">
+                    <input
+                      className="field mt-1"
+                      value={line.note}
+                      onChange={(event) =>
+                        update(line.clientLineId, { note: event.target.value })
+                      }
+                    />
+                  </Field>
+                </div>
+              </section>
+            ))}
+          </div>
+          <Button
+            className="mt-3"
+            variant="secondary"
+            onClick={() => setLines((current) => [...current, newLine()])}
+          >
+            إضافة خدمة أخرى
+          </Button>
+        </>
+      )}
+      <section className="mt-5 rounded-2xl bg-black/[0.035] p-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="font-bold">خطة علاج مكتوبة في الورقة</h3>
+            <p className="mt-1 text-xs text-ink-500">
+              اختياري. تحفظ كبنود مقترحة ولا تنشئ مديونية أو دفعة.
+            </p>
+          </div>
+          <Button
+            size="sm"
+            variant="secondary"
+            onClick={() =>
+              setPlanLines((current) => [...current, newPlanItem()])
+            }
+          >
+            إضافة بند خطة
+          </Button>
+        </div>
+        {planLines.map((line) => (
+          <div
+            key={line.id}
+            className="mt-3 grid gap-3 rounded-xl bg-white p-3 sm:grid-cols-2"
+          >
+            <Field label="الخدمة">
+              <select
+                className="field mt-1"
+                value={line.serviceId}
+                onChange={(event) => {
+                  const service = (services.data ?? []).find(
+                    (item) => item.id === event.target.value,
+                  );
+                  updatePlan(line.id, {
+                    serviceId: event.target.value,
+                    description: service?.name ?? line.description,
+                  });
+                }}
+              >
+                <option value="">اختر الخدمة</option>
+                {(services.data ?? []).map((service) => (
+                  <option key={service.id} value={service.id}>
+                    {service.name}
+                  </option>
+                ))}
+              </select>
+            </Field>
+            <Field label="الوصف كما هو مكتوب">
+              <input
+                className="field mt-1"
+                value={line.description}
+                onChange={(event) =>
+                  updatePlan(line.id, { description: event.target.value })
+                }
+              />
+            </Field>
+            <Field label="السن — لو محدد">
+              <input
+                className="field mt-1"
+                inputMode="numeric"
+                value={line.toothNumber}
+                onChange={(event) =>
+                  updatePlan(line.id, { toothNumber: event.target.value })
+                }
+              />
+            </Field>
+            <Field label="سعر تقديري مكتوب — لا ينشئ دينًا">
+              <input
+                className="field mt-1"
+                inputMode="decimal"
+                value={line.estimatedCost}
+                onChange={(event) =>
+                  updatePlan(line.id, { estimatedCost: event.target.value })
+                }
+              />
+            </Field>
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() =>
+                setPlanLines((current) =>
+                  current.filter((item) => item.id !== line.id),
+                )
+              }
+            >
+              حذف البند
+            </Button>
+          </div>
+        ))}
+      </section>
+      {appointment.purpose === "ORTHODONTIC_FOLLOW_UP" && (
+        <Field label="ملاحظة متابعة التقويم كما هي في الورقة">
+          <textarea
+            className="field mt-1 min-h-24"
+            value={orthodonticNote}
+            onChange={(event) => setOrthodonticNote(event.target.value)}
+          />
+        </Field>
+      )}
+      {appointment.purpose === "ORTHODONTIC_EXAM" && (
+        <Field label="ملخص حالة التقويم من الورقة — اختياري لإنشاء حالة جديدة">
+          <textarea
+            className="field mt-1 min-h-24"
+            value={orthoDiagnosis}
+            onChange={(event) => setOrthoDiagnosis(event.target.value)}
+          />
+        </Field>
+      )}
+      <Field label="رسالة إدارية للاستقبال — اختياري">
+        <textarea
+          className="field mt-1 min-h-20"
+          value={handoff}
+          onChange={(event) => setHandoff(event.target.value)}
+        />
+      </Field>
+      {error && (
+        <p
+          className="mt-4 rounded-xl bg-danger/[0.08] p-3 text-sm font-semibold text-danger"
+          role="alert"
+        >
+          {error}
+        </p>
+      )}
+    </Dialog>
+  );
+}
+function Field({ label, children }: { label: string; children: ReactNode }) {
+  return (
+    <label className="block text-xs font-bold text-ink-700">
+      {label}
+      {children}
+    </label>
+  );
+}

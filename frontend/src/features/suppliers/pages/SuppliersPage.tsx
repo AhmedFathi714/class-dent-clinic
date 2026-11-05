@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { AlertTriangle, Banknote, FilePlus2, PackageCheck, Plus, RefreshCw, Truck, WalletCards } from 'lucide-react'
-import { Link } from 'react-router-dom'
 import { Button } from '../../../shared/components/ui/Button'
 import { Card } from '../../../shared/components/ui/Card'
 import { Dialog as SharedDialog } from '../../../shared/components/ui/Dialog'
@@ -394,7 +393,7 @@ function CorrectionSummary({ title, supplier, date, amount, method }: { title: s
 }
 
 function GoodsDialog({ supplier, branchId, close, saved }: { supplier: Supplier; branchId: string; close: () => void; saved: () => Promise<void> }) {
-  const { accessToken, can } = useAuth()
+  const { accessToken } = useAuth()
   const items = useQuery({ queryKey: ['inventory-items'], queryFn: () => inventoryApi.items(accessToken!), enabled: Boolean(accessToken) })
   const [itemId, setItem] = useState('')
   const [itemSearch, setItemSearch] = useState('')
@@ -408,7 +407,7 @@ function GoodsDialog({ supplier, branchId, close, saved }: { supplier: Supplier;
     <Form save={async () => { await supplierApi.goodsReceipt(accessToken!, supplier.id, { branchId, reference: reference || undefined, idempotencyKey: crypto.randomUUID(), items: [{ itemId, expectedQuantity: expected, receivedQuantity: received }] }); await saved(); close() }}>
       <Field label="ابحث في دليل الأصناف النشطة" type="search" value={itemSearch} set={setItemSearch} />
       <label className="block text-xs font-bold">الصنف<select className="field mt-1.5" value={itemId} onChange={(event) => setItem(event.target.value)} required><option value="">اختر الصنف</option>{options.map((item) => <option key={item.id} value={item.id}>{item.name}{item.sku ? ` · ${item.sku}` : ''}</option>)}</select></label>
-      {!items.isLoading && !options.length && <div className="rounded-xl border border-dashed border-black/10 p-3 text-sm"><p>لا يوجد صنف نشط مطابق في الفرع الحالي.</p>{can('inventory.manage') && <Link to="/inventory?create=1&returnTo=%2Fsuppliers" onClick={close} className="mt-2 inline-flex font-bold text-gold-600 hover:underline">إضافة الصنف ثم العودة</Link>}</div>}
+      {!items.isLoading && !options.length && <div className="rounded-xl border border-dashed border-black/10 p-3 text-sm"><p>لا يوجد صنف نشط مطابق في الفرع الحالي.</p><p className="mt-2 text-xs text-ink-500">إضافة وإدارة الأصناف مؤجلة خارج نطاق Core V1.</p></div>}
       <Field label="الكمية المتوقعة" type="number" value={expected} set={setExpected} />
       <Field label="الكمية المستلمة فعليًا" type="number" value={received} set={setReceived} />
       <Field label="مرجع (اختياري)" value={reference} set={setReference} />

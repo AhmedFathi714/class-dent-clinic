@@ -5,6 +5,7 @@ import type { DocumentService, UploadMetadata } from "./document.service";
 
 export class DocumentController {
   constructor(private readonly service: DocumentService) {}
+  capabilities = this.handle(() => Promise.resolve(this.service.capabilities()));
   list = this.handle((req) => this.service.list(this.context(req), String(req.params.patientId)));
   agreementVersions = this.handle((req) => this.service.agreementVersions(this.context(req), String(req.params.patientId)));
   upload = this.handle((req) => this.service.upload(this.context(req), String(req.params.patientId), this.metadata(req), this.bytes(req)), 201);

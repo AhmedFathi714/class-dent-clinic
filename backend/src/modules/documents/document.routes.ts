@@ -7,6 +7,7 @@ import type { DocumentService } from "./document.service";
 export function createDocumentRouter(auth: RequestAuthenticator, service: DocumentService) {
   const router = Router(), controller = new DocumentController(service);
   router.use(requireAuth(auth));
+  router.get("/capabilities", controller.capabilities);
   router.get(
     "/patients/:patientId/attachments",
     requirePermission("patient_documents.list"),

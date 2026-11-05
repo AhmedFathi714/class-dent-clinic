@@ -37,6 +37,13 @@ export class DocumentService {
     private readonly unscannedUploadsAllowed = true,
   ) {}
 
+  capabilities() {
+    return {
+      uploadEnabled: this.unscannedUploadsAllowed,
+      malwareScanningConfigured: false,
+    };
+  }
+
   async list(context: AuthContext, patientValue: string) {
     this.require(context, "patient_documents.list");
     this.requireAnyDownloadCapability(context);

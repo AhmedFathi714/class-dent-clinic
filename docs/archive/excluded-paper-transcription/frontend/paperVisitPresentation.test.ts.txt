@@ -1,0 +1,14 @@
+// Excluded from the approved Core V1 release. Preserved as non-executable WIP.
+import { describe, expect, it } from 'vitest'
+import { paperVisitAction } from './paperVisitPresentation'
+
+describe('paper Visit actions in the Core V1 release', () => {
+  it('does not offer Reception a paper workflow from WAITING', () => {
+    expect(paperVisitAction({ journeyState: 'WAITING', visitDocumentationSource: null })).toBeNull()
+  })
+
+  it('does not expose continuation actions for paper or digital Doctor Visits', () => {
+    expect(paperVisitAction({ journeyState: 'WITH_DOCTOR', visitDocumentationSource: 'PAPER_TRANSCRIPTION' })).toBeNull()
+    expect(paperVisitAction({ journeyState: 'WITH_DOCTOR', visitDocumentationSource: 'DIGITAL_DOCTOR' })).toBeNull()
+  })
+})

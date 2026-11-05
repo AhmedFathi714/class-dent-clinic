@@ -16,8 +16,6 @@ const ReceptionAppointmentsPage=lazy(()=>import('../../features/reception/pages/
 const ReceptionTodayWorkspacePage=lazy(()=>import('../../features/reception/pages/ReceptionTodayWorkspacePage').then(module=>({default:module.ReceptionTodayWorkspacePage})))
 const PatientsPage=lazy(()=>import('../../features/patients/pages/PatientsPage').then(module=>({default:module.PatientsPage})))
 const PatientProfilePage=lazy(()=>import('../../features/patients/pages/PatientProfilePage').then(module=>({default:module.PatientProfilePage})))
-const TeamPage=lazy(()=>import('../../features/team/pages/TeamPage').then(module=>({default:module.TeamPage})))
-const TeamProfilePage=lazy(()=>import('../../features/team/pages/TeamProfilePage').then(module=>({default:module.TeamProfilePage})))
 const DoctorWorklistPage=lazy(()=>import('../../features/clinical/pages/DoctorWorklistPage').then(module=>({default:module.DoctorWorklistPage})))
 const DoctorVisitPage=lazy(()=>import('../../features/clinical/pages/DoctorVisitPage').then(module=>({default:module.DoctorVisitPage})))
 const OrthodonticCasePage=lazy(()=>import('../../features/clinical/pages/OrthodonticCasePage').then(module=>({default:module.OrthodonticCasePage})))
@@ -32,14 +30,13 @@ const WaitlistPage=lazy(()=>import('../../features/call-center/pages/WaitlistPag
 const CallCenterPatientsPage=lazy(()=>import('../../features/call-center/pages/CallCenterPatientsPage').then(module=>({default:module.CallCenterPatientsPage})))
 const CallCenterLeadsPage=lazy(()=>import('../../features/call-center/pages/CallCenterLeadsPage').then(module=>({default:module.CallCenterLeadsPage})))
 const DoctorSchedulePage=lazy(()=>import('../../features/clinical/pages/DoctorSchedulePage').then(module=>({default:module.DoctorSchedulePage})))
-const InventoryPage=lazy(()=>import('../../features/inventory/pages/InventoryPage').then(module=>({default:module.InventoryPage})))
-const DailySuppliesPage=lazy(()=>import('../../features/inventory/pages/DailySuppliesPage').then(module=>({default:module.DailySuppliesPage})))
 const SuppliersPage=lazy(()=>import('../../features/suppliers/pages/SuppliersPage').then(module=>({default:module.SuppliersPage})))
-const CompensationPage=lazy(()=>import('../../features/team/pages/CompensationPage').then(module=>({default:module.CompensationPage})))
 const ReportsPage=lazy(()=>import('../../features/reports/ReportsPage').then(module=>({default:module.ReportsPage})))
 const FinanceViewerPage=lazy(()=>import('../../features/finance-viewer/pages/FinanceViewerPage').then(module=>({default:module.FinanceViewerPage})))
 const SettingsPage=lazy(()=>import('../../features/settings/SettingsPage').then(module=>({default:module.SettingsPage})))
 const DoctorsPage=lazy(()=>import('../../features/doctors/pages/DoctorsPage').then(module=>({default:module.DoctorsPage})))
+const TeamPage=lazy(()=>import('../../features/team/pages/TeamPage').then(module=>({default:module.TeamPage})))
+const TeamProfilePage=lazy(()=>import('../../features/team/pages/TeamProfilePage').then(module=>({default:module.TeamProfilePage})))
 const PatientDocumentPrintPage=lazy(()=>import('../../features/patients/pages/PatientDocumentPrintPage').then(module=>({default:module.PatientDocumentPrintPage})))
 const PatientActionPage=lazy(()=>import('../../features/patients/pages/PatientActionPage').then(module=>({default:module.PatientActionPage})))
 
@@ -98,15 +95,12 @@ export function AppRouter() {
         <Route path="doctor/schedule" element={<RequirePermission permissions={['doctor_schedules.view_own']}><DoctorSchedulePage /></RequirePermission>} />
         <Route path="clinical" element={<Navigate to="/doctor" replace />} />
         <Route path="clinical/appointments/:appointmentId" element={<RequirePermission permissions={['visits.view']}><DoctorVisitPage /></RequirePermission>} />
-        <Route path="inventory" element={<RequirePermission permissions={['inventory.view']}><InventoryPage /></RequirePermission>} />
-        <Route path="inventory/daily-supplies" element={<RequirePermission permissions={['inventory.request']}><DailySuppliesPage /></RequirePermission>} />
         <Route path="suppliers" element={<RequirePermission permissions={['suppliers.view']}><SuppliersPage /></RequirePermission>} />
         <Route path="reports" element={<RequirePermission permissions={['reports.view']}><ReportsPage /></RequirePermission>} />
         <Route path="finance/viewer" element={<RequirePermission permissions={['finance.viewer.read']}><FinanceViewerPage /></RequirePermission>} />
         <Route path="users" element={<Navigate to="/team" replace />} />
         <Route path="team" element={<RequirePermission permissions={['employees.view']}><TeamPage /></RequirePermission>} />
         <Route path="team/:employeeId" element={<RequirePermission permissions={['employees.view']}><TeamProfilePage /></RequirePermission>} />
-        <Route path="compensation" element={<RequirePermission permissions={['compensation.view']}><CompensationPage /></RequirePermission>} />
         <Route path="permissions" element={<Navigate to="/settings?tab=permissions" replace />} />
         <Route path="settings" element={<RequirePermission permissions={['settings.manage']}><SettingsPage /></RequirePermission>} />
       </Route>

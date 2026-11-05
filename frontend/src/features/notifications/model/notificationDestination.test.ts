@@ -7,7 +7,7 @@ describe('notificationDestination', () => {
   const can = (permission: Permission) => permissions.has(permission)
 
   it('returns permission-safe operational destinations', () => {
-    expect(notificationDestination('system:low-stock', can)).toBe('/inventory')
+    expect(notificationDestination('system:low-stock', can)).toBeNull()
     expect(notificationDestination('system:followups-overdue', can)).toBe('/call-center/followups?due=overdue')
     expect(notificationDestination('system:followups-actionable', can)).toBe('/call-center/followups?queue=actionable')
   })

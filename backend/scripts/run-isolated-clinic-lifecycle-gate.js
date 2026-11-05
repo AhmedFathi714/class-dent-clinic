@@ -62,7 +62,6 @@ async function reconcile(db, fixture, generalResult) {
   const treatmentExecution = await db('clinical_executions').where({ visit_id: generalResult.visitId, treatment_plan_item_id: treatmentBillingUnit?.treatment_plan_item_id }).first()
   const directPerformedCharges = await count(db, 'charges', { visit_id: generalResult.visitId, source: 'PERFORMED_SERVICE' })
   const waitingAfterRejectedStart = await db('appointments').where({ id: generalResult.occupancyAppointmentId }).first()
-
   const downAgreement = await db('orthodontic_financial_agreements').where({ id: fixture.downPayment.agreementId }).first()
   const activeVersion = await db('orthodontic_agreement_versions').where({ agreement_id: downAgreement.id, status: 'ACTIVE' }).first()
   const downLine = await db('visit_service_lines').where({ visit_id: fixture.downPayment.visitId }).first()

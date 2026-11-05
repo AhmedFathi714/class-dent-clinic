@@ -64,7 +64,6 @@ export function OwnerDashboardPage() {
     ['متابعات متأخرة', data.alerts.overdueFollowUps, '/call-center/followups?due=overdue'],
     ['طلبات مالية معلقة', data.alerts.pendingFinance, '/reception/accounts?tab=finance-requests'],
     ['فرق خزنة أو إغلاق', data.alerts.cashCloseIssues, '/reception/accounts'],
-    ['مخزون منخفض', data.alerts.lowStock, '/inventory?filter=low-stock'],
     ['تعارضات جدول الأطباء', data.alerts.doctorAvailabilityConflicts, '/doctors'],
   ].filter(([, value]) => Number(value) > 0) as Array<[string, number, string]>
 

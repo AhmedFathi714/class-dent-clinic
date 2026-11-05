@@ -29,7 +29,10 @@ async function browserLogin(page: Page, identifier: string, password: string) {
   await page.goto('/login')
   await page.getByLabel('اسم المستخدم أو البريد الإلكتروني').fill(identifier)
   await page.locator('input[type="password"]').fill(password)
+  const responsePromise = page.waitForResponse((response) => response.url().endsWith('/api/auth/login') && response.request().method() === 'POST')
   await page.getByRole('button', { name: 'دخول إلى مساحة العمل' }).click()
+  const response = await responsePromise
+  expect(response.ok(), `POST ${response.url()}: ${await response.text()}`).toBeTruthy()
   await expect(page).not.toHaveURL(/\/login$/)
 }
 
@@ -416,10 +419,16 @@ test('General Dentistry stays connected from Call Center booking through reports
   expect(Number(report.callCenter.attempts.CONTACTED ?? 0)).toBeGreaterThanOrEqual(1)
   expect(report.callCenter.employees.some((employee: any) => employee.employeeName === 'وكيل تأكيد تجريبي' && Number(employee.confirmed) >= 1)).toBe(true)
   await browserLogin(page, 'owner', ownerPassword)
-  await page.goto(`/reports?from=${fixture.businessDate}&to=${fixture.businessDate}`)
+  await page.getByRole('link', { name: 'التقارير', exact: true }).click()
   await expect(page.getByRole('heading', { name: 'التقارير' })).toBeVisible()
+  await page.getByLabel('من', { exact: true }).fill(fixture.businessDate)
+  await page.getByLabel('إلى', { exact: true }).fill(fixture.businessDate)
+  await page.getByRole('button', { name: 'تطبيق' }).click()
   await expect(page.getByRole('button', { name: 'فلوس استُلمت خلال الفترة — عرض التفاصيل' })).toBeVisible()
   await expect(page.getByText(`${Number(report.financeEvents.moneyReceived).toFixed(2)} ج.م`, { exact: true })).toBeVisible()
+  await page.goto('/settings?tab=users')
+  await page.getByRole('link', { name: 'فتح الفريق' }).click()
+  await expect(page.getByRole('heading', { name: 'الفريق', exact: true })).toBeVisible()
 
   const paymentAllocation = account.payments[0].allocations.find((row: any) => row.chargeId === charge.id)
   expect(paymentAllocation).toBeTruthy()
