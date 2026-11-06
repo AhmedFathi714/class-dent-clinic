@@ -71,7 +71,18 @@ async function main() {
     .join('employees as employee', 'employee.id', 'profile.employee_id')
     .where({ 'profile.clinic_id': clinic?.id, 'employee.user_id': doctorUser?.id }).first()
   const service = await db('services').where({ clinic_id: clinic?.id, status: 'ACTIVE' }).orderBy('name').first()
-  const additionalService = await db('services').where({ clinic_id: clinic?.id, status: 'ACTIVE', name: 'تركيب مؤقت' }).first()
+  let additionalService = await db('services').where({ clinic_id: clinic?.id, status: 'ACTIVE', name: 'تركيب مؤقت' }).first()
+  if (ISOLATED && clinic) {
+    ;[additionalService] = await db('services').insert({
+      clinic_id: clinic.id,
+      name: `Synthetic approved additional treatment ${randomUUID().slice(0, 8)}`,
+      category: 'RESTORATIVE',
+      reference_price: '1221.00',
+      pricing_mode: 'APPROVED_DEFAULT',
+      pricing_unit: 'PER_TOOTH',
+      status: 'ACTIVE',
+    }).returning('*')
+  }
   if (!clinic || !branch || !owner || !reception || !doctorUser || !doctor || !service || !additionalService) throw new Error('Persistent UAT base seed is incomplete')
 
   const ownerContext = context(owner, clinic, branch, ['OWNER'])

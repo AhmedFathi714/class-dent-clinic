@@ -24,16 +24,18 @@ Patient Core يملك بيانات الهوية والإدارة الأساسي�
 - الـTabs والـquick actions تُعرض حسب Backend permissions. Reception وCall Center لا يحصلان على التاريخ الصحي أو Dental Chart لمجرد قدرتهما على فتح الملف الإداري.
 - Complaint / reason for visit تسجل في سياق Visit، وليست خاصية ثابتة على Patient.
 - Dental Chart يستخدم ترقيم الأسنان الثابت `1–32`. كل Finding أو Work Completed أو Planned Treatment هو event جديد append-only يمكن ربطه بـVisit أو Treatment Plan Item؛ لا يتم استبدال التاريخ السابق.
-- كل Treatment Plan Item يدعم service/description والسن والأسطح والأولوية والتكلفة التقديرية وموافقة المريض وحالة التنفيذ. التكلفة التقديرية لا تنشئ Charge؛ الاستحقاق المالي ينتج فقط من Service منفذة داخل Visit.
+- كل Treatment Plan Item يدعم service/description والسن والأسطح والأولوية وحالة التنفيذ. الطبيب لا يسجل أو يرى السعر أو القبول المالي؛ Reception توثق قبول المريض وتستخدم السعر المعتمد، وOwner فقط يعتمد الاستثناء. الخطة وحدها لا تنشئ Charge.
 
 ## Clinical history وMedical Safety
 
-- تاريخ الزيارات للطبيب Timeline مرتبة من الأحدث، وتوضح التاريخ والطبيب و`Appointment Purpose` والتشخيص والملاحظات حسب صلاحية المشاهد والخدمات المنفذة والـactual charges والمتابعة.
+- تاريخ الزيارات للطبيب Timeline مرتبة من الأحدث، وتوضح التاريخ والطبيب و`Appointment Purpose` والتشخيص والملاحظات حسب صلاحية المشاهد والخدمات المنفذة والمتابعة. Doctor لا يتلقى أسعارًا أو `actual charges` من هذا العرض.
 - `Medical History` بيانات Clinical فقط بإجابات `YES` / `NO` / `NOT_RECORDED` وتفاصيل منظمة للأدوية والحساسية والأمراض والملاحظات المهمة، مع last reviewed date وreviewed by.
 - كل تحديث للـMedical History يضيف snapshot مؤرخًا؛ لا يستبدل التاريخ بصمت. وعند بدء Visit يجب تسجيل هل health history تغيّر.
 - أول Visit لا تبدأ قبل حفظ النسخة الصحية الأولى. في الزيارات التالية يختار Doctor بوضوح إما «لا، بدون تغيير» أو يحدّث البيانات ويحفظ نسخة جديدة؛ بدء الجلسة يتم من Doctor Today وليس من action مكرر داخل Patient Profile.
 - Reception وCall Center لا يستلمان Medical Safety أو diagnosis/doctor notes بدون صلاحية Clinical صريحة من Backend.
 - Visit تظل قابلة للتعديل وهي `DRAFT` فقط. بعد `COMPLETED` تصبح immutable؛ أي correction مستقبلية تكون Addendum مستقلًا مع actor وtimestamp وreason وحفظ الأصل.
+- مسودة Doctor Visit الصالحة تُحفظ تلقائيًا في سجل الـVisit المصادق عليه على Backend بعد توقف قصير عن الكتابة، مع إعادة محاولة محدودة للأخطاء التقنية. لا تُحفظ البيانات الطبية في `localStorage` أو `sessionStorage`، وتبقى التعديلات الظاهرة في الشاشة عند فشل الحفظ مع زر إعادة محاولة واضح.
+- مسودات إنشاء Patient والحجز/إعادة الجدولة تحفظ مؤقتًا على Backend لمدة 24 ساعة، ومقيدة بالمستخدم والعيادة والفرع والصلاحية الحالية. لا تقبل أوامر مالية أو credentials، ولا تستخدم browser storage للبيانات الحساسة. الحفظ النهائي يمسح المسودة المؤقتة فقط ويحافظ على نفس idempotency key عند الاسترجاع.
 
 ## نقاط تحتاج تأكيد العميل لاحقًا — ليست Blockers
 

@@ -1,5 +1,6 @@
 import type { DentalSurface } from '../../../shared/lib/userFacingLabels'
 import type { DentalChartEvent } from '../../patients/api/patientApi'
+import type { TreatmentPlanItem, VisitLine } from '../../journey/api/journeyApi'
 
 const TOOTH_SPECIFIC_SERVICE_CATEGORIES = new Set(['RESTORATIVE', 'ENDODONTIC', 'SURGERY', 'PROSTHODONTIC', 'IMPLANTOLOGY'])
 const SURFACE_RELEVANT_CONDITIONS = new Set<DentalChartEvent['condition']>(['CARIES', 'FILLED', 'FRACTURE', 'OTHER'])
@@ -11,13 +12,24 @@ export function createContextualPerformedServiceDraft(toothNumbers: number[], cl
     clientLineId,
     serviceId: '',
     serviceName: '',
-    actualCharge: '',
-    priceSource: 'MANUAL' as const,
+    clinicalStatus: 'COMPLETED' as const,
+    quantity: 1,
     toothNumbers: [...toothNumbers],
     surfaces: [],
     note: null,
-    zeroChargeReason: null,
   }
+}
+
+export function appendIndependentClinicalService(lines: VisitLine[], clientLineId: string): VisitLine[] {
+  return [...lines, createContextualPerformedServiceDraft([], clientLineId)]
+}
+
+export function canAutoSaveVisitDraft(input: {
+  serviceLines: Array<Pick<VisitLine, 'serviceId' | 'quantity'>>
+  treatmentPlanItems: Array<Pick<TreatmentPlanItem, 'description'>>
+}) {
+  return input.serviceLines.every((line) => Boolean(line.serviceId) && Number.isInteger(line.quantity) && line.quantity >= 1 && line.quantity <= 100)
+    && input.treatmentPlanItems.every((item) => Boolean(item.description.trim()))
 }
 
 export function isToothSpecificService(category?: string) {

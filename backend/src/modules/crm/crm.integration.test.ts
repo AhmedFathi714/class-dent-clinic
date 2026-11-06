@@ -32,12 +32,7 @@ describe.skipIf(!runDatabaseTests)("CRM PostgreSQL integration", () => {
   let actorUserId: string;
   let assignedEmployeeId: string;
   let assignedEmployeeName: string;
-  let assignedEmployeeOriginalStatus: string;
   let assignedUserId: string;
-  let assignedUserOriginalStatus: string;
-  let assignedEmployeeHadBranch: boolean;
-  let assignedUserHadRole: boolean;
-  let callCenterRoleId: string;
   let bookingDoctorId: string;
   let bookingDoctorEmployeeId: string;
   let context: AuthContext;
@@ -68,36 +63,32 @@ describe.skipIf(!runDatabaseTests)("CRM PostgreSQL integration", () => {
       .first<{ id: string }>();
     expect(actor).toBeTruthy();
     actorUserId = actor!.id;
-    const assignedEmployee = await db("employees as employee")
-      .select(
-        "employee.id",
-        "employee.user_id",
-        "employee.full_name",
-        "employee.employment_status",
-        "user.status as user_status",
-      )
-      .join("users as user", function joinUser() {
-        this.on("user.id", "=", "employee.user_id").andOn("user.clinic_id", "=", "employee.clinic_id");
-      })
-      .where({ "employee.clinic_id": clinicId, "user.username": "callcenter" })
-      .first<{ id: string; user_id: string; full_name: string; employment_status: string; user_status: string }>();
-    expect(assignedEmployee).toBeTruthy();
-    assignedEmployeeId = assignedEmployee!.id;
-    assignedUserId = assignedEmployee!.user_id;
-    assignedEmployeeName = assignedEmployee!.full_name;
-    assignedEmployeeOriginalStatus = assignedEmployee!.employment_status;
-    assignedUserOriginalStatus = assignedEmployee!.user_status;
-    assignedEmployeeHadBranch = Boolean(await db("employee_branches").where({ employee_id: assignedEmployeeId, branch_id: branchId }).first("employee_id"));
+    assignedEmployeeId = randomUUID();
+    assignedUserId = randomUUID();
+    assignedEmployeeName = "Synthetic CRM Assignee";
     const callCenterRole = await db("roles").where({ clinic_id: clinicId, code: "CALL_CENTER" }).first<{ id: string }>("id");
     expect(callCenterRole).toBeTruthy();
-    callCenterRoleId = callCenterRole!.id;
-    assignedUserHadRole = Boolean(await db("user_roles").where({ user_id: assignedUserId, role_id: callCenterRoleId }).first("user_id"));
-    await db("employees").where({ id: assignedEmployeeId }).update({ employment_status: "ACTIVE" });
-    await db("users").where({ id: assignedUserId }).update({ status: "ACTIVE" });
-    await db("employee_branches").insert({ clinic_id: clinicId, employee_id: assignedEmployeeId, branch_id: branchId })
-      .onConflict(["employee_id", "branch_id"]).ignore();
-    await db("user_roles").insert({ clinic_id: clinicId, user_id: assignedUserId, role_id: callCenterRoleId })
-      .onConflict(["user_id", "role_id"]).ignore();
+    await db("users").insert({
+      id: assignedUserId,
+      clinic_id: clinicId,
+      username: `crm.assignee.${assignedUserId.slice(0, 8)}`,
+      email: `crm.assignee.${assignedUserId.slice(0, 8)}@example.invalid`,
+      display_name: assignedEmployeeName,
+      password_hash: "synthetic-not-a-login",
+      status: "ACTIVE",
+    });
+    await db("employees").insert({
+      id: assignedEmployeeId,
+      clinic_id: clinicId,
+      user_id: assignedUserId,
+      full_name: assignedEmployeeName,
+      employment_status: "ACTIVE",
+      created_by: actorUserId,
+      updated_by: actorUserId,
+    });
+    await db("employee_branches").insert({ clinic_id: clinicId, employee_id: assignedEmployeeId, branch_id: branchId });
+    await db("user_branches").insert({ clinic_id: clinicId, user_id: assignedUserId, branch_id: branchId });
+    await db("user_roles").insert({ clinic_id: clinicId, user_id: assignedUserId, role_id: callCenterRole!.id });
 
     bookingDoctorId = randomUUID();
     bookingDoctorEmployeeId = randomUUID();
@@ -146,14 +137,10 @@ describe.skipIf(!runDatabaseTests)("CRM PostgreSQL integration", () => {
   });
 
   afterAll(async () => {
-    await db("employees").where({ id: assignedEmployeeId }).update({ employment_status: assignedEmployeeOriginalStatus });
-    await db("users").where({ id: assignedUserId }).update({ status: assignedUserOriginalStatus });
-    if (!assignedEmployeeHadBranch) {
-      await db("employee_branches").where({ employee_id: assignedEmployeeId, branch_id: branchId }).delete();
-    }
-    if (!assignedUserHadRole) {
-      await db("user_roles").where({ user_id: assignedUserId, role_id: callCenterRoleId }).delete();
-    }
+    if (assignedUserId) await db("users").where({ clinic_id: clinicId, id: assignedUserId }).update({ status: "DISABLED" });
+    if (assignedEmployeeId) await db("employees").where({ clinic_id: clinicId, id: assignedEmployeeId }).update({ employment_status: "INACTIVE" });
+    if (bookingDoctorId) await db("doctor_profiles").where({ clinic_id: clinicId, id: bookingDoctorId }).update({ status: "INACTIVE" });
+    if (bookingDoctorEmployeeId) await db("employees").where({ clinic_id: clinicId, id: bookingDoctorEmployeeId }).update({ employment_status: "INACTIVE" });
     await db.destroy();
   });
 

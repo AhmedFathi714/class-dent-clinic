@@ -49,6 +49,28 @@ export class AgreementRepository {
   async updateVersion(clinicId: string, id: string, fields: Row) { const [row] = await this.connection('orthodontic_agreement_versions').where({ clinic_id: clinicId, id }).update(fields).returning('*'); return row }
 
   async activate(agreement: Row, version: Row, schedule: Row[], actor: string, key: string, now: Date) {
+    const orthodonticCase = await this.connection('orthodontic_cases')
+      .select('treatment_plan_id')
+      .where({ clinic_id: agreement.clinic_id, id: agreement.orthodontic_case_id, patient_id: agreement.patient_id })
+      .first()
+    const includedScopes = await this.connection('orthodontic_agreement_scope_items')
+      .select('service_id')
+      .where({ clinic_id: agreement.clinic_id, agreement_version_id: version.id, billing_relationship: 'INCLUDED_IN_AGREEMENT' })
+      .whereNotNull('service_id')
+    const acceptedPlanItems = orthodonticCase?.treatment_plan_id && includedScopes.length
+      ? await this.connection('treatment_plan_items')
+        .where({ clinic_id: agreement.clinic_id, treatment_plan_id: orthodonticCase.treatment_plan_id, approval_status: 'PENDING' })
+        .whereIn('service_id', includedScopes.map((scope) => scope.service_id))
+        .update({ approval_status: 'APPROVED' })
+        .returning('id')
+      : []
+    if (acceptedPlanItems.length) {
+      await this.audit(agreement.clinic_id, actor, 'ORTHODONTIC_AGREEMENT_PLAN_ITEMS_ACCEPTED', 'ORTHODONTIC_AGREEMENT', agreement.id, {
+        agreementVersion: Number(version.version),
+        treatmentPlanId: orthodonticCase.treatment_plan_id,
+        acceptedPlanItemIds: acceptedPlanItems.map((item) => item.id),
+      })
+    }
     const obligations = []
     for (const item of schedule) {
       const [obligation] = await this.connection('orthodontic_agreement_obligations').insert({ clinic_id: agreement.clinic_id, branch_id: agreement.branch_id, patient_id: agreement.patient_id, agreement_id: agreement.id, agreement_version_id: version.id, obligation_type: item.type, sequence: item.sequence, label: item.label, amount: item.amount, due_type: item.dueType, due_date: item.dueDate, milestone_code: item.milestoneCode }).returning('*')

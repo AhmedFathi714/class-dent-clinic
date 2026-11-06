@@ -111,6 +111,7 @@ const requiredTables = [
   "inventory_supply_operations",
   "inventory_supply_movements",
   "announcement_recipients",
+  "secure_form_drafts",
 ];
 
 const schemaComparisonTables = requiredTables;

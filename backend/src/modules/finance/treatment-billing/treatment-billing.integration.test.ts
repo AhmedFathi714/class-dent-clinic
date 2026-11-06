@@ -22,6 +22,7 @@ describe.skipIf(!enabled)("Treatment billing and clinical execution PostgreSQL i
   let doctorUserId = "";
   let doctorId = "";
   let serviceId = "";
+  let clinicalServiceId = "";
   let sourceVisitSequence = 0;
 
   const doctorContext = (): AuthContext => ({
@@ -42,8 +43,26 @@ describe.skipIf(!enabled)("Treatment billing and clinical execution PostgreSQL i
     const doctor = await db("doctor_profiles as profile").select("profile.id", "employee.user_id").join("employees as employee", "employee.id", "profile.employee_id").where({ "profile.clinic_id": clinicId, "profile.status": "ACTIVE" }).first();
     doctorId = doctor.id;
     doctorUserId = doctor.user_id;
-    const service = await db("services as service").leftJoin("service_restoration_configs as config", function () { this.on("config.clinic_id", "=", "service.clinic_id").andOn("config.service_id", "=", "service.id"); }).where({ "service.clinic_id": clinicId, "service.status": "ACTIVE" }).whereNull("config.service_id").first("service.id");
+    const [service] = await db("services").insert({
+      clinic_id: clinicId,
+      name: `Synthetic approved plan service ${randomUUID().slice(0, 8)}`,
+      category: "GENERAL",
+      reference_price: "2500.00",
+      pricing_mode: "APPROVED_DEFAULT",
+      pricing_unit: "PER_CASE",
+      status: "ACTIVE",
+    }).returning("id");
     serviceId = service.id;
+    const [clinicalService] = await db("services").insert({
+      clinic_id: clinicId,
+      name: `Synthetic approved clinical service ${randomUUID().slice(0, 8)}`,
+      category: "RESTORATIVE",
+      reference_price: "900.00",
+      pricing_mode: "APPROVED_DEFAULT",
+      pricing_unit: "PER_TOOTH",
+      status: "ACTIVE",
+    }).returning("id");
+    clinicalServiceId = clinicalService.id;
     branchId = randomUUID();
     await db("branches").insert({ id: branchId, clinic_id: clinicId, name: "Synthetic Treatment Branch", code: `TB_${randomUUID().slice(0, 8)}`, is_active: true });
     await db("cash_days").insert({ clinic_id: clinicId, branch_id: branchId, business_date: "2026-10-20", opening_cash: "0.00", status: "OPEN", version: 1, opened_by: ownerId, opened_at: now });
@@ -73,8 +92,92 @@ describe.skipIf(!enabled)("Treatment billing and clinical execution PostgreSQL i
     reason: "Synthetic treatment", diagnosis: "Synthetic diagnosis", doctorNotes: null, administrativeHandoffNote: null, administrativeDiagnosisSummary: null, paymentNotes: null,
     needsFollowUp: false, followUpReason: null, recommendedDate: null, suggestedDurationMinutes: null, preferredDoctorId: null, followUpSpecialization: null, followUpBookingPurpose: null, followUpPreferredTimeMinutes: null,
     outcome: "PERFORMED_SERVICES",
-    serviceLines: [{ clientLineId, treatmentPlanItemId: item.id, executionOutcome: outcome, serviceId, actualCharge: "0.00", toothNumbers: [Number(item.tooth_number)], surfaces: [], note: null, zeroChargeReason: null, restoration: null }],
+    serviceLines: [{ clientLineId, treatmentPlanItemId: item.id, executionOutcome: outcome, clinicalStatus: outcome === "PARTIAL" ? "IN_PROGRESS" : "COMPLETED", quantity: 1, serviceId, toothNumbers: [Number(item.tooth_number)], surfaces: [], note: null }],
     treatmentPlan: null,
+  });
+
+  async function createCompletedClinicalLines(statuses: Array<"PLANNED" | "IN_PROGRESS" | "COMPLETED">) {
+    const patientId = randomUUID();
+    await db("patients").insert({ id: patientId, clinic_id: clinicId, file_number: `CLS-${randomUUID().slice(0, 8)}`, full_name: "Synthetic Clinical Patient", phone: "01000000771", normalized_phone: `202${randomUUID().replaceAll("-", "").slice(0, 9)}`, status: "ACTIVE", created_by: ownerId, updated_by: ownerId });
+    const startsAt = new Date(`2037-02-${String(10 + sourceVisitSequence++).padStart(2, "0")}T08:00:00.000Z`);
+    const [appointment] = await db("appointments").insert({ clinic_id: clinicId, branch_id: branchId, patient_id: patientId, doctor_id: doctorId, planned_start_at: startsAt, planned_end_at: new Date(startsAt.getTime() + 30 * 60_000), planned_duration_minutes: 30, source: "RECEPTION", purpose: "TREATMENT_SESSION", journey_state: "READY_FOR_CHECKOUT", idempotency_key: `clinical-source-${randomUUID()}`, created_by: ownerId }).returning("*");
+    const [visit] = await db("visits").insert({ clinic_id: clinicId, branch_id: branchId, patient_id: patientId, appointment_id: appointment.id, doctor_id: doctorId, status: "COMPLETED", version: 2, started_at: startsAt, ended_at: new Date(startsAt.getTime() + 30 * 60_000) }).returning("*");
+    const lines = await db("visit_service_lines").insert(statuses.map((clinicalStatus, index) => ({
+      clinic_id: clinicId,
+      visit_id: visit.id,
+      client_line_id: randomUUID(),
+      service_id: clinicalServiceId,
+      service_name_snapshot: "Synthetic approved clinical service",
+      reference_price: "900.00",
+      actual_charge: null,
+      price_source: "MANUAL",
+      clinical_status: clinicalStatus,
+      quantity: 1,
+      tooth_numbers: [16 + index],
+      surfaces: ["OCCLUSAL"],
+      note: `Synthetic line ${index + 1}`,
+    }))).returning("*");
+    return { patientId, appointment, visit, lines };
+  }
+
+  it("keeps several distinct completed clinical services non-financial until Reception activates each identity", async () => {
+    const fixture = await createCompletedClinicalLines(["COMPLETED", "COMPLETED"]);
+    const billing = new TreatmentBillingService(new TreatmentBillingRepository(db), () => now);
+
+    expect(await db("charges").whereIn("service_line_id", fixture.lines.map((line) => line.id))).toHaveLength(0);
+    const queue: any[] = await billing.clinicalServices(receptionContext(), fixture.patientId, branchId);
+    expect(queue).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: fixture.lines[0].id, toothNumbers: [16], financialStatus: "PENDING", authorizedAmount: "900.00" }),
+      expect.objectContaining({ id: fixture.lines[1].id, toothNumbers: [17], financialStatus: "PENDING", authorizedAmount: "900.00" }),
+    ]));
+
+    const firstKey = `clinical-activation-${fixture.lines[0].id}`;
+    const first = await billing.activateClinicalService(receptionContext(), fixture.lines[0].id, { branchId, idempotencyKey: firstKey });
+    const replay = await billing.activateClinicalService(receptionContext(), fixture.lines[0].id, { branchId, idempotencyKey: firstKey });
+    expect(replay).toEqual(first);
+    expect(await db("charges").where({ service_line_id: fixture.lines[0].id })).toHaveLength(1);
+    expect(await db("charges").where({ service_line_id: fixture.lines[1].id })).toHaveLength(0);
+  });
+
+  it("uses an approved per-unit catalog amount without merging clinical identities", async () => {
+    const fixture = await createCompletedClinicalLines(["COMPLETED"]);
+    const [perUnitService] = await db("services").insert({ clinic_id: clinicId, name: `Synthetic per-unit service ${randomUUID().slice(0, 8)}`, category: "GENERAL", reference_price: "125.00", pricing_mode: "APPROVED_DEFAULT", pricing_unit: "PER_UNIT", status: "ACTIVE" }).returning("*");
+    await db("visit_service_lines").where({ id: fixture.lines[0].id }).update({ service_id: perUnitService.id, service_name_snapshot: perUnitService.name, quantity: 3, tooth_numbers: [] });
+    const billing = new TreatmentBillingService(new TreatmentBillingRepository(db), () => now);
+
+    const queue: any[] = await billing.clinicalServices(receptionContext(), fixture.patientId, branchId);
+    expect(queue).toEqual([expect.objectContaining({ id: fixture.lines[0].id, quantity: 3, toothNumbers: [], authorizedAmount: "375.00" })]);
+    const charge: any = await billing.activateClinicalService(receptionContext(), fixture.lines[0].id, { branchId, idempotencyKey: randomUUID() });
+    expect(charge.amount).toBe("375.00");
+  });
+
+  it("does not activate planned work and resists concurrent duplicate clinical Charge creation", async () => {
+    const fixture = await createCompletedClinicalLines(["PLANNED", "COMPLETED"]);
+    const billing = new TreatmentBillingService(new TreatmentBillingRepository(db), () => now);
+    const queue: any[] = await billing.clinicalServices(receptionContext(), fixture.patientId, branchId);
+    expect(queue.map((item) => item.id)).not.toContain(fixture.lines[0].id);
+    expect(queue.map((item) => item.id)).toContain(fixture.lines[1].id);
+    await expect(billing.activateClinicalService(receptionContext(), fixture.lines[0].id, { branchId, idempotencyKey: randomUUID() }))
+      .rejects.toMatchObject({ code: "CLINICAL_SERVICE_NOT_FINANCE_ELIGIBLE" });
+    const key = `clinical-race-${fixture.lines[1].id}`;
+    const results = await Promise.allSettled([
+      billing.activateClinicalService(receptionContext(), fixture.lines[1].id, { branchId, idempotencyKey: key }),
+      billing.activateClinicalService(receptionContext(), fixture.lines[1].id, { branchId, idempotencyKey: key }),
+    ]);
+    expect(results.filter((result) => result.status === "fulfilled")).toHaveLength(2);
+    expect(await db("charges").where({ service_line_id: fixture.lines[1].id })).toHaveLength(1);
+    expect(await db("finance_idempotency_commands").where({ operation_type: "CLINICAL_SERVICE_FINANCE_ACTIVATION", idempotency_key: key })).toHaveLength(1);
+  });
+
+  it("keeps Doctor and Call Center outside clinical financial activation", async () => {
+    const fixture = await createCompletedClinicalLines(["COMPLETED"]);
+    const billing = new TreatmentBillingService(new TreatmentBillingRepository(db), () => now);
+    await expect(billing.activateClinicalService(doctorContext(), fixture.lines[0].id, { branchId, idempotencyKey: randomUUID() }))
+      .rejects.toMatchObject({ code: "AUTH_FORBIDDEN" });
+    const callCenter = { ...receptionContext(), roles: ["CALL_CENTER"] as AuthContext["roles"] };
+    await expect(billing.activateClinicalService(callCenter, fixture.lines[0].id, { branchId, idempotencyKey: randomUUID() }))
+      .rejects.toMatchObject({ code: "AUTH_FORBIDDEN" });
+    expect(await db("charges").where({ service_line_id: fixture.lines[0].id })).toHaveLength(0);
   });
 
   it("binds treatment activation retries to the complete canonical financial intent", async () => {
@@ -125,6 +228,151 @@ describe.skipIf(!enabled)("Treatment billing and clinical execution PostgreSQL i
     expect(await db("treatment_billing_units").where({ treatment_plan_item_id: fixture.item.id }).count({ count: "*" }).first()).toMatchObject({ count: "1" });
     expect(await db("treatment_payment_terms").where({ billing_unit_id: activated.id }).count({ count: "*" }).first()).toMatchObject({ count: "2" });
     expect(await db("charges").where({ patient_id: fixture.patientId, source: "TREATMENT_PAYMENT_TERM" }).count({ count: "*" }).first()).toMatchObject({ count: "1" });
+  });
+
+  it("activates a new price-free clinical plan item from the approved catalog, not Doctor input", async () => {
+    const fixture = await createApprovedTreatment(11);
+    const [catalogService] = await db("services").insert({ clinic_id: clinicId, name: `Synthetic catalog plan service ${randomUUID().slice(0,8)}`, category: "GENERAL", reference_price: "777.00", pricing_mode: "APPROVED_DEFAULT", pricing_unit: "PER_CASE", status: "ACTIVE" }).returning("*");
+    await db("treatment_plan_items").where({ id: fixture.item.id }).update({ service_id: catalogService.id, estimated_cost: null, approval_status: "PENDING" });
+    const billing = new TreatmentBillingService(new TreatmentBillingRepository(db), () => now);
+
+    const activated:any = await billing.activate(receptionContext(), fixture.item.id, {
+      branchId,
+      expectedPlanVersion: fixture.plan.version,
+      agreedTotal:"777.00",
+      acceptanceMethod:"IN_PERSON_ADMINISTRATIVE_RECORD",
+      idempotencyKey:randomUUID(),
+      terms:[{label:"Catalog treatment upfront",amount:"777.00",triggerType:"UPFRONT"}],
+    });
+
+    expect(activated.agreedTotal).toBe("777.00");
+    expect(await db("treatment_plan_items").where({id:fixture.item.id}).first("approval_status")).toMatchObject({approval_status:"APPROVED"});
+  });
+
+  it("uses the current approved Catalog amount instead of a stale legacy estimate", async () => {
+    const fixture = await createApprovedTreatment(11);
+    const [catalogService] = await db("services").insert({ clinic_id: clinicId, name: `Synthetic current catalog service ${randomUUID().slice(0, 8)}`, category: "GENERAL", reference_price: "777.00", pricing_mode: "APPROVED_DEFAULT", pricing_unit: "PER_CASE", status: "ACTIVE" }).returning("*");
+    await db("treatment_plan_items").where({ id: fixture.item.id }).update({ service_id: catalogService.id, estimated_cost: "200.00", approval_status: "PENDING" });
+    const billing = new TreatmentBillingService(new TreatmentBillingRepository(db), () => now);
+    const base = {
+      branchId,
+      expectedPlanVersion: fixture.plan.version,
+      acceptanceMethod: "IN_PERSON_ADMINISTRATIVE_RECORD",
+    };
+
+    await expect(billing.activate(receptionContext(), fixture.item.id, {
+      ...base,
+      agreedTotal: "200.00",
+      idempotencyKey: `stale-estimate-${fixture.item.id}`,
+      terms: [{ label: "Stale legacy estimate", amount: "200.00", triggerType: "UPFRONT" }],
+    })).rejects.toMatchObject({ statusCode: 403, code: "TREATMENT_PRICE_OVERRIDE_REQUIRED" });
+    expect(await db("treatment_billing_units").where({ treatment_plan_item_id: fixture.item.id })).toHaveLength(0);
+
+    const activated: any = await billing.activate(receptionContext(), fixture.item.id, {
+      ...base,
+      agreedTotal: "777.00",
+      idempotencyKey: `current-catalog-${fixture.item.id}`,
+      terms: [{ label: "Current approved Catalog", amount: "777.00", triggerType: "UPFRONT" }],
+    });
+    expect(activated.agreedTotal).toBe("777.00");
+  });
+
+  it("blocks Reception from activating a MANUAL_REQUIRED legacy estimate as an approved price", async () => {
+    const fixture = await createApprovedTreatment(12);
+    const [manualService] = await db("services").insert({
+      clinic_id: clinicId,
+      name: `Synthetic legacy filling ${randomUUID().slice(0, 8)}`,
+      category: "RESTORATIVE",
+      reference_price: "200.00",
+      pricing_mode: "MANUAL_REQUIRED",
+      pricing_unit: "PER_TOOTH",
+      status: "ACTIVE",
+    }).returning("*");
+    await db("treatment_plan_items").where({ id: fixture.item.id }).update({
+      service_id: manualService.id,
+      estimated_cost: "200.00",
+      approval_status: "PENDING",
+    });
+    const billing = new TreatmentBillingService(new TreatmentBillingRepository(db), () => now);
+    const input = {
+      branchId,
+      expectedPlanVersion: fixture.plan.version,
+      agreedTotal: "200.00",
+      acceptanceMethod: "IN_PERSON_ADMINISTRATIVE_RECORD",
+      idempotencyKey: `legacy-estimate-${fixture.item.id}`,
+      terms: [{ label: "Synthetic legacy estimate", amount: "200.00", triggerType: "UPFRONT" }],
+    };
+
+    await expect(billing.activate(receptionContext(), fixture.item.id, input))
+      .rejects.toMatchObject({ statusCode: 403, code: "TREATMENT_PRICE_OVERRIDE_REQUIRED" });
+    await expect(billing.activate(receptionContext(), fixture.item.id, {
+      ...input,
+      idempotencyKey: `forged-legacy-estimate-${fixture.item.id}`,
+      priceOverrideReason: "Forged Reception approval",
+    })).rejects.toMatchObject({ statusCode: 403, code: "TREATMENT_PRICE_OVERRIDE_REQUIRED" });
+
+    expect(await db("treatment_billing_units").where({ treatment_plan_item_id: fixture.item.id })).toHaveLength(0);
+    expect(await db("charges").where({ patient_id: fixture.patientId, source: "TREATMENT_PAYMENT_TERM" })).toHaveLength(0);
+    expect(await db("finance_idempotency_commands").whereIn("idempotency_key", [
+      input.idempotencyKey,
+      `forged-legacy-estimate-${fixture.item.id}`,
+    ])).toHaveLength(0);
+  });
+
+  it("allows an Owner to authorize a MANUAL_REQUIRED amount with a reason and one transactional audit", async () => {
+    const fixture = await createApprovedTreatment(13);
+    const [manualService] = await db("services").insert({
+      clinic_id: clinicId,
+      name: `Synthetic Owner-priced filling ${randomUUID().slice(0, 8)}`,
+      category: "RESTORATIVE",
+      reference_price: "200.00",
+      pricing_mode: "MANUAL_REQUIRED",
+      pricing_unit: "PER_TOOTH",
+      status: "ACTIVE",
+    }).returning("*");
+    await db("treatment_plan_items").where({ id: fixture.item.id }).update({
+      service_id: manualService.id,
+      estimated_cost: "200.00",
+      approval_status: "PENDING",
+    });
+    const billing = new TreatmentBillingService(new TreatmentBillingRepository(db), () => now);
+    const key = `owner-legacy-estimate-${fixture.item.id}`;
+    const input = {
+      branchId,
+      expectedPlanVersion: fixture.plan.version,
+      agreedTotal: "200.00",
+      acceptanceMethod: "IN_PERSON_ADMINISTRATIVE_RECORD",
+      acceptanceReference: "Synthetic patient acceptance",
+      idempotencyKey: key,
+      priceOverrideReason: "Synthetic Owner approval after case review",
+      terms: [{ label: "Owner-approved treatment", amount: "200.00", triggerType: "UPFRONT" }],
+    };
+
+    const [first, replay] = await Promise.all([
+      billing.activate(financeContext(), fixture.item.id, input),
+      billing.activate(financeContext(), fixture.item.id, input),
+    ]) as any[];
+
+    expect(replay.id).toBe(first.id);
+    expect(await db("treatment_billing_units").where({ treatment_plan_item_id: fixture.item.id })).toHaveLength(1);
+    expect(await db("charges").where({ patient_id: fixture.patientId, source: "TREATMENT_PAYMENT_TERM" })).toHaveLength(1);
+    const audits = await db("audit_logs").where({
+      action: "TREATMENT_BILLING_UNIT_ACTIVATED",
+      entity_id: first.id,
+      actor_user_id: ownerId,
+    });
+    expect(audits).toHaveLength(1);
+    expect(audits[0].metadata).toMatchObject({
+      canonicalApprovedPrice: null,
+      canonicalPriceSource: "OWNER_EXCEPTION",
+      legacyEstimatedPrice: "200.00",
+      priceOverride: true,
+      priceOverrideReason: "Synthetic Owner approval after case review",
+    });
+    await expect(billing.activate(receptionContext(), fixture.item.id, input))
+      .rejects.toMatchObject({ statusCode: 403, code: "TREATMENT_PRICE_OVERRIDE_REQUIRED" });
+    expect(await db("treatment_billing_units").where({ treatment_plan_item_id: fixture.item.id })).toHaveLength(1);
+    expect(await db("charges").where({ patient_id: fixture.patientId, source: "TREATMENT_PAYMENT_TERM" })).toHaveLength(1);
   });
 
   it("allows only one of two concurrent changed-intent treatment activations", async () => {
@@ -194,7 +442,20 @@ describe.skipIf(!enabled)("Treatment billing and clinical execution PostgreSQL i
 
     const rollback = await createApprovedTreatment(6);
     const rollbackKey = `rollback-command-${rollback.item.id}`;
-    await db("treatment_plan_items").where({ id: rollback.item.id }).update({ approval_status: "PENDING" });
+    const [manualRollbackService] = await db("services").insert({
+      clinic_id: clinicId,
+      name: `Synthetic rollback manual service ${randomUUID().slice(0, 8)}`,
+      category: "GENERAL",
+      reference_price: "200.00",
+      pricing_mode: "MANUAL_REQUIRED",
+      pricing_unit: "PER_CASE",
+      status: "ACTIVE",
+    }).returning("*");
+    await db("treatment_plan_items").where({ id: rollback.item.id }).update({
+      approval_status: "PENDING",
+      service_id: manualRollbackService.id,
+      estimated_cost: "200.00",
+    });
     await db.raw(`
       CREATE FUNCTION prompt07_reject_billing_audit() RETURNS trigger AS $$
       BEGIN
@@ -209,7 +470,15 @@ describe.skipIf(!enabled)("Treatment billing and clinical execution PostgreSQL i
       FOR EACH ROW EXECUTE FUNCTION prompt07_reject_billing_audit();
     `);
     try {
-      await expect(billing.activate(receptionContext(), rollback.item.id, inputFor(rollback, rollbackKey))).rejects.toThrow("synthetic Prompt 07 audit failure");
+      await expect(billing.activate(financeContext(), rollback.item.id, {
+        branchId,
+        expectedPlanVersion: rollback.plan.version,
+        agreedTotal: "200.00",
+        acceptanceMethod: "IN_PERSON_ADMINISTRATIVE_RECORD",
+        idempotencyKey: rollbackKey,
+        priceOverrideReason: "Synthetic Owner approval to verify rollback",
+        terms: [{ label: "Owner-approved treatment", amount: "200.00", triggerType: "UPFRONT" }],
+      })).rejects.toThrow("synthetic Prompt 07 audit failure");
     } finally {
       await db.raw("DROP TRIGGER prompt07_reject_billing_audit ON audit_logs; DROP FUNCTION prompt07_reject_billing_audit();");
     }
@@ -317,7 +586,8 @@ describe.skipIf(!enabled)("Treatment billing and clinical execution PostgreSQL i
     expect(account.ordinaryTreatmentAgreements[0]).toMatchObject({ netSettled: "800.00", agreementRemaining: "1700.00", currentlyCollectible: "200.00", futureTerms: "1500.00" });
     expect(account.summary.credit).toBe("500.00");
 
-    const [secondItem] = await db("treatment_plan_items").insert({ clinic_id: clinicId, treatment_plan_id: fixture.plan.id, service_id: serviceId, description: "Second independent approved treatment", sequence: 2, status: "PROPOSED", tooth_number: 28, surfaces: [], priority: "NORMAL", estimated_cost: "500.00", approval_status: "APPROVED", execution_status: "PLANNED" }).returning("*");
+    const [secondService] = await db("services").insert({ clinic_id: clinicId, name: `Synthetic approved second treatment ${randomUUID().slice(0, 8)}`, category: "GENERAL", reference_price: "500.00", pricing_mode: "APPROVED_DEFAULT", pricing_unit: "PER_TOOTH", status: "ACTIVE" }).returning("*");
+    const [secondItem] = await db("treatment_plan_items").insert({ clinic_id: clinicId, treatment_plan_id: fixture.plan.id, service_id: secondService.id, description: "Second independent approved treatment", sequence: 2, status: "PROPOSED", tooth_number: 28, surfaces: [], priority: "NORMAL", estimated_cost: "500.00", approval_status: "APPROVED", execution_status: "PLANNED" }).returning("*");
     const second: any = await billing.activate(receptionContext(), secondItem.id, { branchId, expectedPlanVersion: fixture.plan.version, agreedTotal: "500.00", acceptanceMethod: "IN_PERSON_ADMINISTRATIVE_RECORD", idempotencyKey: `summary-${secondItem.id}`, terms: [{ label: "Second treatment upfront", amount: "500.00", triggerType: "UPFRONT" }] });
     await createDraftVisit(fixture.patientId, 20);
     account = await finance.patientAccount(receptionContext(), fixture.patientId);
@@ -418,7 +688,7 @@ describe.skipIf(!enabled)("Treatment billing and clinical execution PostgreSQL i
     const ownerOverride = await createApprovedTreatment(23);
     const overridden: any = await billing.activate(financeContext(), ownerOverride.item.id, inputFor(ownerOverride, { agreedTotal: "2400.00", priceOverrideReason: "Synthetic approved exception", terms: [{ label: "Full", amount: "2400.00", triggerType: "UPFRONT" }] }));
     const overrideAudit = await db("audit_logs").where({ action: "TREATMENT_BILLING_UNIT_ACTIVATED", entity_id: overridden.id, actor_user_id: ownerId }).first();
-    expect(overrideAudit.metadata).toMatchObject({ priceOverride: true, priceOverrideReason: "Synthetic approved exception", doctorApprovedPrice: "2500.00" });
+    expect(overrideAudit.metadata).toMatchObject({ priceOverride: true, priceOverrideReason: "Synthetic approved exception", canonicalApprovedPrice: "2500.00", canonicalPriceSource: "APPROVED_CATALOG" });
     const stale = await createApprovedTreatment(14);
     await expect(billing.activate(receptionContext(), stale.item.id, inputFor(stale, { expectedPlanVersion: Number(stale.plan.version) + 1 }))).rejects.toMatchObject({ statusCode: 409, code: "TREATMENT_PLAN_VERSION_CONFLICT" });
     const ortho = await createApprovedTreatment(15);
@@ -433,7 +703,7 @@ describe.skipIf(!enabled)("Treatment billing and clinical execution PostgreSQL i
     });
     await expect(billing.activate(receptionContext(), ortho.item.id, inputFor(ortho))).rejects.toMatchObject({ statusCode: 409, code: "TREATMENT_INCLUDED_IN_ACTIVE_AGREEMENT" });
 
-    const [additionalService] = await db("services").insert({ clinic_id: clinicId, name: `Synthetic temporary restoration ${randomUUID().slice(0, 8)}`, reference_price: "1221.00", status: "ACTIVE" }).returning("*");
+    const [additionalService] = await db("services").insert({ clinic_id: clinicId, name: `Synthetic temporary restoration ${randomUUID().slice(0, 8)}`, reference_price: "1221.00", pricing_mode: "APPROVED_DEFAULT", pricing_unit: "PER_TOOTH", status: "ACTIVE" }).returning("*");
     const [additionalItem] = await db("treatment_plan_items").insert({ clinic_id: clinicId, treatment_plan_id: ortho.plan.id, service_id: additionalService.id, description: "Independent temporary restoration", sequence: 2, status: "PROPOSED", tooth_number: 26, surfaces: [], priority: "NORMAL", estimated_cost: "1221.00", approval_status: "PENDING", execution_status: "PLANNED" }).returning("*");
     const additional = await billing.activate(receptionContext(), additionalItem.id, inputFor({ ...ortho, item: additionalItem }, { agreedTotal: "1221.00", terms: [{ label: "Temporary restoration", amount: "1221.00", triggerType: "UPFRONT" }] }));
     expect(additional).toMatchObject({ treatmentPlanItemId: additionalItem.id, agreedTotal: "1221.00" });

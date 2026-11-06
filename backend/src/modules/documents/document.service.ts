@@ -12,8 +12,8 @@ import { DocumentRepository } from "./document.repository";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
-const CATEGORIES = ["RADIOGRAPH", "PRESCRIPTION", "CLINICAL_PHOTO", "PATIENT_DOCUMENT", "SIGNED_AGREEMENT", "ADMINISTRATIVE_OTHER"] as const;
-const CLINICAL_CATEGORIES = new Set(["RADIOGRAPH", "PRESCRIPTION", "CLINICAL_PHOTO"]);
+const CATEGORIES = ["RADIOGRAPH", "DIAGNOSTIC_IMAGE", "PRESCRIPTION", "CLINICAL_PHOTO", "PATIENT_DOCUMENT", "SIGNED_AGREEMENT", "ADMINISTRATIVE_OTHER"] as const;
+const CLINICAL_CATEGORIES = new Set(["RADIOGRAPH", "DIAGNOSTIC_IMAGE", "PRESCRIPTION", "CLINICAL_PHOTO"]);
 const MIME_EXTENSIONS: Record<string, string[]> = { "image/jpeg": [".jpg", ".jpeg"], "image/png": [".png"], "application/pdf": [".pdf"] };
 type Category = typeof CATEGORIES[number];
 type Row = Record<string, any>;
@@ -62,6 +62,26 @@ export class DocumentService {
     await this.assertPatientBranchAccess(context, patientId);
     const rows = await this.repository.agreementVersionOptions(context.clinic.id, patientId);
     return rows.filter((row) => context.branches.some((branch) => branch.id === row.branch_id)).map((row) => ({ agreementId: row.agreement_id, agreementNumber: row.agreement_number, branchId: row.branch_id, versionId: row.version_id, version: Number(row.version), status: row.status, createdAt: row.created_at }));
+  }
+
+  async linkOptions(context: AuthContext, patientValue: string) {
+    this.requireAnyUploadCapability(context);
+    const patientId = this.uuid(patientValue, "patientId");
+    if (!(await this.repository.patient(context.clinic.id, patientId))) throw this.notFound("PATIENT_NOT_FOUND");
+    await this.assertPatientBranchAccess(context, patientId);
+    const branchIds = context.branches.map((branch) => branch.id);
+    const clinicalLinksAllowed = context.permissions.includes("patient_documents.upload_clinical")
+      && context.permissions.includes("patients.view_clinical")
+      && (context.roles.includes("OWNER") || await this.repository.doctorCanAccessPatient(context.clinic.id, context.user.id, patientId, branchIds));
+    if (!clinicalLinksAllowed) return { visits: [], orthodonticCases: [] };
+    const [visits, cases] = await Promise.all([
+      this.repository.linkableVisits(context.clinic.id, patientId, branchIds),
+      this.repository.linkableCases(context.clinic.id, patientId, branchIds),
+    ]);
+    return {
+      visits: visits.map((row) => ({ id: row.id, branchId: row.branch_id, startedAt: row.started_at, status: row.status })),
+      orthodonticCases: cases.map((row) => ({ id: row.id, branchId: row.origin_branch_id, clinicalStage: row.clinical_stage, status: row.status })),
+    };
   }
 
   async upload(context: AuthContext, patientValue: string, metadataInput: UploadMetadata, bytes: Buffer) {

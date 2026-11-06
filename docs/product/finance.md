@@ -8,8 +8,10 @@
 
 `Service Catalog != Treatment Plan != Performed Service != Charge != Payment != Payment Allocation != Expense != Cash Movement != Refund != Financial Adjustment`.
 
-- Appointment وTreatment Plan وService reference price لا ينشئوا مديونية.
-- Finalized performed service ينشئ immutable Charge snapshot بالسعر الفعلي وقت إنهاء الزيارة.
+- Appointment وTreatment Plan وService reference price و`PLANNED/IN_PROGRESS` service lines لا ينشئوا مديونية.
+- إنهاء Visit يحفظ التنفيذ الإكلينيكي فقط. كل standalone service line بحالة `COMPLETED` تظل ظاهرة للاستقبال حتى تفعيلها من workflow مالي مصرح، وعندها فقط ينشأ immutable Charge واحد مربوط بهوية السطر وبسعر Catalog معتمد أو Owner exception مدقق.
+- `treatment_plan_items.estimated_cost` التاريخي ليس سعرًا ماليًا معتمدًا ولا يجيز Reception activation. السعر يأتي من `APPROVED_DEFAULT` الحالي أو من Owner exception صريح بمبلغ وسبب محفوظين داخل نفس Transaction والـaudit؛ ولا يعاد تفسير Billing Units أو Charges التاريخية.
+- إعادة المحاولة أو التوازي لا ينشئان Charge مكررًا؛ التغطية داخل اتفاق تقويم نشط تمنع Charge مستقلًا.
 - Checkout إجراء Journey مستقل، ولا يشترط سداد الرصيد بالكامل.
 - Patient balance projection مشتق من Charges وFinancial Adjustments وposted Payments وRefunds؛ لا توجد running-balance rows قابلة للتعديل.
 

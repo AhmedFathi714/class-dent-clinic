@@ -23,18 +23,11 @@ export interface ServiceLineInput {
   serviceId: string;
   treatmentPlanItemId: string | null;
   executionOutcome: "PARTIAL" | "COMPLETE" | null;
-  actualCharge: string;
+  clinicalStatus: "PLANNED" | "IN_PROGRESS" | "COMPLETED";
+  quantity: number;
   toothNumbers: number[];
   surfaces: string[];
   note: string | null;
-  zeroChargeReason: string | null;
-  restoration: null | {
-    mode: "SINGLE_CROWN" | "BRIDGE";
-    materialCode: string;
-    priceVersionId: string;
-    prostheticUnitCount: number;
-    authorizedUnitPrice: string;
-  };
 }
 export interface VisitDraftInput {
   followUpPlanItemId?: string | null;

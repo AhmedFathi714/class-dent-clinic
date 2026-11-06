@@ -18,6 +18,39 @@ describe("DocumentService production upload safety", () => {
     await expect(service.upload(context, "not-a-patient-id", { category: "PATIENT_DOCUMENT" } as never, Buffer.from("synthetic"))).rejects.toMatchObject({ statusCode: 503, code: "DOCUMENT_UPLOAD_NOT_CONFIGURED" });
   });
 
+  it("does not disclose clinical Visit or orthodontic case links to administrative-only uploaders", async () => {
+    const patientId = randomUUID(), branchId = randomUUID();
+    const repository = {
+      patient: vi.fn().mockResolvedValue({ id: patientId }),
+      patientHasBranchRelationship: vi.fn().mockResolvedValue(true),
+      linkableVisits: vi.fn(),
+      linkableCases: vi.fn(),
+    };
+    const dependency = {} as never;
+    const service = new DocumentService(repository as never, dependency, dependency, dependency, dependency, dependency);
+    const context = { user: { id: randomUUID() }, clinic: { id: randomUUID(), name: "Synthetic" }, branches: [{ id: branchId, name: "Synthetic Branch" }], roles: ["RECEPTION"], permissions: ["patient_documents.upload_administrative"] } as unknown as AuthContext;
+
+    await expect(service.linkOptions(context, patientId)).resolves.toEqual({ visits: [], orthodonticCases: [] });
+    expect(repository.linkableVisits).not.toHaveBeenCalled();
+    expect(repository.linkableCases).not.toHaveBeenCalled();
+  });
+
+  it("returns only branch-scoped link options to an authorized clinical Owner", async () => {
+    const patientId = randomUUID(), branchId = randomUUID(), visitId = randomUUID(), caseId = randomUUID();
+    const repository = {
+      patient: vi.fn().mockResolvedValue({ id: patientId }),
+      patientHasBranchRelationship: vi.fn().mockResolvedValue(true),
+      linkableVisits: vi.fn().mockResolvedValue([{ id: visitId, branch_id: branchId, started_at: new Date("2026-11-06T10:00:00Z"), status: "COMPLETED" }]),
+      linkableCases: vi.fn().mockResolvedValue([{ id: caseId, origin_branch_id: branchId, clinical_stage: "ALIGNMENT", status: "ACTIVE" }]),
+    };
+    const dependency = {} as never;
+    const service = new DocumentService(repository as never, dependency, dependency, dependency, dependency, dependency);
+    const context = { user: { id: randomUUID() }, clinic: { id: randomUUID(), name: "Synthetic" }, branches: [{ id: branchId, name: "Synthetic Branch" }], roles: ["OWNER"], permissions: ["patient_documents.upload_clinical", "patients.view_clinical"] } as unknown as AuthContext;
+
+    await expect(service.linkOptions(context, patientId)).resolves.toMatchObject({ visits: [{ id: visitId, branchId }], orthodonticCases: [{ id: caseId, branchId }] });
+    expect(repository.linkableVisits).toHaveBeenCalledWith(context.clinic.id, patientId, [branchId]);
+  });
+
   it.each([
     {
       type: "ORTHODONTIC_NOTEBOOK" as const,

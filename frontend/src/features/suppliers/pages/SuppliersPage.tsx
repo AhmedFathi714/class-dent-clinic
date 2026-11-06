@@ -5,6 +5,8 @@ import { Button } from '../../../shared/components/ui/Button'
 import { Card } from '../../../shared/components/ui/Card'
 import { Dialog as SharedDialog } from '../../../shared/components/ui/Dialog'
 import { showSuccess } from '../../../shared/lib/notifications'
+import { FinancialRecoveryApiError, financialRecoveryApi, type FinancialRecoveryEnvelope } from '../../../shared/api/financialRecoveryApi'
+import { financialRecoveryEnvelopeIds, rememberFinancialRecoveryEnvelope, removeFinancialRecoveryEnvelope } from '../../../shared/model/financialRecoveryLocator'
 import { useAuth } from '../../auth/hooks/useAuth'
 import { inventoryApi } from '../../inventory/api/inventoryApi'
 import {
@@ -18,17 +20,10 @@ import {
   createSupplierPaymentCorrectionDraft,
   hasMaterialSupplierPaymentCorrection,
   supplierPaymentAmountsEqual,
-  loadPendingSupplierPayment,
-  loadPendingSupplierAction,
-  removePendingSupplierAction,
-  removePendingSupplierPayment,
-  savePendingSupplierAction,
-  savePendingSupplierPayment,
   type PendingSupplierAction,
   type PendingSupplierPayment,
   type SupplierActionKind,
   type SupplierPaymentMethod,
-  type SupplierPaymentScope,
 } from '../model/supplierFinancialCommand'
 
 const today = () => new Date().toLocaleDateString('en-CA', { timeZone: 'Africa/Cairo' })
@@ -182,14 +177,15 @@ function InvoiceDialog({ supplier, branchId, close, saved }: { supplier: Supplie
 }
 
 function PaymentDialog({ supplier, branchId, ledger, close, saved }: { supplier: Supplier; branchId: string; ledger?: SupplierLedger; close: () => void; saved: () => Promise<void> }) {
-  const { accessToken, currentUser } = useAuth()
-  const scope = useMemo<SupplierPaymentScope>(() => ({ userId: currentUser!.id, clinicId: currentUser!.clinic.id, supplierId: supplier.id, branchId }), [branchId, currentUser, supplier.id])
+  const { accessToken, authorizationScopeKey } = useAuth()
+  const client = useQueryClient()
   const [amount, setAmount] = useState('')
   const [reference, setReference] = useState('')
   const [date, setDate] = useState(today())
   const [method, setMethod] = useState<SupplierPaymentMethod>('BANK_TRANSFER')
   const [allocationAmounts, setAllocationAmounts] = useState<Record<string, string>>({})
-  const [pending, setPending] = useState<PendingSupplierPayment | null>(() => loadPendingSupplierPayment(window.sessionStorage, scope))
+  const [pending, setPending] = useState<FinancialRecoveryEnvelope | null>(null)
+  const [recoveryServerConfirmed, setRecoveryServerConfirmed] = useState(false)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
   const invoices = ledger?.invoices.filter((invoice) => invoice.branchId === branchId && invoice.recordOrigin === 'ERP_V1' && Number(invoice.outstandingAmount) > 0) ?? []
@@ -201,6 +197,20 @@ function PaymentDialog({ supplier, branchId, ledger, close, saved }: { supplier:
     Number(payment.amount) === Number(amount),
   ))
   const [duplicateRiskAcknowledged, setDuplicateRiskAcknowledged] = useState(false)
+  const recoveries = useQuery({
+    queryKey: ['financial-recovery-envelopes', authorizationScopeKey],
+    queryFn: () => financialRecoveryApi.restore(accessToken!, financialRecoveryEnvelopeIds(window.sessionStorage)),
+    enabled: Boolean(accessToken),
+  })
+  useEffect(() => {
+    const recovery = recoveries.data?.find((envelope) => envelope.resourceType === 'SUPPLIER'
+      && envelope.resourceId === supplier.id
+      && envelope.branchId === branchId
+      && envelope.operationType === 'SUPPLIER_PAYMENT'
+      && (envelope.status === 'OPEN' || financialRecoveryEnvelopeIds(window.sessionStorage).includes(envelope.id))) ?? null
+    setPending(recovery)
+    if (recovery) setRecoveryServerConfirmed(true)
+  }, [branchId, recoveries.data, supplier.id])
   useEffect(() => { setDuplicateRiskAcknowledged(false) }, [amount, date, method, reference])
 
   function command(): PendingSupplierPayment {
@@ -219,20 +229,37 @@ function PaymentDialog({ supplier, branchId, ledger, close, saved }: { supplier:
     }
   }
 
+  async function clearPending(envelopeId: string) {
+    removeFinancialRecoveryEnvelope(window.sessionStorage, envelopeId)
+    setPending(null)
+    await client.invalidateQueries({ queryKey: ['financial-recovery-envelopes'] })
+  }
+
   async function submitPending(value: PendingSupplierPayment) {
     setBusy(true); setError('')
-    savePendingSupplierPayment(window.sessionStorage, scope, value); setPending(value)
+    const recoveryId = crypto.randomUUID()
+    let envelope: FinancialRecoveryEnvelope | null = null
+    rememberFinancialRecoveryEnvelope(window.sessionStorage, recoveryId)
+    setRecoveryServerConfirmed(false)
+    setPending({ id: recoveryId, resourceType: 'SUPPLIER', resourceId: supplier.id, branchId, operationType: 'SUPPLIER_PAYMENT', context: {}, summary: {}, status: 'OPEN', createdAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 86_400_000).toISOString(), expired: false })
     try {
-      await supplierApi.payment(accessToken!, supplier.id, value.command)
-      removePendingSupplierPayment(window.sessionStorage, scope); setPending(null)
+      envelope = await financialRecoveryApi.create(accessToken!, { recoveryId, resourceType: 'SUPPLIER', resourceId: supplier.id, operationType: 'SUPPLIER_PAYMENT', command: value.command })
+      if (envelope.id !== recoveryId) {
+        removeFinancialRecoveryEnvelope(window.sessionStorage, recoveryId)
+        rememberFinancialRecoveryEnvelope(window.sessionStorage, envelope.id)
+      }
+      setRecoveryServerConfirmed(true); setPending(envelope)
+      await financialRecoveryApi.execute(accessToken!, envelope.id)
+      await clearPending(envelope.id)
       await saved(); await showSuccess('تم تسجيل دفعة المورد'); close()
     } catch (cause) {
-      if (cause instanceof SupplierApiError && cause.status < 500) {
-        removePendingSupplierPayment(window.sessionStorage, scope); setPending(null)
+      if ((cause instanceof FinancialRecoveryApiError || cause instanceof SupplierApiError) && cause.status < 500) {
+        await clearPending(recoveryId)
         setError(cause.code === 'SUPPLIER_PAYMENT_DUPLICATE_REVIEW_REQUIRED'
           ? 'في دفعة مشابهة مسجلة. راجع المرجع وفعّل تأكيد المراجعة قبل المحاولة.'
           : cause.message)
       } else {
+        if (!envelope) await client.invalidateQueries({ queryKey: ['financial-recovery-envelopes'] }).catch(() => undefined)
         setError('نتيجة العملية غير مؤكدة. لا تسجل دفعة جديدة؛ استخدم «التحقق من العملية».')
       }
     } finally { setBusy(false) }
@@ -242,20 +269,33 @@ function PaymentDialog({ supplier, branchId, ledger, close, saved }: { supplier:
     if (!pending) return
     setBusy(true); setError('')
     try {
-      const outcome = await supplierApi.verifyPayment(accessToken!, supplier.id, pending.command.idempotencyKey)
-      if (outcome.status === 'COMMITTED') {
-        removePendingSupplierPayment(window.sessionStorage, scope); setPending(null)
+      const verified = await financialRecoveryApi.verify(accessToken!, pending.id)
+      if ((verified.outcome as { status?: string }).status === 'COMMITTED') {
+        await clearPending(pending.id)
         await saved(); await showSuccess('تم العثور على الدفعة المسجلة'); close()
       } else setError('العملية لم تظهر كعملية مسجلة. أعد إرسال نفس العملية فقط، بنفس رقمها الحالي.')
     } catch { setError('تعذر التحقق الآن. لا تنشئ دفعة جديدة.') } finally { setBusy(false) }
   }
 
+  async function retry() {
+    if (!pending) return
+    setBusy(true); setError('')
+    try {
+      await financialRecoveryApi.execute(accessToken!, pending.id)
+      await clearPending(pending.id)
+      await saved(); await showSuccess('تم تسجيل دفعة المورد'); close()
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'تعذر إعادة إرسال نفس العملية.')
+    } finally { setBusy(false) }
+  }
+
   return <Modal title={`دفعة · ${supplier.name}`} close={close}>
     {pending ? <div className="space-y-3 rounded-xl border border-amber-300 bg-amber-50 p-4 text-sm">
       <div className="flex items-center gap-2 font-bold text-amber-900"><AlertTriangle className="size-5" />عملية غير مؤكدة</div>
-      <p>المبلغ {money(pending.command.amount)} · {methodLabel[pending.command.method]} · {pending.command.paymentDate}</p>
-      <p className="text-xs text-amber-900">ما تعملش دفعة جديدة. تحقق أولًا، أو أعد إرسال نفس العملية بنفس الهوية.</p>
-      <div className="flex flex-wrap gap-2"><Button size="sm" disabled={busy} icon={<RefreshCw className="size-4" />} onClick={verify}>التحقق من العملية</Button><Button size="sm" variant="secondary" disabled={busy} onClick={() => submitPending(pending)}>إعادة إرسال نفس العملية</Button></div>
+      <p>المبلغ {money(String(pending.summary.amount ?? '0.00'))} · {methodLabel[String(pending.summary.method) as SupplierPaymentMethod] ?? 'وسيلة مسجلة'} · {String(pending.summary.date ?? '—')}</p>
+      <p className="text-xs text-amber-900">{recoveryServerConfirmed ? 'المحاولة الأصلية محفوظة على السيرفر. تحقق أولًا، أو أعد إرسال نفس العملية بنفس الهوية.' : 'الاتصال انقطع قبل تأكيد الحفظ. احتفظنا برقم استرجاع غير حساس فقط؛ تحقق بعد رجوع الاتصال.'}</p>
+      {pending.expired && <p className="text-xs font-bold text-amber-900">انتهت مدة إعادة التنفيذ؛ التحقق فقط متاح.</p>}
+      <div className="flex flex-wrap gap-2"><Button size="sm" disabled={busy} icon={<RefreshCw className="size-4" />} onClick={verify}>التحقق من العملية</Button><Button size="sm" variant="secondary" disabled={busy || !recoveryServerConfirmed || pending.expired} onClick={retry}>إعادة إرسال نفس العملية</Button></div>
       {error && <p className="text-danger">{error}</p>}
     </div> : <form onSubmit={(event) => { event.preventDefault(); void submitPending(command()) }} className="space-y-4">
       <Notice>{method === 'CASH' ? 'الدفع النقدي سيخصم كامل المبلغ مرة واحدة من كاش يوم الدفع.' : 'الدفع الإلكتروني يُسجل على المورد ولا يغيّر الكاش الفعلي.'}</Notice>
@@ -272,7 +312,8 @@ function PaymentDialog({ supplier, branchId, ledger, close, saved }: { supplier:
 }
 
 function PaymentActionDialog({ supplier, suppliers, action, ledger, close, saved }: { supplier: Supplier; suppliers: Supplier[]; action: PaymentAction; ledger?: SupplierLedger; close: () => void; saved: () => Promise<void> }) {
-  const { accessToken, currentUser } = useAuth()
+  const { accessToken, authorizationScopeKey } = useAuth()
+  const client = useQueryClient()
   const correctionDraft = createSupplierPaymentCorrectionDraft({
     supplierId: action.payment.supplierId,
     branchId: action.payment.branchId ?? '',
@@ -296,8 +337,13 @@ function PaymentActionDialog({ supplier, suppliers, action, ledger, close, saved
   const invoices = ledger?.invoices.filter((invoice) => invoice.branchId === action.payment.branchId && invoice.recordOrigin === 'ERP_V1' && Number(invoice.outstandingAmount) > 0) ?? []
   const kind: SupplierActionKind = action.mode === 'allocate' ? 'SUPPLIER_ALLOCATION' : action.mode === 'reverse' ? 'SUPPLIER_ALLOCATION_REVERSAL' : action.mode === 'correct' ? 'SUPPLIER_PAYMENT_CORRECTION' : 'SUPPLIER_REFUND'
   const allocationId = action.mode === 'reverse' ? action.allocation.id : null
-  const scope = useMemo<SupplierPaymentScope>(() => ({ userId: currentUser!.id, clinicId: currentUser!.clinic.id, supplierId: supplier.id, branchId: action.payment.branchId! }), [action.payment.branchId, currentUser, supplier.id])
-  const [pending, setPending] = useState<PendingSupplierAction | null>(() => loadPendingSupplierAction(window.sessionStorage, scope, kind, action.payment.id, allocationId))
+  const [pending, setPending] = useState<FinancialRecoveryEnvelope | null>(null)
+  const [recoveryServerConfirmed, setRecoveryServerConfirmed] = useState(false)
+  const recoveries = useQuery({
+    queryKey: ['financial-recovery-envelopes', authorizationScopeKey],
+    queryFn: () => financialRecoveryApi.restore(accessToken!, financialRecoveryEnvelopeIds(window.sessionStorage)),
+    enabled: Boolean(accessToken),
+  })
   const title = action.mode === 'allocate' ? 'ربط دفعة بفواتير' : action.mode === 'reverse' ? 'فك ربط خاطئ' : action.mode === 'correct' ? 'تصحيح دفعة مسجلة' : 'تسجيل مبلغ رجع من المورد'
   const replacementFields = { supplierId: targetSupplierId, branchId: action.payment.branchId ?? '', amount, method, paymentDate: date, externalReference }
   const hasMaterialChange = action.mode !== 'correct' || hasMaterialSupplierPaymentCorrection(correctionDraft, replacementFields)
@@ -311,6 +357,17 @@ function PaymentActionDialog({ supplier, suppliers, action, ledger, close, saved
     && supplierPaymentAmountsEqual(payment.amount, amount),
   )))
   useEffect(() => { setDuplicateRiskAcknowledged(false); setServerDuplicateRisk(false) }, [targetSupplierId, amount, date, method])
+  useEffect(() => {
+    const recovery = recoveries.data?.find((envelope) => envelope.resourceType === 'SUPPLIER'
+      && envelope.resourceId === supplier.id
+      && envelope.branchId === action.payment.branchId
+      && envelope.operationType === kind
+      && envelope.context.paymentId === action.payment.id
+      && (envelope.context.allocationId ?? null) === allocationId
+      && (envelope.status === 'OPEN' || financialRecoveryEnvelopeIds(window.sessionStorage).includes(envelope.id))) ?? null
+    setPending(recovery)
+    if (recovery) setRecoveryServerConfirmed(true)
+  }, [action.payment.branchId, action.payment.id, allocationId, kind, recoveries.data, supplier.id])
 
   function command(): PendingSupplierAction {
     const idempotencyKey = actionKey
@@ -324,24 +381,47 @@ function PaymentActionDialog({ supplier, suppliers, action, ledger, close, saved
     return { createdAt: new Date().toISOString(), kind, paymentId: action.payment.id, allocationId, command: payload }
   }
 
+  async function clearPending(envelopeId: string) {
+    removeFinancialRecoveryEnvelope(window.sessionStorage, envelopeId)
+    setPending(null)
+    await client.invalidateQueries({ queryKey: ['financial-recovery-envelopes'] })
+  }
+
   async function submit(value: PendingSupplierAction) {
     setBusy(true); setError('')
-    savePendingSupplierAction(window.sessionStorage, scope, value); setPending(value)
+    const recoveryId = crypto.randomUUID()
+    let envelope: FinancialRecoveryEnvelope | null = null
+    rememberFinancialRecoveryEnvelope(window.sessionStorage, recoveryId)
+    setRecoveryServerConfirmed(false)
+    setPending({ id: recoveryId, resourceType: 'SUPPLIER', resourceId: supplier.id, branchId: action.payment.branchId ?? '', operationType: value.kind, context: { paymentId: value.paymentId, ...(value.allocationId ? { allocationId: value.allocationId } : {}) }, summary: {}, status: 'OPEN', createdAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 86_400_000).toISOString(), expired: false })
     try {
-      if (action.mode === 'allocate') await supplierApi.allocatePayment(accessToken!, supplier.id, action.payment.id, value.command)
-      if (action.mode === 'reverse') await supplierApi.reverseAllocation(accessToken!, supplier.id, action.payment.id, action.allocation.id, value.command)
-      if (action.mode === 'correct') await supplierApi.correctPayment(accessToken!, supplier.id, action.payment.id, value.command)
-      if (action.mode === 'refund') await supplierApi.refundPayment(accessToken!, supplier.id, action.payment.id, value.command)
-      removePendingSupplierAction(window.sessionStorage, scope, value); setPending(null)
+      envelope = await financialRecoveryApi.create(accessToken!, {
+        recoveryId,
+        resourceType: 'SUPPLIER',
+        resourceId: supplier.id,
+        operationType: value.kind,
+        context: { paymentId: value.paymentId, ...(value.allocationId ? { allocationId: value.allocationId } : {}) },
+        command: value.command,
+      })
+      if (envelope.id !== recoveryId) {
+        removeFinancialRecoveryEnvelope(window.sessionStorage, recoveryId)
+        rememberFinancialRecoveryEnvelope(window.sessionStorage, envelope.id)
+      }
+      setRecoveryServerConfirmed(true); setPending(envelope)
+      await financialRecoveryApi.execute(accessToken!, envelope.id)
+      await clearPending(envelope.id)
       await saved(); await showSuccess(action.mode === 'refund' ? 'تم تسجيل المبلغ المرتجع' : 'تم تسجيل التصحيح بدون حذف التاريخ'); close()
     } catch (cause) {
-      if (cause instanceof SupplierApiError && cause.status < 500) {
-        removePendingSupplierAction(window.sessionStorage, scope, value); setPending(null)
+      if ((cause instanceof FinancialRecoveryApiError || cause instanceof SupplierApiError) && cause.status < 500) {
+        await clearPending(recoveryId)
         if (cause.code === 'SUPPLIER_PAYMENT_DUPLICATE_REVIEW_REQUIRED') { setServerDuplicateRisk(true); setError('توجد دفعة نشطة بنفس المورد والفرع والمبلغ والطريقة والتاريخ. راجعها ثم فعّل إقرار التكرار لو التصحيح مقصود.') }
         else if (cause.code === 'SUPPLIER_PAYMENT_CORRECTION_NO_CHANGE') setError('لم يتغير أي بيان مالي مؤثر. عدّل بيانًا واحدًا على الأقل قبل الحفظ.')
         else if (cause.code === 'CASH_DAY_CLOSED' || cause.code === 'CASH_DAY_NOT_OPEN') setError('لا يمكن تصحيح دفعة نقدية على يوم مالي مغلق أو غير مفتوح.')
         else setError(cause.message)
-      } else setError('نتيجة العملية غير مؤكدة. لا تنشئ عملية جديدة؛ تحقق أو أعد إرسال نفس العملية.')
+      } else {
+        if (!envelope) await client.invalidateQueries({ queryKey: ['financial-recovery-envelopes'] }).catch(() => undefined)
+        setError('نتيجة العملية غير مؤكدة. لا تنشئ عملية جديدة؛ تحقق بعد رجوع الاتصال.')
+      }
     } finally { setBusy(false) }
   }
 
@@ -349,19 +429,32 @@ function PaymentActionDialog({ supplier, suppliers, action, ledger, close, saved
     if (!pending) return
     setBusy(true); setError('')
     try {
-      const outcome = await supplierApi.verifyCommand(accessToken!, supplier.id, pending.kind, pending.command.idempotencyKey)
-      if (outcome.status === 'COMMITTED') {
-        removePendingSupplierAction(window.sessionStorage, scope, pending); setPending(null)
+      const verified = await financialRecoveryApi.verify(accessToken!, pending.id)
+      if ((verified.outcome as { status?: string }).status === 'COMMITTED') {
+        await clearPending(pending.id)
         await saved(); await showSuccess('تم العثور على العملية المسجلة'); close()
       } else setError('العملية لم تظهر كعملية مسجلة. أعد إرسال نفس العملية فقط، بنفس رقمها الحالي.')
     } catch { setError('تعذر التحقق الآن. لا تنشئ عملية جديدة.') } finally { setBusy(false) }
   }
 
+  async function retry() {
+    if (!pending) return
+    setBusy(true); setError('')
+    try {
+      await financialRecoveryApi.execute(accessToken!, pending.id)
+      await clearPending(pending.id)
+      await saved(); await showSuccess(action.mode === 'refund' ? 'تم تسجيل المبلغ المرتجع' : 'تم تسجيل التصحيح بدون حذف التاريخ'); close()
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'تعذر إعادة إرسال نفس العملية.')
+    } finally { setBusy(false) }
+  }
+
   return <Modal title={title} close={close}>
     {pending ? <div className="space-y-3 rounded-xl border border-amber-300 bg-amber-50 p-4 text-sm">
       <div className="flex items-center gap-2 font-bold text-amber-900"><AlertTriangle className="size-5" />عملية غير مؤكدة</div>
-      <p>لا تنشئ أمرًا جديدًا. تحقق أولًا، أو أعد إرسال نفس الأمر بنفس الهوية.</p>
-      <div className="flex flex-wrap gap-2"><Button size="sm" disabled={busy} icon={<RefreshCw className="size-4" />} onClick={verify}>التحقق من العملية</Button><Button size="sm" variant="secondary" disabled={busy} onClick={() => submit(pending)}>إعادة إرسال نفس العملية</Button></div>
+      <p>{recoveryServerConfirmed ? 'المحاولة الأصلية محفوظة على السيرفر. تحقق أولًا، أو أعد إرسال نفس الأمر بنفس الهوية.' : 'الاتصال انقطع قبل تأكيد الحفظ. احتفظنا برقم استرجاع غير حساس فقط؛ تحقق بعد رجوع الاتصال.'}</p>
+      {pending.expired && <p className="text-xs font-bold text-amber-900">انتهت مدة إعادة التنفيذ؛ التحقق فقط متاح.</p>}
+      <div className="flex flex-wrap gap-2"><Button size="sm" disabled={busy} icon={<RefreshCw className="size-4" />} onClick={verify}>التحقق من العملية</Button><Button size="sm" variant="secondary" disabled={busy || !recoveryServerConfirmed || pending.expired} onClick={retry}>إعادة إرسال نفس العملية</Button></div>
       {error && <p className="text-danger">{error}</p>}
     </div> : <form onSubmit={(event) => { event.preventDefault(); void submit(command()) }} className="space-y-3">
       {action.mode === 'allocate' && <><Notice>الربط لا يخرج فلوس جديدة؛ هو يوزع جزءًا من دفعة مسجلة بالفعل.</Notice>{invoices.map((invoice) => <Field key={invoice.id} label={`${invoice.invoiceNumber} — متبقي ${money(invoice.outstandingAmount)}`} type="number" value={allocationAmounts[invoice.id] ?? ''} set={(value) => setAllocationAmounts((current) => ({ ...current, [invoice.id]: value }))} />)}</>}

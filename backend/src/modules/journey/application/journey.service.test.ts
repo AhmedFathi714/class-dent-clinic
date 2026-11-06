@@ -104,6 +104,49 @@ function contextWith(permissions: string[], roles: AuthContext["roles"] = ["OWNE
 }
 
 describe("JourneyService clinic operations rules", () => {
+  it("keeps the Doctor patient timeline newest-first without exposing financial events or amounts", async () => {
+    const context = contextWith(["patients.view", "visits.view", "patients.view_clinical"], ["DOCTOR"]);
+    const patientId = randomUUID();
+    const repository: any = {
+      doctorCanAccessPatient: vi.fn().mockResolvedValue(true),
+      patientHasBranchRelationship: vi.fn().mockResolvedValue(true),
+      patientJourney: vi.fn().mockResolvedValue({
+        appointments: [],
+        visits: [
+          {
+            id: randomUUID(), patientId, doctorId: randomUUID(), doctorName: "Synthetic Doctor",
+            startedAt: "2026-10-12T08:00:00.000Z", endedAt: "2026-10-12T08:30:00.000Z",
+            serviceLines: [{ id: randomUUID(), serviceName: "Synthetic service", actualCharge: "900.00", referencePrice: "1000.00" }],
+            treatmentPlan: null,
+          },
+          {
+            id: randomUUID(), patientId, doctorId: randomUUID(), doctorName: "Synthetic Doctor",
+            startedAt: "2026-10-13T08:00:00.000Z", endedAt: "2026-10-13T08:30:00.000Z",
+            serviceLines: [{ id: randomUUID(), serviceName: "Later synthetic service", actualCharge: "500.00" }],
+            treatmentPlan: null,
+          },
+        ],
+        treatmentPlans: [],
+        appointmentEvents: [],
+        payments: [{ id: randomUUID(), amount: "1400.00", occurred_at: "2026-10-13T09:00:00.000Z" }],
+        followUps: [], contactAttempts: [], appointmentDispositions: [],
+        bookingContext: { classification: "RETURNING", lastCompletedVisit: null, activeFollowUp: null },
+      }),
+    };
+    const service = new JourneyService(repository as never, {} as never);
+
+    const result: any = await service.patientJourney(context, patientId);
+
+    expect(result.timeline.map((event: any) => event.occurredAt)).toEqual([
+      "2026-10-13T08:30:00.000Z",
+      "2026-10-12T08:30:00.000Z",
+    ]);
+    expect(result.timeline.every((event: any) => event.type !== "PAYMENT")).toBe(true);
+    expect(JSON.stringify(result)).not.toContain("actualCharge");
+    expect(JSON.stringify(result)).not.toContain("referencePrice");
+    expect(JSON.stringify(result)).not.toContain("1400.00");
+  });
+
   it("omits patient contact data from an assigned Doctor appointment worklist", async () => {
     const context = contextWith(["visits.view"], ["DOCTOR"]);
     const doctorId = randomUUID();
@@ -157,6 +200,72 @@ describe("JourneyService clinic operations rules", () => {
     ]) expect(result.items[0]).not.toHaveProperty(field);
   });
 
+  it("removes monetary appointment and Visit fields from every Doctor projection", async () => {
+    const context = contextWith(["visits.view", "patients.view_clinical"], ["DOCTOR"]);
+    const doctorId = randomUUID();
+    const appointmentId = randomUUID();
+    const repository: any = {
+      doctorContext: vi.fn().mockResolvedValue({ user_id: context.user.id }),
+      visitByAppointment: vi.fn().mockResolvedValue({
+        id: randomUUID(), appointmentId, patientId: randomUUID(), doctorId,
+        branchId: context.branches[0].id, status: "DRAFT", version: 2,
+        initialExamination: { feeAmount: "150.00", paid: "150.00", remaining: "0.00" },
+        paymentNotes: "Private cashier note",
+        serviceLines: [{
+          id: randomUUID(), serviceId: randomUUID(), serviceName: "Synthetic service",
+          actualCharge: "900.00", referencePrice: "1000.00", priceSource: "MANUAL",
+          toothNumbers: [16], surfaces: ["OCCLUSAL"], note: "Clinical note",
+          restoration: { mode: "SINGLE_CROWN", materialCode: "SYNTHETIC", prostheticUnitCount: 1, referenceUnitPrice: "700.00", authorizedUnitPrice: "900.00", acceptanceContext: { reason: "private" } },
+        }],
+        treatmentPlan: { id: randomUUID(), version: 1, items: [{
+          id: randomUUID(), description: "Synthetic plan item", estimatedCost: "2500.00",
+          billingUnit: { agreedTotal: "2500.00", terms: [{ amount: "1000.00" }] },
+        }] },
+      }),
+    };
+    const service = new JourneyService(repository as never, {} as never);
+
+    const visit: any = await service.getVisit(context, appointmentId);
+
+    expect(visit).not.toHaveProperty("initialExamination");
+    expect(visit).not.toHaveProperty("paymentNotes");
+    expect(visit.serviceLines[0]).toMatchObject({ serviceName: "Synthetic service", toothNumbers: [16], note: "Clinical note" });
+    for (const field of ["actualCharge", "referencePrice", "priceSource"])
+      expect(visit.serviceLines[0]).not.toHaveProperty(field);
+    expect(visit.serviceLines[0].restoration).toEqual({ mode: "SINGLE_CROWN", materialCode: "SYNTHETIC", prostheticUnitCount: 1 });
+    expect(visit.serviceLines[0].restoration).not.toHaveProperty("referenceUnitPrice");
+    expect(visit.serviceLines[0].restoration).not.toHaveProperty("authorizedUnitPrice");
+    expect(visit.treatmentPlan.items[0]).not.toHaveProperty("estimatedCost");
+    expect(visit.treatmentPlan.items[0]).not.toHaveProperty("billingUnit");
+  });
+
+  it("rejects monetary fields in an authenticated Doctor Visit draft before persistence", async () => {
+    const context = contextWith(["visits.edit", "treatment_plans.manage"], ["DOCTOR"]);
+    const visitId = randomUUID();
+    const repository: any = {
+      transaction: async (work: (repo: typeof repository) => Promise<unknown>) => work(repository),
+      lockAuthorizedDoctorVisitMutation: vi.fn().mockResolvedValue({ id: visitId, patient_id: randomUUID(), doctor_id: randomUUID(), status: "DRAFT" }),
+      saveVisitDraft: vi.fn(),
+    };
+    const service = new JourneyService(repository as never, {} as never);
+
+    await expect(service.saveVisit(context, visitId, {
+      expectedVersion: 1,
+      serviceLines: [{ serviceId: randomUUID(), clinicalStatus: "COMPLETED", actualCharge: "900.00" }],
+    })).rejects.toMatchObject({ code: "JOURNEY_INVALID_INPUT" });
+    await expect(service.saveVisit(context, visitId, {
+      expectedVersion: 1,
+      paymentNotes: "Cashier-only note",
+      serviceLines: [],
+    })).rejects.toMatchObject({ code: "JOURNEY_INVALID_INPUT" });
+    await expect(service.saveVisit(context, visitId, {
+      expectedVersion: 1,
+      serviceLines: [],
+      treatmentPlan: { expectedVersion: null, items: [{ description: "Synthetic proposal", approvalStatus: "APPROVED" }] },
+    })).rejects.toMatchObject({ code: "JOURNEY_INVALID_INPUT" });
+    expect(repository.saveVisitDraft).not.toHaveBeenCalled();
+  });
+
   it("omits patient contact data from the Doctor orthodontic case directory", async () => {
     const context = contextWith(["visits.view"], ["DOCTOR"]);
     const doctorId = randomUUID();
@@ -201,6 +310,49 @@ describe("JourneyService clinic operations rules", () => {
     expect(result.items[0].confirmationLeadHours).toBe(24);
     expect(result.items[0]).not.toHaveProperty("quotedAmount");
     expect(result.items[0]).not.toHaveProperty("quotedAt");
+  });
+
+  it("limits Reception appointment operations to the current Cairo business date", async () => {
+    const reception = contextWith(["appointments.view"], ["RECEPTION"]);
+    const repository: any = {
+      clinicTimezone: vi.fn().mockResolvedValue("Africa/Cairo"),
+      confirmationLeadHours: vi.fn().mockResolvedValue(24),
+      listAppointments: vi.fn().mockResolvedValue([]),
+    };
+    const service = new JourneyService(
+      repository as never,
+      {} as never,
+      () => new Date("2026-10-13T21:30:00.000Z"),
+    );
+
+    await expect(service.listAppointments(reception, { date: "2026-10-13" }))
+      .rejects.toMatchObject({ code: "RECEPTION_APPOINTMENTS_TODAY_ONLY", statusCode: 403 });
+    await expect(service.listAppointments(reception, { date: "2026-10-15" }))
+      .rejects.toMatchObject({ code: "RECEPTION_APPOINTMENTS_TODAY_ONLY", statusCode: 403 });
+    await expect(service.listAppointments(reception, { dateFrom: "2026-10-14", dateTo: "2026-10-15" }))
+      .rejects.toMatchObject({ code: "RECEPTION_APPOINTMENTS_TODAY_ONLY", statusCode: 403 });
+
+    await expect(service.listAppointments(reception, { date: "2026-10-14" }))
+      .resolves.toMatchObject({ date: "2026-10-14", items: [] });
+    expect(repository.listAppointments).toHaveBeenCalledTimes(1);
+  });
+
+  it("preserves historical Owner access and future Call Center scheduling access", async () => {
+    const repository: any = {
+      clinicTimezone: vi.fn().mockResolvedValue("Africa/Cairo"),
+      confirmationLeadHours: vi.fn().mockResolvedValue(24),
+      listAppointments: vi.fn().mockResolvedValue([]),
+    };
+    const service = new JourneyService(
+      repository as never,
+      {} as never,
+      () => new Date("2026-10-13T21:30:00.000Z"),
+    );
+
+    await expect(service.listAppointments(contextWith(["appointments.view"], ["OWNER"]), { date: "2026-10-01" }))
+      .resolves.toMatchObject({ date: "2026-10-01" });
+    await expect(service.listAppointments(contextWith(["appointments.view"], ["CALL_CENTER"]), { date: "2026-10-20" }))
+      .resolves.toMatchObject({ date: "2026-10-20" });
   });
 
   it("rejects financial and file-number fields added to a booking request", async () => {

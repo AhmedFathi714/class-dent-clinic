@@ -46,8 +46,10 @@ async function seedFixture(db, databaseName) {
   const branch = await db('branches').where({ clinic_id: clinic.id, code: 'MAIN' }).first()
   const owner = await db('users').where({ clinic_id: clinic.id, username: 'owner' }).first()
   const doctor = await db('doctor_profiles').where({ clinic_id: clinic.id, status: 'ACTIVE' }).first()
-  const services = await db('services as service').select('service.*').where({ 'service.clinic_id': clinic.id, 'service.status': 'ACTIVE' }).whereNotExists(function () { this.select(db.raw('1')).from('service_restoration_configs as config').whereRaw('config.clinic_id = service.clinic_id').whereRaw('config.service_id = service.id') }).limit(2)
-  if (services.length < 2) throw new Error('Full-stack fixture requires two active services')
+  const services = await db('services').insert([
+    { clinic_id: clinic.id, name: `Synthetic approved finance treatment ${randomBytes(4).toString('hex')}`, category: 'GENERAL', reference_price: '2500.00', pricing_mode: 'APPROVED_DEFAULT', pricing_unit: 'PER_CASE', status: 'ACTIVE' },
+    { clinic_id: clinic.id, name: `Synthetic approved finance follow-up ${randomBytes(4).toString('hex')}`, category: 'GENERAL', reference_price: '500.00', pricing_mode: 'APPROVED_DEFAULT', pricing_unit: 'PER_CASE', status: 'ACTIVE' },
+  ]).returning('*')
   const patient04 = randomUUID(), patient05 = randomUUID(), patientRequests = randomUUID(), patientRefund = randomUUID(), patientBilling = randomUUID()
   await db('patients').insert([
     { id: patient04, clinic_id: clinic.id, file_number: `FS4-${randomBytes(4).toString('hex')}`, full_name: 'Synthetic Finance Gate Patient', phone: '01000000741', normalized_phone: '201000000741', status: 'ACTIVE', created_by: owner.id, updated_by: owner.id },

@@ -10,5 +10,7 @@ export function createTreatmentBillingRouter(auth: RequestAuthenticator) {
   router.use(requireAuth(auth));
   router.get("/items/:itemId", controller.get);
   router.post("/items/:itemId/activate", controller.activate);
+  router.get("/patients/:patientId/clinical-services", controller.clinicalServices);
+  router.post("/clinical-services/:serviceLineId/activate", controller.activateClinicalService);
   return router;
 }

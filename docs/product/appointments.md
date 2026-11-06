@@ -24,6 +24,8 @@ Follow-up routing يخص الـtask وليس Patient كله. يوجد تخصصا
 
 رحلة العيادة العادية: `NOT_STARTED` → `ARRIVED` → `WAITING` → `WITH_DOCTOR` → `READY_FOR_CHECKOUT` → `COMPLETED`. عند تحصيل مبلغ متفق عليه قبل العلاج يمكن لنفس الـVisit الانتقال `WITH_DOCTOR` → `AWAITING_PAYMENT` → `READY_TO_RETURN_TO_DOCTOR` → `WITH_DOCTOR`، بدون Visit أو installment جديد وبدون Review قبل الـcheckout النهائي. `CANCELLED` و`NO_SHOW` outcomes منفصلان. يمكن check-in مباشرةً من Appointment نشط مجدول دون confirmation.
 
+`LEFT_BEFORE_SEEN` outcome منفصلة عن `CANCELLED / NO_SHOW / COMPLETED`، وتُسجل فقط بعد الوصول وقبل بدء العمل السريري. الموعد الذي وصل إلى `READY_FOR_CHECKOUT` يخرج من قائمة Doctor النشطة ويظهر للاستقبال كحالة بانتظار الحساب؛ يظل ملخص الزيارة read-only للطبيب.
+
 | الانتقال أو الإجراء | الملكية المعتمدة |
 | --- | --- |
 | Create / Reschedule / Cancel Appointment | Reception، Call Center، Owner |

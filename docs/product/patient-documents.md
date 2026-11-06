@@ -39,6 +39,8 @@
 
 `SIGNED_AGREEMENT` لازم يرتبط بـ`agreement_id` و`agreement_version_id` متطابقين مع نفس Patient/Clinic. Version 1 لا تتحول تلقائيًا إلى Version 2. الاستبدال ينشئ Attachment جديدة مرتبطة بالأصل وسبب الاستبدال؛ لا يوجد overwrite أو hard-delete.
 
+تصنيفات الصور السريرية مستقلة: `RADIOGRAPH` للأشعة، `DIAGNOSTIC_IMAGE` للصورة التشخيصية غير المصنفة كأشعة، و`CLINICAL_PHOTO` للصورة الإكلينيكية. يمكن ربط المرفق اختياريًا بزيارة أو حالة تقويم من الخيارات التي يعيدها Backend للمستخدم والفرع المصرح لهما فقط؛ المستخدم الإداري لا يتلقى IDs سريرية لمجرد امتلاكه upload إداري.
+
 ## Storage and failure handling
 
 **Development — CONFIGURED and VERIFIED:** `LocalPrivateObjectStorage` تحت `PRIVATE_STORAGE_ROOT` خارج static/webroot ومُستبعد من Git. الكتابة تمر بـstaging، `fsync`، atomic rename، checksum، ثم فقط تتحول metadata إلى `AVAILABLE`. retry يستخدم `(clinic_id, uploaded_by, idempotency_key)` لمنع duplicate rows. Object مفقود أو checksum مختلف يفشل صراحةً ولا يعطي silent success.

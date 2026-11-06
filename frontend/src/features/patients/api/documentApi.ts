@@ -1,4 +1,4 @@
-export type DocumentCategory = 'RADIOGRAPH'|'PRESCRIPTION'|'CLINICAL_PHOTO'|'PATIENT_DOCUMENT'|'SIGNED_AGREEMENT'|'ADMINISTRATIVE_OTHER'
+export type DocumentCategory = 'RADIOGRAPH'|'DIAGNOSTIC_IMAGE'|'PRESCRIPTION'|'CLINICAL_PHOTO'|'PATIENT_DOCUMENT'|'SIGNED_AGREEMENT'|'ADMINISTRATIVE_OTHER'
 export type DocumentStatus = 'UPLOADING'|'VALIDATING'|'AVAILABLE'|'QUARANTINED'|'FAILED'
 
 export interface PatientAttachment {
@@ -10,6 +10,7 @@ export interface PatientAttachment {
 
 export interface PrintSnapshot { snapshotId:string;type:'CLINICAL_FILE'|'ORTHODONTIC_NOTEBOOK'|'ACCOUNT_STATEMENT'|'ORTHODONTIC_AGREEMENT';generatedAt:string;clinic:{id:string;name:string};content:unknown }
 export interface AgreementVersionOption { agreementId:string;agreementNumber:string;branchId:string;versionId:string;version:number;status:string;createdAt:string }
+export interface DocumentLinkOptions { visits:Array<{id:string;branchId:string;startedAt:string;status:string}>;orthodonticCases:Array<{id:string;branchId:string;clinicalStage:string|null;status:string}> }
 interface Envelope<T>{success:boolean;data:T}
 interface ErrorEnvelope{error?:{code?:string;message?:string}}
 export class DocumentApiError extends Error{constructor(public status:number,public code:string,message:string){super(message)}}
@@ -21,6 +22,7 @@ export const documentApi={
   capabilities:(token:string)=>request<{uploadEnabled:boolean;malwareScanningConfigured:boolean}>(token,'/capabilities'),
   list:(token:string,patientId:string)=>request<PatientAttachment[]>(token,`/patients/${patientId}/attachments`),
   agreementVersions:(token:string,patientId:string)=>request<AgreementVersionOption[]>(token,`/patients/${patientId}/agreement-versions`),
+  linkOptions:(token:string,patientId:string)=>request<DocumentLinkOptions>(token,`/patients/${patientId}/link-options`),
   upload:(token:string,patientId:string,file:File,metadata:Record<string,unknown>)=>request<PatientAttachment>(token,`/patients/${patientId}/attachments`,{method:'POST',headers:{'Content-Type':'application/octet-stream','X-Document-Metadata':toBase64Url(JSON.stringify({...metadata,originalFilename:file.name}))},body:file}),
   download:async(token:string,id:string,signal?:AbortSignal)=>{const response=await fetch(`/api/documents/attachments/${id}/content`,{credentials:'include',headers:{Authorization:`Bearer ${token}`},signal});if(!response.ok)await responseError(response);return{blob:await response.blob(),filename:contentFilename(response.headers.get('content-disposition'))}},
   quarantine:(token:string,id:string,reason:string)=>request<PatientAttachment>(token,`/attachments/${id}/quarantine`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({reason})}),

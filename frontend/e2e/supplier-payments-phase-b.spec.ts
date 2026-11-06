@@ -45,7 +45,7 @@ test('Owner posts, recovers, reconciles, refunds, and closes supplier cash safel
   await dialog.getByLabel('طريقة الدفع').selectOption('CASH')
   await dialog.getByLabel('رقم إيصال المورد أو سند الصرف').fill('CASH-VOUCHER-UAT-001')
   await dialog.getByLabel('مبلغ الربط للفاتورة UAT-SUP-001').fill('300.00')
-  await page.route('**/api/suppliers/*/payments', async (route) => {
+  await page.route('**/api/financial-recovery-envelopes/*/execute', async (route) => {
     const committed = await route.fetch()
     expect(committed.ok(), await committed.text()).toBeTruthy()
     await route.abort('failed')
@@ -66,7 +66,7 @@ test('Owner posts, recovers, reconciles, refunds, and closes supplier cash safel
   await dialog.getByLabel('تاريخ الدفع').fill('2026-10-29')
   await dialog.getByLabel('طريقة الدفع').selectOption('BANK_TRANSFER')
   await dialog.getByLabel('مرجع العملية البنكية أو الإلكترونية').fill('BANK-TRANSFER-UAT-001')
-  await page.route('**/api/suppliers/*/payments', (route) => route.abort('timedout'), { times: 1 })
+  await page.route('**/api/financial-recovery-envelopes/*/execute', (route) => route.abort('timedout'), { times: 1 })
   await dialog.getByRole('button', { name: 'تسجيل الدفعة' }).click()
   await expect(dialog.getByText('نتيجة العملية غير مؤكدة')).toBeVisible()
   await dialog.getByRole('button', { name: 'التحقق من العملية' }).click()
@@ -80,7 +80,7 @@ test('Owner posts, recovers, reconciles, refunds, and closes supplier cash safel
   await dialog.getByLabel('المبلغ المرتجع').fill('20.00')
   await dialog.getByLabel('تاريخ الاستلام').fill('2026-10-29')
   await dialog.getByLabel('طريقة الدفع').selectOption('CASH')
-  await page.route('**/api/suppliers/*/payments/*/refunds', async (route) => {
+  await page.route('**/api/financial-recovery-envelopes/*/execute', async (route) => {
     const committed = await route.fetch()
     expect(committed.ok(), await committed.text()).toBeTruthy()
     await route.abort('failed')

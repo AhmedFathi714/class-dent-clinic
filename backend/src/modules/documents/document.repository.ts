@@ -37,6 +37,8 @@ export class DocumentRepository {
   }
   linkedVisit(clinicId: string, patientId: string, id: string) { return this.connection("visits").where({ clinic_id: clinicId, patient_id: patientId, id }).first(); }
   linkedCase(clinicId: string, patientId: string, id: string) { return this.connection("orthodontic_cases").where({ clinic_id: clinicId, patient_id: patientId, id }).first(); }
+  linkableVisits(clinicId: string, patientId: string, branchIds: string[]) { return this.connection("visits").select("id", "branch_id", "started_at", "status").where({ clinic_id: clinicId, patient_id: patientId }).whereIn("branch_id", branchIds).orderBy("started_at", "desc").limit(50); }
+  linkableCases(clinicId: string, patientId: string, branchIds: string[]) { return this.connection("orthodontic_cases").select("id", "origin_branch_id", "clinical_stage", "status").where({ clinic_id: clinicId, patient_id: patientId }).whereIn("origin_branch_id", branchIds).orderBy("created_at", "desc").limit(20); }
   linkedAgreement(clinicId: string, patientId: string, id: string) { return this.connection("orthodontic_financial_agreements").where({ clinic_id: clinicId, patient_id: patientId, id }).first(); }
   linkedAgreementVersion(clinicId: string, agreementId: string, id: string) { return this.connection("orthodontic_agreement_versions").where({ clinic_id: clinicId, agreement_id: agreementId, id }).first(); }
   async doctorCanAccessPatient(clinicId: string, userId: string, patientId: string, branchIds: string[]) {

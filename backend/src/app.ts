@@ -49,9 +49,14 @@ import { createCrmModule } from "./modules/crm/crm.factory";
 import { createCrmRouter } from "./modules/crm/crm.routes";
 import { createFinanceViewerModule } from "./modules/finance/viewer/finance-viewer.factory";
 import { createFinanceViewerRouter } from "./modules/finance/viewer/finance-viewer.routes";
+import { createFormDraftRouter } from "./modules/form-drafts/form-draft.routes";
+import { createFinancialRecoveryModule } from "./modules/financial-recovery/financial-recovery.factory";
+import { createFinancialRecoveryRouter } from "./modules/financial-recovery/financial-recovery.routes";
 
 const app = express();
 const journeyModule = createJourneyModule();
+const financeModule = createFinanceModule();
+const supplierModule = createSupplierModule();
 
 if (process.env.TRUST_PROXY === "true") app.set("trust proxy", 1);
 
@@ -62,8 +67,10 @@ app.use("/api/health", healthRouter);
 app.use("/api/internal", createClinicAccessMiddleware(), metricsRouter);
 app.use("/api", createClinicAccessMiddleware());
 app.use("/api/auth", authRouter);
-app.use("/api/finance", createFinanceRouter(authModule.authService, createFinanceModule()));
+app.use("/api/finance", createFinanceRouter(authModule.authService, financeModule));
 app.use("/api/finance-viewer", createFinanceViewerRouter(authModule.authService, createFinanceViewerModule()));
+app.use("/api/form-drafts", createFormDraftRouter(authModule.authService));
+app.use("/api/financial-recovery-envelopes", createFinancialRecoveryRouter(authModule.authService, createFinancialRecoveryModule(financeModule, supplierModule)));
 app.use('/api/orthodontic-agreements', createAgreementRouter(authModule.authService, createAgreementModule()));
 app.use('/api/treatment-billing', createTreatmentBillingRouter(authModule.authService));
 app.use('/api/documents', createDocumentRouter(authModule.authService, createDocumentModule()));
@@ -77,7 +84,7 @@ app.use("/api/laboratory", createLaboratoryRouter());
 app.use("/api/patient-links", createPatientLinkRouter(authModule.authService, authModule.rateLimiter, createPatientLinkModule()));
 app.use("/api/notifications", createNotificationRouter(authModule.authService, createNotificationModule()));
 app.use("/api/inventory", createInventoryRouter(authModule.authService, createInventoryModule()));
-app.use("/api/suppliers", createSupplierRouter(authModule.authService, createSupplierModule()));
+app.use("/api/suppliers", createSupplierRouter(authModule.authService, supplierModule));
 app.use("/api/compensation", createCompensationRouter(authModule.authService));
 app.use("/api/reports", createReportRouter(authModule.authService));
 app.use("/api/settings", createSettingsRouter(authModule.authService));

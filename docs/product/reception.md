@@ -19,7 +19,7 @@
 
 Reception أو Owner ينفذ check-in، وهو إثبات الوصول الفعلي للفرع: `NOT_STARTED` → `ARRIVED`. لو Patient مسجل للحجز فقط، يصدر رقم ملفه الرسمي داخل نفس Transaction قبل إتمام الانتقال. بعدها ينقل Reception `ARRIVED` → `WAITING`. Call Center وDoctor لا ينفذان check-in. الـDoctor المعيّن يبدأ `WAITING` → `WITH_DOCTOR`، ويُنهي الجزء السريري بنقل `WITH_DOCTOR` → `READY_FOR_CHECKOUT`. Reception أو Owner فقط يُنهي `READY_FOR_CHECKOUT` → `COMPLETED`؛ يتم checkout حتى لو `amount due = 0`، ولا تتحكم حالة Payment في Clinic Journey.
 
-عند إنهاء Visit ينشئ Backend `reception_handoffs` record واحدًا لكل Visit داخل نفس Transaction. يحتوي على Doctor وPatient وadministrative-safe diagnosis summary وvisit summary وamount due وpayment notes وحالة follow-up. Reception يستطيع فتح حساب Patient ثم تأكيد استلام الـhandoff؛ لا تُكشف diagnosis أو doctor notes الخاصة تلقائيًا.
+عند إنهاء Visit ينشئ Backend `reception_handoffs` record واحدًا لكل Visit داخل نفس Transaction. يحتوي على Doctor وPatient وadministrative-safe diagnosis summary وvisit summary والمبلغ المعترف به ماليًا وقت الإنهاء وحالة follow-up. الخدمات الإكلينيكية المكتملة التي لم تُفعّل ماليًا تظل في Queue الحساب ولا تُضاف للمبلغ بصمت. Reception يستطيع فتح حساب Patient وتفعيل كل خدمة مؤهلة بسعر الكتالوج ثم التحصيل عبر Finance القائم؛ لا تُكشف diagnosis أو doctor notes الخاصة تلقائيًا.
 
 توصية Doctor بالمتابعة لا تنشئ Appointment تلقائيًا: توصية → Follow-up task → تواصل Call Center مع Patient → موافقة Patient على الوقت → إنشاء Appointment بالمحرك نفسه.
 
@@ -34,6 +34,8 @@ Reception request وFollow-up task لا يحملان price أو balance أو pri
 Logout ينهي Auth session الحالية فقط؛ لا يغلق يوم Reception أو Cash day، ولا يمس queue أو المواعيد أو حالة Patient أو البيانات المالية. يمكن لمستخدم Reception آخر متابعة يوم العيادة نفسه.
 
 حسابات Reception اليومية operational-today فقط حسب `Africa/Cairo` وBranch المسموح. لا يقبل Backend من Reception اختيار تاريخ مالي قديم من query أو bookmark. هذا القيد لا يمنع فتح حساب Patient ورؤية تاريخه المالي عندما تملك Reception صلاحية الحساب؛ Owner يحتفظ بمسارات التاريخ والتقارير المصرح بها.
+
+سجل مواعيد وتشغيل Reception اليومي يخضع لنفس تاريخ العيادة الحالي؛ Owner وحده يحتفظ بالمراجعة التاريخية من هذه الشاشة، بينما Call Center يحتفظ بجدولة الأيام القادمة. `CONFIRMED_BY_PATIENT` تعني تأكيدًا هاتفيًا فقط ولا تساوي `ARRIVED`. ويمكن لـReception تسجيل `LEFT_BEFORE_SEEN` من `ARRIVED / WAITING` فقط قبل بدء أي Visit؛ لا يلغي ذلك Charge أو Payment ولا ينشئ Refund، وأي تصحيح مالي يمر بمسارات Finance القائمة.
 
 ## حالة التنفيذ
 

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { clinicalSurfaces, conditionSupportsSurfaces, createContextualPerformedServiceDraft, EMPTY_FINDING_DRAFT, isToothSpecificService } from './dentalChartWorkflow'
+import { appendIndependentClinicalService, canAutoSaveVisitDraft, clinicalSurfaces, conditionSupportsSurfaces, createContextualPerformedServiceDraft, EMPTY_FINDING_DRAFT, isToothSpecificService } from './dentalChartWorkflow'
 
 describe('dental chart workflow rules', () => {
   it('does not assume a blank tooth is healthy', () => {
@@ -26,12 +26,37 @@ describe('dental chart workflow rules', () => {
       clientLineId: 'line-1',
       serviceId: '',
       serviceName: '',
-      actualCharge: '',
-      priceSource: 'MANUAL',
+      clinicalStatus: 'COMPLETED',
+      quantity: 1,
       toothNumbers: [16],
       surfaces: [],
       note: null,
-      zeroChargeReason: null,
     })
+  })
+
+  it('adds independent lines without deduplicating a clinically repeated service', () => {
+    const first = { ...createContextualPerformedServiceDraft([16], 'line-1'), serviceId:'service-a', serviceName:'Synthetic filling' }
+    const second = { ...createContextualPerformedServiceDraft([17], 'line-2'), serviceId:'service-a', serviceName:'Synthetic filling' }
+
+    expect(appendIndependentClinicalService([first,second], 'line-3')).toMatchObject([
+      {clientLineId:'line-1',serviceId:'service-a',toothNumbers:[16]},
+      {clientLineId:'line-2',serviceId:'service-a',toothNumbers:[17]},
+      {clientLineId:'line-3',serviceId:'',toothNumbers:[]},
+    ])
+  })
+
+  it('waits for incomplete service and treatment-plan rows before automatic server draft save', () => {
+    expect(canAutoSaveVisitDraft({
+      serviceLines: [{ serviceId: '', quantity: 1 }],
+      treatmentPlanItems: [],
+    })).toBe(false)
+    expect(canAutoSaveVisitDraft({
+      serviceLines: [{ serviceId: 'service-1', quantity: 1 }],
+      treatmentPlanItems: [{ description: '  ' }],
+    })).toBe(false)
+    expect(canAutoSaveVisitDraft({
+      serviceLines: [{ serviceId: 'service-1', quantity: 1 }],
+      treatmentPlanItems: [{ description: 'علاج محفوظ' }],
+    })).toBe(true)
   })
 })

@@ -51,6 +51,7 @@ export function ChangePasswordPage() {
           <PasswordInput label="كلمة المرور الحالية" value={currentPassword} onChange={setCurrentPassword} autoComplete="current-password" />
           <PasswordInput label="كلمة المرور الجديدة" value={newPassword} onChange={setNewPassword} />
           <PasswordInput label="تأكيد كلمة المرور الجديدة" value={confirmation} onChange={setConfirmation} />
+          <p className="text-xs leading-6 text-ink-500">10 أحرف على الأقل، تشمل حرفًا كبيرًا وصغيرًا ورقمًا، ومختلفة عن كلمة المرور الحالية.</p>
           {error && <p role="alert" className="rounded-xl bg-danger/[0.07] px-4 py-3 text-sm text-danger">{error}</p>}
           <Button type="submit" disabled={loading}>{loading ? 'جاري الحفظ…' : 'تغيير كلمة المرور'}</Button>
         </form>

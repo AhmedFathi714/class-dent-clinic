@@ -75,8 +75,8 @@ test('persistent UAT proves confirmed billing journeys without consuming manual 
   await login(page, 'dr.safi@classdent.local', credentials.DEV_TEAM_PASSWORD)
   await page.goto(`/doctor/appointments/${fixture.examPaid.appointmentId}`)
   await expect(page.getByText('تجريبي مؤكد — إثبات آلي — كشف مدفوع جاهز للطبيب').first()).toBeVisible()
-  await expect(page.getByText(/الكشف الأول/).first()).toBeVisible()
-  await expect(page.getByText(/150/).first()).toBeVisible()
+  await expect(page.getByText('سبب زيارة اليوم')).toBeVisible()
+  await expect(page.getByText(/ج\.م/)).toHaveCount(0)
   await page.screenshot({ path: path.join(evidenceRoot, '01-doctor-first-exam-paid.png'), fullPage: true })
   let examVisit = await api(request, doctor, 'get', `/api/appointments/${fixture.examPaid.appointmentId}/visit`)
   if (examVisit.status === 'DRAFT') {
@@ -142,8 +142,8 @@ test('persistent UAT proves confirmed billing journeys without consuming manual 
       preferredDoctorId: fixture.doctor.id,
       followUpSpecialization: 'ORTHODONTICS',
       followUpBookingPurpose: 'ORTHODONTIC_FOLLOW_UP',
-      serviceLines: [{ serviceId: fixture.downPayment.serviceId, actualCharge: '900.00', toothNumbers: [], surfaces: [], note: 'عمل تقويم فعلي صناعي', zeroChargeReason: null }],
-      treatmentPlan: { expectedVersion: visit.treatmentPlan?.version ?? null, notes: 'خطة تقويم طولية صناعية', items: [{ serviceId: fixture.downPayment.serviceId, description: 'متابعة وضبط التقويم', notes: null, toothNumber: null, surfaces: [], priority: 'NORMAL', estimatedCost: '900.00', approvalStatus: 'APPROVED', executionStatus: 'PLANNED' }] },
+      serviceLines: [{ serviceId: fixture.downPayment.serviceId, clinicalStatus: 'COMPLETED', quantity: 1, toothNumbers: [], surfaces: [], note: 'عمل تقويم فعلي صناعي' }],
+      treatmentPlan: { expectedVersion: visit.treatmentPlan?.version ?? null, notes: 'خطة تقويم طولية صناعية', items: [{ serviceId: fixture.downPayment.serviceId, description: 'متابعة وضبط التقويم', notes: null, toothNumber: null, surfaces: [], priority: 'NORMAL', executionStatus: 'PLANNED' }] },
       orthodonticNote: { mainNote: 'تم ضبط الجهاز ومراجعة الاستجابة في الاختبار المعزول', upperArchNote: 'استجابة مستقرة', lowerArchNote: 'تحتاج متابعة', patientInstructions: 'الالتزام بالنظافة', nextStepNote: 'مراجعة شهرية' },
     })
     const reloaded = await api(request, doctor, 'get', `/api/appointments/${fixture.downPayment.appointmentId}/visit`)

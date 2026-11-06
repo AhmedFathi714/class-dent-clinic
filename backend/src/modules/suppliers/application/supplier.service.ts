@@ -621,6 +621,187 @@ export class SupplierService {
     });
   }
 
+  async prepareRecoveryCommand(context: AuthContext, input: Record<string, unknown>) {
+    this.requireOwner(context, "supplier_payments.create");
+    if (input.resourceType !== "SUPPLIER") throw this.invalid("resourceType");
+    const supplierId = this.uuid(input.resourceId, "resourceId");
+    if (!input.command || typeof input.command !== "object" || Array.isArray(input.command)) throw this.invalid("command");
+    const command = input.command as Record<string, unknown>;
+    const operationType = this.one(input.operationType, [
+      "SUPPLIER_PAYMENT",
+      "SUPPLIER_ALLOCATION",
+      "SUPPLIER_ALLOCATION_REVERSAL",
+      "SUPPLIER_PAYMENT_CORRECTION",
+      "SUPPLIER_REFUND",
+    ] as const, "operationType");
+    const contextInput = input.context && typeof input.context === "object" && !Array.isArray(input.context)
+      ? input.context as Record<string, unknown>
+      : {};
+
+    if (operationType === "SUPPLIER_PAYMENT") {
+      const normalized = await this.paymentCommand(context, supplierId, command);
+      await this.repository.transaction(async (repo) => {
+        await this.assertLiveOwner(repo, context, normalized.branchId, "supplier_payments.create");
+        await this.assertSupplier(repo, context, normalized.supplierId, false);
+      });
+      return {
+        resourceType: "SUPPLIER" as const,
+        resourceId: normalized.supplierId,
+        branchId: normalized.branchId,
+        operationType,
+        idempotencyKey: normalized.key,
+        canonicalVersion: 1,
+        commandFingerprint: normalized.fingerprint,
+        context: {},
+        summary: { amount: normalized.amount, method: normalized.method, date: normalized.paymentDate },
+      };
+    }
+
+    const paymentId = this.uuid(contextInput.paymentId, "paymentId");
+    const payment = await this.repository.paymentById(context.clinic.id, supplierId, paymentId);
+    if (!payment || payment.record_origin !== "ERP_V1") throw this.notFound("SUPPLIER_PAYMENT_NOT_FOUND");
+    const branchId = this.authorizedBranch(context, payment.branch_id);
+    const key = this.idempotency(command.idempotencyKey);
+    let fingerprint = "", summary: Record<string, unknown> = {}, recoveryContext: Record<string, unknown> = { paymentId };
+
+    if (operationType === "SUPPLIER_ALLOCATION") {
+      const allocations = this.allocations(command.allocations);
+      if (!allocations.length) throw this.invalid("allocations");
+      fingerprint = financialCommandFingerprint(operationType, {
+        clinicId: context.clinic.id,
+        actorUserId: context.user.id,
+        supplierId,
+        paymentId,
+        branchId,
+        allocations,
+      });
+      summary = { allocationCount: allocations.length };
+    } else if (operationType === "SUPPLIER_ALLOCATION_REVERSAL") {
+      const allocationId = this.uuid(contextInput.allocationId, "allocationId");
+      const reason = this.text(command.reason, "reason", 1000);
+      fingerprint = financialCommandFingerprint(operationType, {
+        clinicId: context.clinic.id,
+        actorUserId: context.user.id,
+        supplierId,
+        paymentId,
+        allocationId,
+        branchId,
+        reason,
+      });
+      recoveryContext = { paymentId, allocationId };
+      summary = { reasonPresent: true };
+    } else if (operationType === "SUPPLIER_PAYMENT_CORRECTION") {
+      const reason = this.text(command.reason, "reason", 1000);
+      if (!command.replacement || typeof command.replacement !== "object" || Array.isArray(command.replacement)) throw this.invalid("replacement");
+      const replacementInput = command.replacement as Record<string, unknown>;
+      const replacementSupplierId = replacementInput.supplierId === undefined
+        ? supplierId
+        : this.uuid(replacementInput.supplierId, "replacement.supplierId");
+      const replacementKey = `replacement:${createHash("sha256").update(key).digest("hex")}`;
+      const replacement = await this.paymentCommand(context, replacementSupplierId, { ...replacementInput, idempotencyKey: replacementKey });
+      fingerprint = financialCommandFingerprint(operationType, {
+        clinicId: context.clinic.id,
+        actorUserId: context.user.id,
+        supplierId,
+        paymentId,
+        originalBranchId: branchId,
+        reason,
+        replacement: {
+          supplierId: replacement.supplierId,
+          branchId: replacement.branchId,
+          amount: replacement.amount,
+          method: replacement.method,
+          paymentDate: replacement.paymentDate,
+          businessDate: replacement.businessDate,
+          externalReference: replacement.externalReference,
+          allocations: replacement.allocations,
+        },
+      });
+      await this.repository.transaction(async (repo) => {
+        await this.assertLiveOwner(repo, context, branchId, "supplier_payments.create");
+        if (replacement.branchId !== branchId)
+          await this.assertLiveOwner(repo, context, replacement.branchId, "supplier_payments.create");
+        await this.assertSupplier(repo, context, supplierId, false);
+        if (replacement.supplierId !== supplierId) await this.assertSupplier(repo, context, replacement.supplierId, false);
+      });
+      summary = { amount: replacement.amount, method: replacement.method, date: replacement.paymentDate, correction: true };
+      return {
+        resourceType: "SUPPLIER" as const,
+        resourceId: supplierId,
+        branchId,
+        operationType,
+        idempotencyKey: key,
+        canonicalVersion: 1,
+        commandFingerprint: fingerprint,
+        context: recoveryContext,
+        summary,
+      };
+    } else {
+      const amount = this.positiveMoney(command.amount);
+      const method = this.one(command.method, METHODS, "method") as PaymentMethod;
+      const refundDate = this.date(command.refundDate, "refundDate");
+      const timezone = await this.repository.clinicTimezone(context.clinic.id) ?? "Africa/Cairo";
+      if (refundDate > localDateAt(this.now(), timezone)) throw this.invalid("refundDate");
+      const externalReference = this.optional(command.externalReference, "externalReference", 180);
+      fingerprint = financialCommandFingerprint(operationType, {
+        clinicId: context.clinic.id,
+        actorUserId: context.user.id,
+        supplierId,
+        paymentId,
+        branchId,
+        amount,
+        method,
+        refundDate,
+        businessDate: refundDate,
+        externalReference,
+      });
+      summary = { amount, method, date: refundDate };
+    }
+
+    await this.repository.transaction(async (repo) => {
+      await this.assertLiveOwner(repo, context, branchId, "supplier_payments.create");
+      await this.assertSupplier(repo, context, supplierId, false);
+    });
+    return {
+      resourceType: "SUPPLIER" as const,
+      resourceId: supplierId,
+      branchId,
+      operationType,
+      idempotencyKey: key,
+      canonicalVersion: 1,
+      commandFingerprint: fingerprint,
+      context: recoveryContext,
+      summary,
+    };
+  }
+
+  async executeRecoveryCommand(context: AuthContext, input: Record<string, unknown>) {
+    const supplierId = this.uuid(input.resourceId, "resourceId");
+    const operationType = String(input.operationType);
+    if (!input.command || typeof input.command !== "object" || Array.isArray(input.command)) throw this.invalid("command");
+    const command = input.command as Record<string, unknown>;
+    const recoveryContext = input.context && typeof input.context === "object" && !Array.isArray(input.context)
+      ? input.context as Record<string, unknown>
+      : {};
+    if (operationType === "SUPPLIER_PAYMENT") return this.payment(context, supplierId, command);
+    const paymentId = this.uuid(recoveryContext.paymentId, "paymentId");
+    if (operationType === "SUPPLIER_ALLOCATION") return this.allocatePayment(context, supplierId, paymentId, command);
+    if (operationType === "SUPPLIER_ALLOCATION_REVERSAL")
+      return this.reverseAllocation(context, supplierId, paymentId, this.uuid(recoveryContext.allocationId, "allocationId"), command);
+    if (operationType === "SUPPLIER_PAYMENT_CORRECTION") return this.correctPayment(context, supplierId, paymentId, command);
+    if (operationType === "SUPPLIER_REFUND") return this.refundPayment(context, supplierId, paymentId, command);
+    throw this.invalid("operationType");
+  }
+
+  async verifyRecoveryCommand(context: AuthContext, input: Record<string, unknown>) {
+    const supplierId = this.uuid(input.resourceId, "resourceId");
+    const operationType = String(input.operationType);
+    if (!input.command || typeof input.command !== "object" || Array.isArray(input.command)) throw this.invalid("command");
+    const key = this.idempotency((input.command as Record<string, unknown>).idempotencyKey);
+    if (operationType === "SUPPLIER_PAYMENT") return this.verifyPaymentOutcome(context, supplierId, key);
+    return this.verifyCommandOutcome(context, supplierId, operationType, key);
+  }
+
   private invoiceCommand(context: AuthContext, supplierId: string, input: Record<string, unknown>) {
     const normalizedSupplierId = this.uuid(supplierId, "supplierId");
     const branchId = this.branch(context, input.branchId);

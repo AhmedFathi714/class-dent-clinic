@@ -11,6 +11,8 @@ import { JourneyService } from '../../journey/application/journey.service'
 import { ScheduleService } from '../../schedules/application/schedule.service'
 import { KnexScheduleRepository } from '../../schedules/infrastructure/knex-schedule.repository'
 import { centsToMoney, moneyToCents } from '../../../shared/money'
+import { TreatmentBillingRepository } from '../treatment-billing/treatment-billing.repository'
+import { TreatmentBillingService } from '../treatment-billing/treatment-billing.service'
 
 const enabled = process.env.RUN_DB_INTEGRATION === 'true'
 const { assertSafeTestDatabase } = require('../../../../scripts/test-database-guard') as { assertSafeTestDatabase: () => string }
@@ -19,10 +21,11 @@ if (enabled) assertSafeTestDatabase()
 describe.skipIf(!enabled)('Orthodontic agreements PostgreSQL integration', () => {
   const now = new Date('2026-10-15T09:00:00.000Z')
   let clinicId = '', branchId = '', ownerId = '', receptionId = '', doctorUserId = '', doctorId = '', patientId = '', caseId = ''; let serviceIds:string[]=[]
-  const permissions = ['patient_accounts.view', 'payments.view', 'payments.create', 'patient_credits.create', 'patient_credits.apply', 'finance_requests.create', 'finance_requests.review', 'finance_requests.execute']
+  const permissions = ['patient_accounts.view', 'payments.view', 'payments.create', 'patient_credits.create', 'patient_credits.apply', 'finance_requests.create', 'finance_requests.review', 'finance_requests.execute', 'treatment_billing.activate']
   const context = (actor = ownerId, roles = ['OWNER'], customPermissions = permissions): AuthContext => ({ user: { id: actor, username: 'agreement.fixture', email: 'agreement.fixture@example.invalid', name: 'Agreement Fixture', initials: 'A', status: 'ACTIVE' }, clinic: { id: clinicId, name: 'Class Dent' }, branches: [{ id: branchId, name: 'Synthetic Agreement Branch' }], roles, permissions: customPermissions })
   const agreementService = new AgreementService(new AgreementRepository(db), () => now)
   const financeService = new FinanceService(new KnexFinanceRepository(db), () => now)
+  const treatmentBillingService = new TreatmentBillingService(new TreatmentBillingRepository(db), () => now)
 
   beforeAll(async () => {
     const clinic = await db('clinics').where({ code: 'CLASS_DENT' }).first(); clinicId = clinic.id
@@ -40,8 +43,8 @@ describe.skipIf(!enabled)('Orthodontic agreements PostgreSQL integration', () =>
     doctorId = doctor.id
     await db('employee_branches').insert({ clinic_id: clinicId, employee_id: employee.id, branch_id: branchId })
     serviceIds = (await db('services').insert([
-      { clinic_id: clinicId, name: 'Synthetic agreement included service', category: 'GENERAL', reference_price: '500.00', status: 'ACTIVE' },
-      { clinic_id: clinicId, name: 'Synthetic agreement separate service', category: 'GENERAL', reference_price: '300.00', status: 'ACTIVE' },
+      { clinic_id: clinicId, name: 'Synthetic agreement included service', category: 'GENERAL', reference_price: '500.00', pricing_mode: 'APPROVED_DEFAULT', pricing_unit: 'PER_CASE', status: 'ACTIVE' },
+      { clinic_id: clinicId, name: 'Synthetic agreement separate service', category: 'GENERAL', reference_price: '300.00', pricing_mode: 'APPROVED_DEFAULT', pricing_unit: 'PER_CASE', status: 'ACTIVE' },
     ]).returning('id')).map(row=>row.id)
     patientId = randomUUID(); await db('patients').insert({ id: patientId, clinic_id: clinicId, file_number: `AGR-${randomUUID().slice(0, 8)}`, full_name: 'Synthetic Orthodontic Agreement Patient', phone: '01000000771', normalized_phone: '201000000771', status: 'ACTIVE', created_by: ownerId, updated_by: ownerId })
     caseId = randomUUID(); await db('orthodontic_cases').insert({ id: caseId, clinic_id: clinicId, patient_id: patientId, origin_branch_id: branchId, responsible_doctor_id: doctorId, diagnosis_summary: 'Synthetic clinical summary', estimated_duration_months: 12, status: 'ACTIVE', created_by: ownerId })
@@ -51,6 +54,15 @@ describe.skipIf(!enabled)('Orthodontic agreements PostgreSQL integration', () =>
   afterAll(async () => { await db.destroy() })
 
   it('keeps draft/review free of debt then activates one exact canonical schedule', async () => {
+    const planId = randomUUID(), includedItemId = randomUUID(), separateItemId = randomUUID(), unrelatedPlanId = randomUUID(), unrelatedItemId = randomUUID()
+    await db('treatment_plans').insert({ id: planId, clinic_id: clinicId, patient_id: patientId, doctor_id: doctorId, status: 'IN_PROGRESS', version: 1, created_by: doctorUserId })
+    await db('treatment_plans').insert({ id: unrelatedPlanId, clinic_id: clinicId, patient_id: patientId, doctor_id: doctorId, status: 'COMPLETED', version: 1, created_by: doctorUserId })
+    await db('orthodontic_cases').where({ clinic_id: clinicId, id: caseId }).update({ treatment_plan_id: planId })
+    await db('treatment_plan_items').insert([
+      { id: includedItemId, clinic_id: clinicId, treatment_plan_id: planId, service_id: serviceIds[0], description: 'Synthetic included pending treatment', sequence: 1, approval_status: 'PENDING', execution_status: 'PLANNED' },
+      { id: separateItemId, clinic_id: clinicId, treatment_plan_id: planId, service_id: serviceIds[1], description: 'Synthetic separate pending treatment', sequence: 2, approval_status: 'PENDING', execution_status: 'PLANNED' },
+      { id: unrelatedItemId, clinic_id: clinicId, treatment_plan_id: unrelatedPlanId, service_id: serviceIds[0], description: 'Synthetic unrelated pending treatment', sequence: 1, approval_status: 'PENDING', execution_status: 'PLANNED' },
+    ])
     const draft = await agreementService.createDraft(context(receptionId, ['RECEPTION']), { patientId, orthodonticCaseId: caseId, branchId, paymentMode: 'DOWN_PAYMENT_INSTALLMENTS', dueBasis: 'CALENDAR_DATE', pricingMethod: 'FIXED_MONTHLY', downPaymentAmount: '5000', downPaymentDueDate: '2026-10-15', firstInstallmentDate: '2026-11-30', monthlyInstallmentCount: 12, monthlyInstallmentAmount: '1000', finalPaymentAmount: '0', scopeItems: [{ serviceId:serviceIds[0], description: 'Synthetic covered orthodontic follow-up', billingRelationship: 'INCLUDED_IN_AGREEMENT' },{serviceId:serviceIds[1],description:'Synthetic separate service',billingRelationship:'SEPARATE_BILLABLE_SERVICE'}] }) as any
     expect(draft.agreedTotal).toBe('17000.00')
     expect(await db('charges').where({ patient_id: patientId }).count({ count: '*' }).first()).toMatchObject({ count: '0' })
@@ -58,6 +70,11 @@ describe.skipIf(!enabled)('Orthodontic agreements PostgreSQL integration', () =>
     await agreementService.recordAcceptance(context(receptionId, ['RECEPTION']), draft.id, { expectedVersion: 1, method: 'IN_PERSON_ADMINISTRATIVE_RECORD', reference: 'Synthetic acceptance reference' })
     const activated = await agreementService.activate(context(), draft.id, { expectedVersion: 1, idempotencyKey: 'agreement-activation-fixture' })
     expect((await agreementService.activate(context(), draft.id, { expectedVersion: 1, idempotencyKey: 'agreement-activation-fixture' })).id).toBe(activated.id)
+    expect(await db('treatment_plan_items').where({ id: includedItemId }).first('approval_status')).toMatchObject({ approval_status: 'APPROVED' })
+    expect(await db('treatment_plan_items').where({ id: separateItemId }).first('approval_status')).toMatchObject({ approval_status: 'PENDING' })
+    expect(await db('treatment_plan_items').where({ id: unrelatedItemId }).first('approval_status')).toMatchObject({ approval_status: 'PENDING' })
+    const acceptanceAudit = await db('audit_logs').where({ clinic_id: clinicId, entity_id: draft.id, action: 'ORTHODONTIC_AGREEMENT_PLAN_ITEMS_ACCEPTED' }).first()
+    expect(acceptanceAudit?.metadata).toMatchObject({ agreementVersion: 1, treatmentPlanId: planId, acceptedPlanItemIds: [includedItemId] })
     const rows = await db('orthodontic_agreement_obligations').where({ agreement_id: draft.id }).orderBy('sequence')
     expect(rows).toHaveLength(13); expect(rows.reduce((sum, row) => sum + Number(row.amount), 0)).toBe(17000)
     expect(rows.slice(1, 4).map((row) => row.due_date instanceof Date ? `${row.due_date.getFullYear()}-${String(row.due_date.getMonth() + 1).padStart(2, '0')}-${String(row.due_date.getDate()).padStart(2, '0')}` : String(row.due_date).slice(0, 10))).toEqual(['2026-11-30', '2026-12-30', '2027-01-30'])
@@ -225,7 +242,7 @@ describe.skipIf(!enabled)('Orthodontic agreements PostgreSQL integration', () =>
     expect(updated.originalDueDate).toBe(installment.originalDueDate); expect(updated.dueDate).toBe('2026-12-15')
   })
 
-  it('links an included orthodontic service without debt and charges one excluded service', async()=>{
+  it('links an included orthodontic service without debt and requires Reception activation for one excluded service', async()=>{
     const appointmentId=randomUUID();await db('appointments').insert({id:appointmentId,clinic_id:clinicId,branch_id:branchId,patient_id:patientId,doctor_id:doctorId,planned_start_at:now,planned_end_at:new Date(now.getTime()+30*60_000),planned_duration_minutes:30,source:'RECEPTION',purpose:'ORTHODONTIC_FOLLOW_UP',journey_state:'WITH_DOCTOR',idempotency_key:`agreement-clinical-${patientId}`,created_by:ownerId})
     const visitId=randomUUID();await db('visits').insert({id:visitId,clinic_id:clinicId,branch_id:branchId,appointment_id:appointmentId,patient_id:patientId,doctor_id:doctorId,status:'DRAFT',version:1,started_at:now,diagnosis:'Synthetic diagnosis',outcome:'PERFORMED_SERVICES',needs_follow_up:false})
     await db('orthodontic_follow_up_notes').insert({clinic_id:clinicId,case_id:caseId,visit_id:visitId,author_doctor_id:doctorId,main_note:'Synthetic orthodontic follow-up',status:'DRAFT',version:1})
@@ -234,6 +251,10 @@ describe.skipIf(!enabled)('Orthodontic agreements PostgreSQL integration', () =>
     await db.transaction(async(trx)=>{await new KnexJourneyRepository(trx).completeVisit(clinicId,visitId,1,ownerId,now)})
     expect(await db('orthodontic_agreement_covered_services').where({visit_service_line_id:includedLine}).count({count:'*'}).first()).toMatchObject({count:'1'})
     expect(await db('charges').where({service_line_id:includedLine}).count({count:'*'}).first()).toMatchObject({count:'0'})
+    expect(await db('charges').where({service_line_id:excludedLine,source:'PERFORMED_SERVICE'}).count({count:'*'}).first()).toMatchObject({count:'0'})
+    const queue = await treatmentBillingService.clinicalServices(context(receptionId, ['RECEPTION']), patientId, branchId)
+    expect(queue).toEqual(expect.arrayContaining([expect.objectContaining({id:excludedLine,financialStatus:'PENDING',authorizedAmount:'300.00'})]))
+    await treatmentBillingService.activateClinicalService(context(receptionId, ['RECEPTION']),excludedLine,{branchId,idempotencyKey:`agreement-excluded-${excludedLine}`})
     expect(await db('charges').where({service_line_id:excludedLine,source:'PERFORMED_SERVICE'}).count({count:'*'}).first()).toMatchObject({count:'1'})
     expect(await db('orthodontic_agreement_obligations').where({agreement_id:(await db('orthodontic_financial_agreements').where({orthodontic_case_id:caseId}).first()).id}).count({count:'*'}).first()).toEqual(before)
     const accountWithCompletedVisit = await financeService.patientAccount(context(), patientId) as any

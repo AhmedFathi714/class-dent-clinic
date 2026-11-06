@@ -22,6 +22,14 @@ export function createDocumentRouter(auth: RequestAuthenticator, service: Docume
     requirePermission("patient_documents.print_financial"),
     controller.agreementVersions,
   );
+  router.get(
+    "/patients/:patientId/link-options",
+    requireAnyPermission([
+      "patient_documents.upload_administrative",
+      "patient_documents.upload_clinical",
+    ]),
+    controller.linkOptions,
+  );
   router.post(
     "/patients/:patientId/attachments",
     requireAnyPermission([

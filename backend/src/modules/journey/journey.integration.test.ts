@@ -15,6 +15,8 @@ import { JourneyService } from "./application/journey.service";
 import { KnexJourneyRepository } from "./infrastructure/knex-journey.repository";
 import { FinanceService } from "../finance/application/finance.service";
 import { KnexFinanceRepository } from "../finance/infrastructure/knex-finance.repository";
+import { TreatmentBillingService } from "../finance/treatment-billing/treatment-billing.service";
+import { TreatmentBillingRepository } from "../finance/treatment-billing/treatment-billing.repository";
 import { createFinanceRouter } from "../finance/finance.routes";
 import { createJourneyRouter } from "./journey.routes";
 import { errorMiddleware } from "../../shared/middleware/error.middleware";
@@ -35,7 +37,7 @@ describe.skipIf(!enabled)("Patient Journey V1 PostgreSQL integration", () => {
   let journey: JourneyService;
   let finance: FinanceService;
   let patientService: PatientService;
-  const ctx = (userId: string, permissions: string[], roles: AuthContext["roles"] = []): AuthContext => ({ user: { id: userId, username: "journey.fixture", email: "journey.fixture@example.invalid", name: "Journey Fixture", initials: "J", status: "ACTIVE" }, clinic: { id: clinicId, name: "Class Dent" }, branches: [{ id: branchId, name: "الشيخ زايد" }], roles, permissions });
+  const ctx = (userId: string, permissions: string[], roles?: AuthContext["roles"]): AuthContext => ({ user: { id: userId, username: "journey.fixture", email: "journey.fixture@example.invalid", name: "Journey Fixture", initials: "J", status: "ACTIVE" }, clinic: { id: clinicId, name: "Class Dent" }, branches: [{ id: branchId, name: "الشيخ زايد" }], roles: roles ?? (userId === doctorUserId ? ["DOCTOR"] : []), permissions });
   const ownerPermissions = ["appointments.view", "appointments.create", "appointments.reschedule", "appointments.cancel", "appointments.outcome.correct", "appointments.check_in", "appointments.mark_waiting", "appointments.mark_no_show", "appointments.mark_left_before_seen", "appointments.communication.manage", "visits.view", "checkout.complete", "payments.view", "payments.create", "payments.reverse", "expenses.view", "expenses.create", "expenses.reverse", "cash_movements.view", "cash_movements.create", "cash_movements.reverse", "cash_day.view", "cash_day.open", "cash_day.close", "cash_day.reopen", "patients.view", "patients.update"];
   const doctorPermissions = ["visits.view", "visits.start", "visits.edit", "visits.complete", "patients.view_clinical", "treatment_plans.view", "treatment_plans.manage"];
 
@@ -52,7 +54,7 @@ describe.skipIf(!enabled)("Patient Journey V1 PostgreSQL integration", () => {
     ]).onConflict(["clinic_id", "branch_id", "specialization"]).merge({ employee_id: callCenterEmployeeId });
     const doctorUser = await db("users").where({ clinic_id: clinicId, username: "dr.safi" }).first(); doctorUserId = doctorUser.id;
     doctorId = (await db("doctor_profiles").select("doctor_profiles.id").join("employees", "employees.id", "doctor_profiles.employee_id").where({ "employees.user_id": doctorUserId }).first()).id;
-    serviceId = (await db("services").where({ clinic_id: clinicId, status: "ACTIVE" }).first()).id;
+    serviceId = (await db("services").insert({ clinic_id: clinicId, name: `Synthetic journey service ${randomUUID().slice(0,8)}`, category: "GENERAL", reference_price: "600.00", pricing_mode: "APPROVED_DEFAULT", pricing_unit: "PER_CASE", status: "ACTIVE" }).returning("id"))[0].id;
     expenseCategoryId = (await db("expense_categories").where({ clinic_id: clinicId, name: "مستلزمات طبية" }).first()).id;
     patientService = new PatientService(new KnexPatientRepository(db), new KnexPatientUnitOfWork(db), new PostgresPatientHistoryReader(db));
     const created = await patientService.create(ctx(ownerId, ownerPermissions, ["OWNER"]), { fullName: "Journey Test Patient", phone: "01000000001" });
@@ -175,7 +177,6 @@ describe.skipIf(!enabled)("Patient Journey V1 PostgreSQL integration", () => {
       toothNumber: null,
       surfaces: [],
       priority: "NORMAL",
-      estimatedCost: null,
       approvalStatus: "PENDING",
       executionStatus: "PLANNED",
     };
@@ -386,14 +387,14 @@ describe.skipIf(!enabled)("Patient Journey V1 PostgreSQL integration", () => {
     examVisit = await journey.saveVisit(ctx(doctorUserId, doctorPermissions, ["DOCTOR"]), examVisit.id, { expectedVersion: examVisit.version, reason: "Initial dental examination", diagnosis: "Synthetic examination finding", outcome: "CONSULTATION_NO_PROCEDURE", needsFollowUp: false, serviceLines: [] });
     const [fiber] = await db("services").insert({ clinic_id: clinicId, name: "Synthetic per-tooth service", category: "RESTORATIVE", reference_price: "1000.00", pricing_mode: "APPROVED_DEFAULT", pricing_unit: "PER_TOOTH" }).returning("*");
     const clinicalContext = ctx(doctorUserId, doctorPermissions, ["DOCTOR"]);
-    const proposedItem = { serviceId: fiber.id, description: "Explicit tooth proposal", estimatedCost: "1000.00" };
-    await expect(journey.saveVisit(clinicalContext, examVisit.id, { expectedVersion: examVisit.version, serviceLines: [], treatmentPlan: { expectedVersion: null, items: [proposedItem] } })).rejects.toMatchObject({ statusCode: 400 });
+    const proposedItem = { serviceId: fiber.id, description: "Explicit tooth proposal" };
+    await expect(journey.saveVisit(clinicalContext, examVisit.id, { expectedVersion: examVisit.version, serviceLines: [], treatmentPlan: { expectedVersion: null, items: [{ ...proposedItem, estimatedCost: "1000.00" }] } })).rejects.toMatchObject({ statusCode: 400 });
     examVisit = await journey.saveVisit(clinicalContext, examVisit.id, { expectedVersion: examVisit.version, outcome: "CONSULTATION_NO_PROCEDURE", serviceLines: [], treatmentPlan: { expectedVersion: null, items: [{ description: "Unassigned proposal" }] } });
     const originalItemId = examVisit.treatmentPlan.items[0].id;
     await expect(journey.saveVisit(clinicalContext, examVisit.id, { expectedVersion: examVisit.version, serviceLines: [], treatmentPlan: { expectedVersion: examVisit.treatmentPlan.version, items: [{ ...proposedItem, id: originalItemId }] } })).rejects.toMatchObject({ statusCode: 400 });
-    examVisit = await journey.saveVisit(clinicalContext, examVisit.id, { expectedVersion: examVisit.version, reason: "Initial dental examination", diagnosis: "Synthetic examination finding", outcome: "CONSULTATION_NO_PROCEDURE", serviceLines: [], treatmentPlan: { expectedVersion: examVisit.treatmentPlan.version, items: [{ ...proposedItem, id: originalItemId, toothNumber: 16 }, { ...proposedItem, toothNumber: 17, estimatedCost: "1200.00" }] } });
+    examVisit = await journey.saveVisit(clinicalContext, examVisit.id, { expectedVersion: examVisit.version, reason: "Initial dental examination", diagnosis: "Synthetic examination finding", outcome: "CONSULTATION_NO_PROCEDURE", serviceLines: [], treatmentPlan: { expectedVersion: examVisit.treatmentPlan.version, items: [{ ...proposedItem, id: originalItemId, toothNumber: 16 }, { ...proposedItem, toothNumber: 17 }] } });
     const toothItems = await db("treatment_plan_items").where({ treatment_plan_id: examVisit.treatmentPlan.id }).orderBy("sequence");
-    expect(toothItems.map(row => [row.tooth_number, row.pricing_unit_snapshot, row.estimated_cost])).toEqual([[16, "PER_TOOTH", "1000.00"], [17, "PER_TOOTH", "1200.00"]]);
+    expect(toothItems.map(row => [row.tooth_number, row.pricing_unit_snapshot, row.estimated_cost, row.approval_status])).toEqual([[16, "PER_TOOTH", null, "PENDING"], [17, "PER_TOOTH", null, "PENDING"]]);
     expect(await db("charges").where({ patient_id: examPatientId }).whereNot("source", "INITIAL_EXAMINATION")).toHaveLength(0);
     const active = (await journey.listAppointments(ctx(doctorUserId, doctorPermissions, ["DOCTOR"]), { date: "2026-10-20" })).items.find((row:any) => row.id === booked.id)!;
     await journey.completeVisit(ctx(doctorUserId, doctorPermissions, ["DOCTOR"]), examVisit.id, { expectedVisitVersion: examVisit.version, expectedAppointmentVersion: active.version });
@@ -808,7 +809,7 @@ describe.skipIf(!enabled)("Patient Journey V1 PostgreSQL integration", () => {
       reason: "Synthetic authorized cross-branch reschedule",
     })).resolves.toMatchObject({ branchId, version: hiddenAppointments[1].version + 1 });
 
-    const hiddenQueue = await journey.listAppointments(actor, { date: "2198-02-01" });
+    const hiddenQueue = await journey.listAppointments({ ...actor, roles: ["OWNER"] }, { date: "2198-02-01" });
     expect(hiddenQueue.items.map((item: any) => item.id)).not.toContain(hiddenAppointments[0].id);
 
     const authorizedSource = await journey.createAppointment(actor, {
@@ -1361,7 +1362,7 @@ describe.skipIf(!enabled)("Patient Journey V1 PostgreSQL integration", () => {
     const historyBeforeRefresh = await db("appointment_history").where({ appointment_id: appointmentId }).count<{ count: string }>("* as count").first();
     const auditBeforeRefresh = await db("audit_logs").where({ entity_id: appointmentId }).count<{ count: string }>("* as count").first();
     const refreshedCancellation = (await journey.listAppointments(
-      ctx(receptionUserId, ["appointments.view"], ["RECEPTION"]),
+      ctx(receptionUserId, ["appointments.view"], ["OWNER"]),
       { date: "2026-10-13" },
     )).items.find((item: any) => item.id === appointmentId);
     expect(refreshedCancellation).toMatchObject({
@@ -1405,17 +1406,23 @@ describe.skipIf(!enabled)("Patient Journey V1 PostgreSQL integration", () => {
     expect(visit.healthHistoryChanged).toBe(false);
     expect((await journey.startVisit(ctx(doctorUserId, doctorPermissions), appointment.id, { expectedVersion: appointment.version, healthHistoryChanged: false, medicalHistoryVersion: 1 })).id).toBe(visit.id);
     const patientService = new PatientService(new KnexPatientRepository(db), new KnexPatientUnitOfWork(db), new PostgresPatientHistoryReader(db));
+    const firstClinicalLineId = randomUUID();
+    const secondClinicalLineId = randomUUID();
     await expect(patientService.addDentalChartEvent(ctx(ownerId, doctorPermissions, ["OWNER"]), patientId, { toothNumber: 32, eventType: "FINDING", condition: "HEALTHY", surfaces: [], visitId: visit.id })).rejects.toMatchObject({ code: "PATIENT_INVALID_INPUT" });
     await patientService.addDentalChartEvent(ctx(doctorUserId, doctorPermissions, ["DOCTOR"]), patientId, { toothNumber: 32, eventType: "FINDING", condition: "CARIES", surfaces: ["OCCLUSAL"], visitId: visit.id, notes: "Synthetic chart fixture" });
     expect(await patientService.dentalChart(ctx(doctorUserId, doctorPermissions, ["DOCTOR"]), patientId)).toEqual(expect.arrayContaining([expect.objectContaining({ toothNumber: 32, eventType: "FINDING", condition: "CARIES", visitId: visit.id })]));
-    visit = await journey.saveVisit(ctx(doctorUserId, doctorPermissions), visit.id, { expectedVersion: visit.version, reason: "Routine fixture", diagnosis: "Fixture diagnosis", doctorNotes: "Private fixture note", administrativeHandoffNote: "Follow-up at reception", administrativeDiagnosisSummary: "Administrative-safe fixture", paymentNotes: "Collect after review", outcome: "PERFORMED_SERVICES", needsFollowUp: true, followUpReason: "Review treatment progress", recommendedDate: "2026-10-15", suggestedDurationMinutes: 30, preferredDoctorId: doctorId, followUpSpecialization: "PROSTHODONTICS_OTHER", followUpBookingPurpose: "GENERAL_FOLLOW_UP", followUpPreferredTimeMinutes: 1140, serviceLines: [{ serviceId, actualCharge: "1200.00", toothNumbers: [32], surfaces: ["OCCLUSAL"], note: null, zeroChargeReason: null }], treatmentPlan: { expectedVersion: null, notes: "Proposed only", items: [{ serviceId, description: "Future treatment", notes: null, toothNumber: 32, surfaces: ["OCCLUSAL"], priority: "HIGH", estimatedCost: "900.00", approvalStatus: "APPROVED", executionStatus: "PLANNED" }] } });
+    visit = await journey.saveVisit(ctx(doctorUserId, doctorPermissions), visit.id, { expectedVersion: visit.version, reason: "Routine fixture", diagnosis: "Fixture diagnosis", doctorNotes: "Private fixture note", administrativeHandoffNote: "Follow-up at reception", administrativeDiagnosisSummary: "Administrative-safe fixture", outcome: "PERFORMED_SERVICES", needsFollowUp: true, followUpReason: "Review treatment progress", recommendedDate: "2026-10-15", suggestedDurationMinutes: 30, preferredDoctorId: doctorId, followUpSpecialization: "PROSTHODONTICS_OTHER", followUpBookingPurpose: "GENERAL_FOLLOW_UP", followUpPreferredTimeMinutes: 1140, serviceLines: [{ clientLineId: firstClinicalLineId, serviceId, clinicalStatus: "COMPLETED", quantity: 1, toothNumbers: [32], surfaces: ["OCCLUSAL"], note: null }, { clientLineId: secondClinicalLineId, serviceId, clinicalStatus: "COMPLETED", quantity: 1, toothNumbers: [31], surfaces: ["BUCCAL"], note: "Distinct treatment on another tooth" }], treatmentPlan: { expectedVersion: null, notes: "Proposed only", items: [{ serviceId, description: "Future treatment", notes: null, toothNumber: 32, surfaces: ["OCCLUSAL"], priority: "HIGH", approvalStatus: "PENDING", executionStatus: "PLANNED" }] } });
     const reloadedDraft: any = await journey.getVisit(ctx(doctorUserId, doctorPermissions), appointment.id);
     expect(reloadedDraft).toMatchObject({ reason: "Routine fixture", diagnosis: "Fixture diagnosis", doctorNotes: "Private fixture note", status: "DRAFT" });
-    expect(reloadedDraft.serviceLines).toEqual([expect.objectContaining({ serviceId, actualCharge: "1200.00", toothNumbers: [32], surfaces: ["OCCLUSAL"] })]);
-    visit = await journey.saveVisit(ctx(doctorUserId, doctorPermissions), visit.id, { expectedVersion: reloadedDraft.version, reason: "Routine fixture", diagnosis: "Fixture diagnosis", doctorNotes: "Private fixture note", administrativeHandoffNote: "Follow-up at reception", administrativeDiagnosisSummary: "Administrative-safe fixture", paymentNotes: "Collect after review", outcome: "PERFORMED_SERVICES", needsFollowUp: true, followUpReason: "Review treatment progress", recommendedDate: "2026-10-15", suggestedDurationMinutes: 30, preferredDoctorId: doctorId, followUpSpecialization: "PROSTHODONTICS_OTHER", followUpBookingPurpose: "GENERAL_FOLLOW_UP", followUpPreferredTimeMinutes: 1140, serviceLines: [{ serviceId, actualCharge: "1200.00", toothNumbers: [32], surfaces: ["OCCLUSAL"], note: null, zeroChargeReason: null }], treatmentPlan: { expectedVersion: reloadedDraft.treatmentPlan.version, notes: "Persistent patient plan", items: [{ id: reloadedDraft.treatmentPlan.items[0].id, serviceId, description: "Updated future treatment", notes: null, toothNumber: 32, surfaces: ["OCCLUSAL"], priority: "HIGH", estimatedCost: "950.00", approvalStatus: "APPROVED", executionStatus: "PLANNED" }] } });
+    expect(reloadedDraft.serviceLines).toEqual(expect.arrayContaining([
+      expect.objectContaining({ clientLineId: firstClinicalLineId, serviceId, clinicalStatus: "COMPLETED", quantity: 1, toothNumbers: [32], surfaces: ["OCCLUSAL"] }),
+      expect.objectContaining({ clientLineId: secondClinicalLineId, serviceId, clinicalStatus: "COMPLETED", quantity: 1, toothNumbers: [31], surfaces: ["BUCCAL"] }),
+    ]));
+    expect(reloadedDraft.serviceLines.every((line: any) => line.actualCharge === undefined)).toBe(true);
+    visit = await journey.saveVisit(ctx(doctorUserId, doctorPermissions), visit.id, { expectedVersion: reloadedDraft.version, reason: "Routine fixture", diagnosis: "Fixture diagnosis", doctorNotes: "Private fixture note", administrativeHandoffNote: "Follow-up at reception", administrativeDiagnosisSummary: "Administrative-safe fixture", outcome: "PERFORMED_SERVICES", needsFollowUp: true, followUpReason: "Review treatment progress", recommendedDate: "2026-10-15", suggestedDurationMinutes: 30, preferredDoctorId: doctorId, followUpSpecialization: "PROSTHODONTICS_OTHER", followUpBookingPurpose: "GENERAL_FOLLOW_UP", followUpPreferredTimeMinutes: 1140, serviceLines: [{ clientLineId: firstClinicalLineId, serviceId, clinicalStatus: "COMPLETED", quantity: 1, toothNumbers: [32], surfaces: ["OCCLUSAL"], note: null }, { clientLineId: secondClinicalLineId, serviceId, clinicalStatus: "COMPLETED", quantity: 1, toothNumbers: [31], surfaces: ["BUCCAL"], note: "Distinct treatment on another tooth" }], treatmentPlan: { expectedVersion: reloadedDraft.treatmentPlan.version, notes: "Persistent patient plan", items: [{ id: reloadedDraft.treatmentPlan.items[0].id, serviceId, description: "Updated future treatment", notes: null, toothNumber: 32, surfaces: ["OCCLUSAL"], priority: "HIGH", approvalStatus: "PENDING", executionStatus: "PLANNED" }] } });
     expect(await db("treatment_plans").where({ clinic_id: clinicId, patient_id: patientId }).whereIn("status", ["PROPOSED", "IN_PROGRESS"]).count<{count:string}>("* as count").first()).toMatchObject({count:"1"});
     expect(await db("treatment_plan_revisions").where({ clinic_id: clinicId, treatment_plan_id: visit.treatmentPlan.id }).count<{count:string}>("* as count").first()).toMatchObject({count:"2"});
-    expect(visit.treatmentPlan.items).toEqual([expect.objectContaining({ description: "Updated future treatment", executionStatus: "PLANNED", estimatedCost: "950.00" })]);
+    expect(visit.treatmentPlan.items).toEqual([expect.objectContaining({ description: "Updated future treatment", executionStatus: "PLANNED", approvalStatus: "PENDING" })]);
     const appointmentAfterStart = (await journey.listAppointments(ctx(ownerId, ownerPermissions), { date: "2026-10-12" })).items.find((item: any) => item.id === appointment.id);
     expect(appointmentAfterStart).toBeDefined();
     visit = await journey.completeVisit(ctx(doctorUserId, doctorPermissions), visit.id, { expectedVisitVersion: visit.version, expectedAppointmentVersion: appointmentAfterStart!.version });
@@ -1426,16 +1433,20 @@ describe.skipIf(!enabled)("Patient Journey V1 PostgreSQL integration", () => {
     const visitWithAddendum: any = await journey.getVisit(ctx(doctorUserId, doctorPermissions), appointment.id);
     expect(visitWithAddendum.addenda).toEqual([expect.objectContaining({ clarification: "Synthetic post-completion clarification", reason: "Correct a documented detail without rewriting history" })]);
     expect((await journey.completeVisit(ctx(doctorUserId, doctorPermissions), visit.id, { expectedVisitVersion: visit.version, expectedAppointmentVersion: appointmentAfterStart!.version })).id).toBe(visit.id);
-    expect(await db("charges").where({ clinic_id: clinicId, visit_id: visit.id }).count<{ count: string }>("* as count").first()).toMatchObject({ count: "1" });
+    expect(await db("charges").where({ clinic_id: clinicId, visit_id: visit.id }).count<{ count: string }>("* as count").first()).toMatchObject({ count: "0" });
+    const clinicalBilling = new TreatmentBillingService(new TreatmentBillingRepository(db), () => now);
+    const completedLines = await db("visit_service_lines").where({ clinic_id: clinicId, visit_id: visit.id }).orderBy("created_at");
+    for (const line of completedLines) await clinicalBilling.activateClinicalService(ctx(receptionUserId, ["treatment_billing.activate", "patient_accounts.view"], ["RECEPTION"]), line.id, { branchId, idempotencyKey: `journey-clinical-${line.id}` });
+    expect(await db("charges").where({ clinic_id: clinicId, visit_id: visit.id }).count<{ count: string }>("* as count").first()).toMatchObject({ count: "2" });
     expect(await db("follow_up_tasks").where({ clinic_id: clinicId, source_visit_id: visit.id }).count<{ count: string }>("* as count").first()).toMatchObject({ count: "1" });
     const handoffs: any[] = await journey.receptionHandoffs(ctx(ownerId, ownerPermissions), { status: "PENDING" });
     const handoff = handoffs.find((item) => item.visit_id === visit.id);
-    expect(handoff).toMatchObject({ patient_id: patientId, amount_due: "1200.00", follow_up_needed: true, status: "PENDING" });
+    expect(handoff).toMatchObject({ patient_id: patientId, amount_due: "0.00", follow_up_needed: true, status: "PENDING" });
     expect(await journey.acknowledgeReceptionHandoff(ctx(ownerId, ownerPermissions), handoff.id)).toMatchObject({ status: "ACKNOWLEDGED" });
     const receptionProjection: any = await journey.getVisit(ctx(ownerId, ["visits.view"]), appointment.id);
-    expect(receptionProjection.diagnosis).toBeUndefined(); expect(receptionProjection.doctorNotes).toBeUndefined(); expect(receptionProjection.serviceLines[0].actualCharge).toBe("1200.00");
+    expect(receptionProjection.diagnosis).toBeUndefined(); expect(receptionProjection.doctorNotes).toBeUndefined(); expect(receptionProjection.serviceLines).toHaveLength(2); expect(receptionProjection.serviceLines.every((line:any)=>line.actualCharge==="600.00")).toBe(true);
     const doctorProjection: any = await journey.getVisit(ctx(doctorUserId, doctorPermissions), appointment.id); expect(doctorProjection.diagnosis).toBe("Fixture diagnosis");
-    const doctorJourney: any = await journey.patientJourney(ctx(doctorUserId, [...doctorPermissions, "patients.view"]), patientId); expect(doctorJourney.treatmentPlans[0].items).toEqual([expect.objectContaining({ toothNumber: 32, surfaces: ["OCCLUSAL"], priority: "HIGH", estimatedCost: "950.00", approvalStatus: "APPROVED", executionStatus: "PLANNED" })]);
+    const doctorJourney: any = await journey.patientJourney(ctx(doctorUserId, [...doctorPermissions, "patients.view"]), patientId); expect(doctorJourney.treatmentPlans[0].items).toEqual([expect.objectContaining({ toothNumber: 32, surfaces: ["OCCLUSAL"], priority: "HIGH", approvalStatus: "PENDING", executionStatus: "PLANNED" })]); expect(doctorJourney.treatmentPlans[0].items[0]).not.toHaveProperty("estimatedCost");
     const callCenterJourney: any = await journey.patientJourney(ctx(ownerId, ["patients.view"]), patientId); expect(callCenterJourney.treatmentPlans).toEqual([]);
     expect(callCenterJourney.bookingContext).toMatchObject({ classification: "RETURNING", lastCompletedVisit: { doctorId, doctorName: expect.any(String), purpose: "GENERAL_FOLLOW_UP" } });
     expect(JSON.stringify(callCenterJourney.bookingContext)).not.toContain("Fixture diagnosis");

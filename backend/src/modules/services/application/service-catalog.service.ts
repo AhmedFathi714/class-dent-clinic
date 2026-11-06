@@ -18,7 +18,20 @@ export class ServiceCatalogService {
   private duration(value: unknown) { if (value === null || value === undefined || value === "") return null; const number = Number(value); if (!Number.isInteger(number) || number < 1 || number > 720) throw this.invalid("defaultDurationMinutes"); return number; }
   private price(value: unknown) { if (typeof value !== "string" || !/^\d+(?:\.\d{1,2})?$/.test(value)) throw this.invalid("referencePrice"); const [whole, fraction = ""] = value.split("."); if (whole.length > 10) throw this.invalid("referencePrice"); return `${BigInt(whole)}.${fraction.padEnd(2, "0")}`; }
   private pricingMode(value: unknown): ServicePricingMode { if (value === undefined || value === "") return "MANUAL_REQUIRED"; if (value !== "MANUAL_REQUIRED" && value !== "APPROVED_DEFAULT") throw this.invalid("pricingMode"); return value; }
-  private project(context: AuthContext, item: ClinicService) { if (!context.roles.includes("CALL_CENTER") || context.roles.includes("OWNER")) return item; const { referencePrice: _referencePrice, pricingMode: _pricingMode, restoration: _restoration, sourcePriceNote: _sourcePriceNote, ...safe } = item; return safe; }
+  private project(context: AuthContext, item: ClinicService) {
+    const moneyHidden = context.roles.some((role) => role === "CALL_CENTER" || role === "DOCTOR") && !context.roles.includes("OWNER");
+    if (!moneyHidden) return item;
+    const { referencePrice: _referencePrice, pricingMode: _pricingMode, sourcePriceNote: _sourcePriceNote, restoration, ...safe } = item;
+    return {
+      ...safe,
+      restoration: restoration ? {
+        mode: restoration.mode,
+        materialCode: restoration.materialCode,
+        materialName: restoration.materialName,
+        supportedModes: restoration.supportedModes,
+      } : null,
+    };
+  }
   private uuid(value: string) { if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value)) throw this.invalid("id"); }
   private invalid(field: string) { return new AppError(`Invalid ${field}`, 400, "SERVICE_INVALID_INPUT", { field }); }
 }

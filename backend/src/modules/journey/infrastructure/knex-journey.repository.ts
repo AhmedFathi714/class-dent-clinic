@@ -6,7 +6,6 @@ import { centsToMoney, moneyToCents, normalizeMoney } from "../../../shared/mone
 import { AppError } from "../../../shared/errors/appError";
 import { doctorCanAccessCurrentPatient } from "../../../shared/authorization/doctor-patient-access";
 import type { VisitDraftInput } from "../journey.types";
-import { restorationTotal } from "../domain/restoration-pricing";
 
 type Connection = Knex | Knex.Transaction;
 type Row = Record<string, any>;
@@ -669,7 +668,6 @@ export class KnexJourneyRepository {
       else await this.connection("orthodontic_follow_up_notes").insert({ clinic_id: clinicId, case_id: orthodonticCase.id, visit_id: visitId, author_doctor_id: visit.doctor_id, ...fields });
       await this.audit(clinicId, actor, "ORTHODONTIC_NOTE_DRAFT_SAVED", "VISIT", visitId, { changedFields: ["orthodonticNote"] });
     }
-    const previousServiceLines = await this.connection("visit_service_lines").where({ clinic_id: clinicId, visit_id: visitId });
     const visitContext = await this.connection("visits").select("patient_id", "doctor_id", "branch_id").where({ clinic_id: clinicId, id: visitId }).first();
     await this.connection("visit_service_lines").where({ clinic_id: clinicId, visit_id: visitId }).delete();
     for (const line of draft.serviceLines) {
@@ -679,30 +677,11 @@ export class KnexJourneyRepository {
         throw Object.assign(new Error("SERVICE_SINGLE_TOOTH_REQUIRED"), { code: "SERVICE_SINGLE_TOOTH_REQUIRED" });
       if (["RESTORATIVE", "ENDODONTIC", "SURGERY", "PROSTHODONTIC", "IMPLANTOLOGY"].includes(service.category) && line.toothNumbers.length === 0) throw Object.assign(new Error("SERVICE_TEETH_REQUIRED"), { code: "SERVICE_TEETH_REQUIRED" });
       const config = await this.connection("service_restoration_configs").where({ clinic_id: clinicId, service_id: service.id }).first();
-      let restorationSnapshot: Record<string, unknown> = {};
-      let priceSource = service.pricing_mode === "APPROVED_DEFAULT" && service.reference_price != null && moneyToCents(service.reference_price) === moneyToCents(line.actualCharge) ? "APPROVED_DEFAULT" : "MANUAL";
       if (config) {
-        if (!line.restoration) throw Object.assign(new Error("RESTORATION_PRICING_REQUIRED"), { code: "RESTORATION_PRICING_REQUIRED" });
-        if (line.restoration.mode !== config.restoration_mode || line.restoration.materialCode !== config.material_code) throw Object.assign(new Error("RESTORATION_SCOPE_MISMATCH"), { code: "RESTORATION_SCOPE_MISMATCH" });
-        const rate = await this.connection("restoration_material_rate_versions").where({ clinic_id: clinicId, id: line.restoration.priceVersionId, material_code: config.material_code }).first();
-        if (!rate || !rate.supported_modes.includes(config.restoration_mode)) throw Object.assign(new Error("RESTORATION_PRICE_VERSION_INVALID"), { code: "RESTORATION_PRICE_VERSION_INVALID" });
-        const currentRate = await this.connection("restoration_material_rate_versions").where({ clinic_id: clinicId, material_code: config.material_code }).orderBy("revision", "desc").first();
-        const previous = previousServiceLines.find((value) => value.client_line_id === line.clientLineId);
-        if (rate.id !== currentRate?.id && previous?.catalog_price_version_id !== rate.id) throw Object.assign(new Error("RESTORATION_PRICE_VERSION_STALE"), { code: "RESTORATION_PRICE_VERSION_STALE" });
-        const computedTotal = restorationTotal(line.restoration.mode, line.restoration.authorizedUnitPrice, line.restoration.prostheticUnitCount);
-        if (moneyToCents(computedTotal) !== moneyToCents(line.actualCharge)) throw Object.assign(new Error("RESTORATION_TOTAL_MISMATCH"), { code: "RESTORATION_TOTAL_MISMATCH" });
-        priceSource = moneyToCents(rate.unit_price) === moneyToCents(line.restoration.authorizedUnitPrice) ? "APPROVED_DEFAULT" : "MANUAL";
-        restorationSnapshot = {
-          restoration_mode: config.restoration_mode,
-          restoration_material_code: config.material_code,
-          catalog_price_version_id: rate.id,
-          prosthetic_unit_count: line.restoration.prostheticUnitCount,
-          reference_unit_price: rate.unit_price,
-          authorized_unit_price: line.restoration.authorizedUnitPrice,
-          pricing_acceptance_context: JSON.stringify({ source: "ASSIGNED_DOCTOR_VISIT_DRAFT", actorUserId: actor }),
-        };
-      } else if (line.restoration) {
-        throw Object.assign(new Error("RESTORATION_SERVICE_MISMATCH"), { code: "RESTORATION_SERVICE_MISMATCH" });
+        if (
+          (config.restoration_mode === "SINGLE_CROWN" && line.quantity !== 1) ||
+          (config.restoration_mode === "BRIDGE" && line.quantity < 2)
+        ) throw Object.assign(new Error("RESTORATION_QUANTITY_INVALID"), { code: "RESTORATION_QUANTITY_INVALID" });
       }
       if (line.treatmentPlanItemId) {
         const planned = await this.connection("treatment_plan_items as item")
@@ -734,7 +713,7 @@ export class KnexJourneyRepository {
           if (unpaidUpfront) throw Object.assign(new Error("TREATMENT_UPFRONT_PAYMENT_REQUIRED"), { code: "TREATMENT_UPFRONT_PAYMENT_REQUIRED" });
         }
       }
-      await this.connection("visit_service_lines").insert({ clinic_id: clinicId, visit_id: visitId, client_line_id: line.clientLineId, treatment_plan_item_id: line.treatmentPlanItemId, execution_outcome: line.executionOutcome, service_id: service.id, service_name_snapshot: service.name, reference_price: service.reference_price, actual_charge: centsToMoney(moneyToCents(line.actualCharge)), price_source: priceSource, tooth_numbers: line.toothNumbers, surfaces: line.surfaces, note: line.note, zero_charge_reason: line.zeroChargeReason, ...restorationSnapshot });
+      await this.connection("visit_service_lines").insert({ clinic_id: clinicId, visit_id: visitId, client_line_id: line.clientLineId, treatment_plan_item_id: line.treatmentPlanItemId, execution_outcome: line.executionOutcome, service_id: service.id, service_name_snapshot: service.name, reference_price: service.reference_price, actual_charge: null, price_source: "MANUAL", clinical_status: line.clinicalStatus, quantity: line.quantity, tooth_numbers: line.toothNumbers, surfaces: line.surfaces, note: line.note, zero_charge_reason: null });
     }
     if (draft.treatmentPlan) {
       const visit = await this.connection("visits").select("patient_id", "doctor_id").where({ clinic_id: clinicId, id: visitId }).first();
@@ -787,14 +766,14 @@ export class KnexJourneyRepository {
         const pricingUnit = existingItem && existingItem.service_id === item.serviceId ? existingItem.pricing_unit_snapshot : service?.pricing_unit ?? null;
         if (pricingUnit === "PER_TOOTH" && item.toothNumber == null)
           throw Object.assign(new Error("SERVICE_SINGLE_TOOTH_REQUIRED"), { code: "SERVICE_SINGLE_TOOTH_REQUIRED" });
-        const values = { service_id: item.serviceId, description: item.description, notes: item.notes, tooth_number: item.toothNumber, surfaces: item.surfaces, priority: item.priority, estimated_cost: item.estimatedCost, approval_status: item.approvalStatus, execution_status: item.executionStatus };
+        const values = { service_id: item.serviceId, description: item.description, notes: item.notes, tooth_number: item.toothNumber, surfaces: item.surfaces, priority: item.priority, estimated_cost: item.estimatedCost, approval_status: existingItem?.approval_status ?? "PENDING", execution_status: item.executionStatus };
         if (item.id) {
           if (!existingIds.has(item.id)) throw Object.assign(new Error("TREATMENT_PLAN_ITEM_NOT_FOUND"), { code: "TREATMENT_PLAN_ITEM_NOT_FOUND" });
           const persisted = existingItems.find((value) => value.id === item.id);
           const hasDurableHistory = Boolean(await this.connection("treatment_billing_units").where({ clinic_id: clinicId, treatment_plan_item_id: item.id }).first()) || Boolean(await this.connection("clinical_executions").where({ clinic_id: clinicId, treatment_plan_item_id: item.id }).first());
           if (hasDurableHistory && persisted) {
             const stableBefore = JSON.stringify({ serviceId: persisted.service_id, description: persisted.description, notes: persisted.notes ?? null, toothNumber: persisted.tooth_number == null ? null : Number(persisted.tooth_number), surfaces: [...(persisted.surfaces ?? [])].sort(), priority: persisted.priority, estimatedCost: persisted.estimated_cost == null ? null : money(persisted.estimated_cost), approvalStatus: persisted.approval_status, executionStatus: persisted.execution_status });
-            const stableAfter = JSON.stringify({ serviceId: item.serviceId, description: item.description, notes: item.notes ?? null, toothNumber: item.toothNumber == null ? null : Number(item.toothNumber), surfaces: [...(item.surfaces ?? [])].sort(), priority: item.priority, estimatedCost: item.estimatedCost == null ? null : money(item.estimatedCost), approvalStatus: item.approvalStatus, executionStatus: item.executionStatus });
+            const stableAfter = JSON.stringify({ serviceId: item.serviceId, description: item.description, notes: item.notes ?? null, toothNumber: item.toothNumber == null ? null : Number(item.toothNumber), surfaces: [...(item.surfaces ?? [])].sort(), priority: item.priority, estimatedCost: item.estimatedCost == null ? null : money(item.estimatedCost), approvalStatus: existingItem?.approval_status ?? "PENDING", executionStatus: item.executionStatus });
             if (stableBefore !== stableAfter) throw Object.assign(new Error("TREATMENT_PLAN_ITEM_READ_ONLY"), { code: "TREATMENT_PLAN_ITEM_READ_ONLY" });
           }
           await this.connection("treatment_plan_items").where({ clinic_id: clinicId, treatment_plan_id: plan.id, id: item.id }).update({ ...values, pricing_unit_snapshot: pricingUnit });
@@ -851,10 +830,10 @@ export class KnexJourneyRepository {
         billingRelationships = new Map(scope.map((item) => [item.service_id, item.billing_relationship]));
       }
     }
-    const billableLines = [];
     let recognizedTreatmentTermTotal = 0n;
     let recognizedTreatmentTermCount = 0;
     for (const line of lines) {
+      if (line.clinical_status === "PLANNED") continue;
       let relationship = activeAgreement ? billingRelationships.get(line.service_id) : "SEPARATE_BILLABLE_SERVICE";
       const independentlyAuthorized = line.treatment_plan_item_id ? await this.connection("treatment_billing_units").where({ clinic_id: clinicId, treatment_plan_item_id: line.treatment_plan_item_id, status: "ACTIVE" }).first() : null;
       if (!relationship && independentlyAuthorized) relationship = "SEPARATE_BILLABLE_SERVICE";
@@ -892,10 +871,8 @@ export class KnexJourneyRepository {
         continue;
       }
       if (relationship === "INCLUDED_IN_AGREEMENT" && activeAgreement) continue;
-      await this.connection("charges").insert({ clinic_id: clinicId, patient_id: row.patient_id, visit_id: visitId, service_line_id: line.id, doctor_id: row.doctor_id, service_id: line.service_id, service_name_snapshot: line.service_name_snapshot, tooth_numbers: line.tooth_numbers ?? [], surfaces: line.surfaces ?? [], source: "PERFORMED_SERVICE", amount: line.actual_charge, finalized_at: now }).onConflict("service_line_id").ignore();
-      billableLines.push(line);
     }
-    const total = centsToMoney(billableLines.reduce((sum, line) => sum + moneyToCents(line.actual_charge), recognizedTreatmentTermTotal));
+    const total = centsToMoney(recognizedTreatmentTermTotal);
     const visitSummary = lines.map((line) => line.service_name_snapshot).join("، ") || row.administrative_handoff_note || (interrupted ? "تم إيقاف الجلسة قبل الإكمال بدون خدمات مالية" : "تم إنهاء الزيارة بدون خدمات مالية");
     await this.connection("reception_handoffs").insert({
       clinic_id: clinicId, branch_id: row.branch_id, visit_id: visitId, appointment_id: row.appointment_id,
@@ -930,7 +907,7 @@ export class KnexJourneyRepository {
       if (task) await this.audit(clinicId, actor, "FOLLOW_UP_CREATED", "FOLLOW_UP_TASK", task.id, { sourceVisitId: visitId });
     }
     await this.audit(clinicId, actor, interrupted ? "VISIT_INTERRUPTED" : "VISIT_COMPLETED", "VISIT", visitId, { appointmentId: row.appointment_id, serviceLineCount: lines.length, interruptionReason: interruptionReason ?? null });
-    if (billableLines.length > 0 || recognizedTreatmentTermCount > 0) await this.audit(clinicId, actor, "CHARGE_FINALIZED", "VISIT", visitId, { directServiceLineCount: billableLines.length, recognizedTreatmentTermCount });
+    if (recognizedTreatmentTermCount > 0) await this.audit(clinicId, actor, "CHARGE_FINALIZED", "VISIT", visitId, { directServiceLineCount: 0, recognizedTreatmentTermCount });
     return this.visitById(clinicId, visitId);
   }
 
@@ -1605,6 +1582,6 @@ export class KnexJourneyRepository {
     const orthodonticNote = await this.connection("orthodontic_follow_up_notes").where({ clinic_id: row.clinic_id, visit_id: row.id }).first();
     const initialExamination = await this.initialExaminationState(row.clinic_id, row.appointment_id);
     const addenda = await this.connection("clinical_visit_addenda as addendum").select("addendum.id", "addendum.clarification", "addendum.reason", "addendum.created_at as createdAt", "employee.full_name as authorDoctorName").join("doctor_profiles as doctor", function joinDoctor(){this.on("doctor.id","=","addendum.author_doctor_id").andOn("doctor.clinic_id","=","addendum.clinic_id");}).join("employees as employee", function joinEmployee(){this.on("employee.id","=","doctor.employee_id").andOn("employee.clinic_id","=","doctor.clinic_id");}).where({"addendum.clinic_id":row.clinic_id,"addendum.visit_id":row.id}).orderBy("addendum.created_at").orderBy("addendum.id");
-    return { followUpPlanItemId: row.follow_up_plan_item_id, followUpPlanVersion: row.follow_up_plan_version, id: row.id, appointmentId: row.appointment_id, patientId: row.patient_id, doctorId: row.doctor_id, doctorName: row.doctor_name, purpose: row.purpose, branchId: row.branch_id, initialExamination, healthHistoryChanged: row.health_history_changed, healthHistoryVersion: row.health_history_version, healthHistoryReviewedAt: row.health_history_reviewed_at, caseContextReviewedAt: row.case_context_reviewed_at, caseContextReviewedBy: row.case_context_reviewed_by, reviewedCaseId: row.reviewed_case_id, reviewedCaseVersion: row.reviewed_case_version, reviewedPlanId: row.reviewed_plan_id, reviewedPlanVersion: row.reviewed_plan_version, caseContextVisitVersion: row.case_context_visit_version, reason: row.reason, diagnosis: row.diagnosis, doctorNotes: row.doctor_notes, administrativeHandoffNote: row.administrative_handoff_note, administrativeDiagnosisSummary: row.administrative_diagnosis_summary, paymentNotes: row.payment_notes, needsFollowUp: row.needs_follow_up, followUpReason: row.follow_up_reason, recommendedDate: row.recommended_date ? dateOnly(row.recommended_date) : null, suggestedDurationMinutes: row.suggested_duration_minutes, preferredDoctorId: row.preferred_doctor_id, followUpSpecialization: row.follow_up_specialization, followUpBookingPurpose: row.follow_up_booking_purpose, followUpPreferredTimeMinutes: row.follow_up_preferred_time_minutes, outcome: row.outcome, status: row.status, completionType: row.completion_type, interruptionReason: row.interruption_reason, interruptedAt: row.interrupted_at, version: row.version, startedAt: row.started_at, endedAt: row.ended_at, addenda, serviceLines: lines.map((line) => ({ id: line.id, clientLineId: line.client_line_id, treatmentPlanItemId: line.treatment_plan_item_id, executionOutcome: line.execution_outcome, serviceId: line.service_id, serviceName: line.service_name_snapshot, referencePrice: line.reference_price == null ? null : money(line.reference_price), actualCharge: money(line.actual_charge), priceSource: line.price_source, toothNumbers: line.tooth_numbers ?? [], surfaces: line.surfaces ?? [], note: line.note, zeroChargeReason: line.zero_charge_reason, restoration: line.restoration_mode ? { mode: line.restoration_mode, materialCode: line.restoration_material_code, priceVersionId: line.catalog_price_version_id, prostheticUnitCount: Number(line.prosthetic_unit_count), referenceUnitPrice: money(line.reference_unit_price), authorizedUnitPrice: money(line.authorized_unit_price), acceptanceContext: line.pricing_acceptance_context } : null })), treatmentPlan: plan ? { id: plan.id, notes: plan.notes, status: plan.status, version: plan.version, items: projectedPlanItems } : null, orthodonticNote: orthodonticNote ? { id: orthodonticNote.id, mainNote: orthodonticNote.main_note, upperArchNote: orthodonticNote.upper_arch_note, lowerArchNote: orthodonticNote.lower_arch_note, patientInstructions: orthodonticNote.patient_instructions, nextStepNote: orthodonticNote.next_step_note, status: orthodonticNote.status, version: orthodonticNote.version, finalizedAt: orthodonticNote.finalized_at } : null };
+    return { followUpPlanItemId: row.follow_up_plan_item_id, followUpPlanVersion: row.follow_up_plan_version, id: row.id, appointmentId: row.appointment_id, patientId: row.patient_id, doctorId: row.doctor_id, doctorName: row.doctor_name, purpose: row.purpose, branchId: row.branch_id, initialExamination, healthHistoryChanged: row.health_history_changed, healthHistoryVersion: row.health_history_version, healthHistoryReviewedAt: row.health_history_reviewed_at, caseContextReviewedAt: row.case_context_reviewed_at, caseContextReviewedBy: row.case_context_reviewed_by, reviewedCaseId: row.reviewed_case_id, reviewedCaseVersion: row.reviewed_case_version, reviewedPlanId: row.reviewed_plan_id, reviewedPlanVersion: row.reviewed_plan_version, caseContextVisitVersion: row.case_context_visit_version, reason: row.reason, diagnosis: row.diagnosis, doctorNotes: row.doctor_notes, administrativeHandoffNote: row.administrative_handoff_note, administrativeDiagnosisSummary: row.administrative_diagnosis_summary, paymentNotes: row.payment_notes, needsFollowUp: row.needs_follow_up, followUpReason: row.follow_up_reason, recommendedDate: row.recommended_date ? dateOnly(row.recommended_date) : null, suggestedDurationMinutes: row.suggested_duration_minutes, preferredDoctorId: row.preferred_doctor_id, followUpSpecialization: row.follow_up_specialization, followUpBookingPurpose: row.follow_up_booking_purpose, followUpPreferredTimeMinutes: row.follow_up_preferred_time_minutes, outcome: row.outcome, status: row.status, completionType: row.completion_type, interruptionReason: row.interruption_reason, interruptedAt: row.interrupted_at, version: row.version, startedAt: row.started_at, endedAt: row.ended_at, addenda, serviceLines: lines.map((line) => ({ id: line.id, clientLineId: line.client_line_id, treatmentPlanItemId: line.treatment_plan_item_id, executionOutcome: line.execution_outcome, clinicalStatus: line.clinical_status, quantity: Number(line.quantity ?? 1), serviceId: line.service_id, serviceName: line.service_name_snapshot, referencePrice: line.reference_price == null ? null : money(line.reference_price), actualCharge: line.actual_charge == null ? null : money(line.actual_charge), priceSource: line.price_source, toothNumbers: line.tooth_numbers ?? [], surfaces: line.surfaces ?? [], note: line.note, zeroChargeReason: line.zero_charge_reason, restoration: line.restoration_mode ? { mode: line.restoration_mode, materialCode: line.restoration_material_code, priceVersionId: line.catalog_price_version_id, prostheticUnitCount: Number(line.prosthetic_unit_count), referenceUnitPrice: money(line.reference_unit_price), authorizedUnitPrice: money(line.authorized_unit_price), acceptanceContext: line.pricing_acceptance_context } : null })), treatmentPlan: plan ? { id: plan.id, notes: plan.notes, status: plan.status, version: plan.version, items: projectedPlanItems } : null, orthodonticNote: orthodonticNote ? { id: orthodonticNote.id, mainNote: orthodonticNote.main_note, upperArchNote: orthodonticNote.upper_arch_note, lowerArchNote: orthodonticNote.lower_arch_note, patientInstructions: orthodonticNote.patient_instructions, nextStepNote: orthodonticNote.next_step_note, status: orthodonticNote.status, version: orthodonticNote.version, finalizedAt: orthodonticNote.finalized_at } : null };
   }
 }

@@ -18,6 +18,8 @@ export class TreatmentBillingRepository {
         "item.*", "plan.patient_id", "plan.doctor_id", "plan.status as plan_status", "plan.version as plan_version",
         "plan.source_visit_id", "source_visit.branch_id as source_visit_branch_id",
         "source_case.origin_branch_id as source_case_branch_id", "service.name as service_name",
+        "service.reference_price as service_reference_price", "service.pricing_mode as service_pricing_mode",
+        "service.pricing_unit as service_pricing_unit", "service.status as service_status",
         this.connection.raw(`(
           select count(*)::int
           from orthodontic_cases as linked_case
@@ -114,9 +116,107 @@ export class TreatmentBillingRepository {
       .first("scope.id"));
   }
 
+  clinicalServiceLines(clinicId: string, patientId: string, branchIds: string[]) {
+    if (!branchIds.length) return [];
+    return this.connection("visit_service_lines as line")
+      .select(
+        "line.id", "line.client_line_id", "line.service_id", "line.service_name_snapshot",
+        "line.clinical_status", "line.quantity", "line.tooth_numbers", "line.surfaces", "line.note",
+        "visit.id as visit_id", "visit.branch_id", "visit.patient_id", "visit.doctor_id", "visit.ended_at",
+        "service.reference_price", "service.pricing_mode", "service.pricing_unit",
+        "config.restoration_mode", "config.material_code",
+        "charge.id as charge_id", "charge.amount as charge_amount",
+      )
+      .join("visits as visit", function () { this.on("visit.id", "=", "line.visit_id").andOn("visit.clinic_id", "=", "line.clinic_id"); })
+      .join("services as service", function () { this.on("service.id", "=", "line.service_id").andOn("service.clinic_id", "=", "line.clinic_id"); })
+      .leftJoin("service_restoration_configs as config", function () { this.on("config.service_id", "=", "line.service_id").andOn("config.clinic_id", "=", "line.clinic_id"); })
+      .leftJoin("charges as charge", function () { this.on("charge.service_line_id", "=", "line.id").andOn("charge.clinic_id", "=", "line.clinic_id").andOnVal("charge.status", "=", "ACTIVE"); })
+      .where({ "line.clinic_id": clinicId, "line.clinical_status": "COMPLETED", "visit.patient_id": patientId, "visit.status": "COMPLETED" })
+      .whereNull("line.treatment_plan_item_id")
+      .whereIn("visit.branch_id", branchIds)
+      .orderBy("visit.ended_at", "desc")
+      .orderBy("line.created_at", "asc");
+  }
+
+  clinicalServiceLineForUpdate(clinicId: string, lineId: string) {
+    return this.connection("visit_service_lines as line")
+      .select(
+        "line.*", "visit.branch_id", "visit.patient_id", "visit.doctor_id", "visit.status as visit_status",
+        "service.reference_price", "service.pricing_mode", "service.pricing_unit", "service.status as service_status",
+        "config.restoration_mode", "config.material_code",
+      )
+      .join("visits as visit", function () { this.on("visit.id", "=", "line.visit_id").andOn("visit.clinic_id", "=", "line.clinic_id"); })
+      .join("services as service", function () { this.on("service.id", "=", "line.service_id").andOn("service.clinic_id", "=", "line.clinic_id"); })
+      .leftJoin("service_restoration_configs as config", function () { this.on("config.service_id", "=", "line.service_id").andOn("config.clinic_id", "=", "line.clinic_id"); })
+      .where({ "line.clinic_id": clinicId, "line.id": lineId })
+      .forUpdate("line")
+      .first();
+  }
+
+  chargeByServiceLine(clinicId: string, lineId: string) {
+    return this.connection("charges")
+      .where({ clinic_id: clinicId, service_line_id: lineId, status: "ACTIVE" })
+      .first();
+  }
+
+  latestRestorationRate(clinicId: string, materialCode: string, mode: string) {
+    return this.connection("restoration_material_rate_versions")
+      .where({ clinic_id: clinicId, material_code: materialCode })
+      .whereRaw("? = any(supported_modes)", [mode])
+      .orderBy("revision", "desc")
+      .first();
+  }
+
+  async activateClinicalServiceLine(line: Row, amount: string, actorUserId: string, now: Date, pricing: Row) {
+    await this.connection("visit_service_lines")
+      .where({ clinic_id: line.clinic_id, id: line.id })
+      .update({
+        actual_charge: amount,
+        price_source: pricing.priceSource,
+        ...(pricing.restoration ? {
+          restoration_mode: pricing.restoration.mode,
+          restoration_material_code: pricing.restoration.materialCode,
+          catalog_price_version_id: pricing.restoration.priceVersionId,
+          prosthetic_unit_count: line.quantity,
+          reference_unit_price: pricing.restoration.unitPrice,
+          authorized_unit_price: pricing.restoration.authorizedUnitPrice,
+          pricing_acceptance_context: JSON.stringify({ source: "RECEPTION_CLINICAL_SERVICE_ACTIVATION", actorUserId }),
+        } : {}),
+      });
+    const [charge] = await this.connection("charges")
+      .insert({
+        clinic_id: line.clinic_id,
+        patient_id: line.patient_id,
+        visit_id: line.visit_id,
+        service_line_id: line.id,
+        doctor_id: line.doctor_id,
+        service_id: line.service_id,
+        service_name_snapshot: line.service_name_snapshot,
+        tooth_numbers: line.tooth_numbers ?? [],
+        surfaces: line.surfaces ?? [],
+        source: "PERFORMED_SERVICE",
+        amount,
+        finalized_at: now,
+        status: "ACTIVE",
+      })
+      .onConflict("service_line_id")
+      .ignore()
+      .returning("*");
+    const persisted = charge ?? await this.chargeByServiceLine(line.clinic_id, line.id);
+    await this.audit(line.clinic_id, actorUserId, "CLINICAL_SERVICE_FINANCE_ACTIVATED", "VISIT_SERVICE_LINE", line.id, {
+      visitId: line.visit_id,
+      chargeId: persisted.id,
+      priceSource: pricing.priceSource,
+      ownerOverride: pricing.ownerOverride,
+      overrideReason: pricing.overrideReason,
+      quantity: Number(line.quantity),
+    });
+    return persisted;
+  }
+
   restorationCatalog(clinicId: string, serviceId: string) {
     return this.connection("service_restoration_configs as config")
-      .select("config.restoration_mode", "config.material_code", "rate.id as price_version_id", "rate.supported_modes")
+      .select("config.restoration_mode", "config.material_code", "rate.id as price_version_id", "rate.unit_price", "rate.supported_modes")
       .join("restoration_material_rate_versions as rate", function () { this.on("rate.clinic_id", "=", "config.clinic_id").andOn("rate.material_code", "=", "config.material_code"); })
       .where({ "config.clinic_id": clinicId, "config.service_id": serviceId })
       .orderBy("rate.revision", "desc").first();

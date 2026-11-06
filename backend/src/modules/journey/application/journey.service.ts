@@ -68,6 +68,16 @@ export class JourneyService {
       input.dateTo === undefined ? rangeStart : this.date(input.dateTo);
     if (rangeEnd < rangeStart || this.dateDistance(rangeStart, rangeEnd) > 366)
       throw this.invalid("dateRange");
+    if (
+      this.receptionOnly(context) &&
+      (rangeStart !== today || rangeEnd !== today)
+    )
+      throw new AppError(
+        "Reception appointment operations are limited to today's clinic business date",
+        403,
+        "RECEPTION_APPOINTMENTS_TODAY_ONLY",
+        { businessDate: today },
+      );
     const range = {
       start: this.toUtc(`${rangeStart}T00:00`, timezone),
       end: this.toUtc(`${addLocalDays(rangeEnd, 1)}T00:00`, timezone),
@@ -1830,6 +1840,9 @@ export class JourneyService {
           throw this.conflict("APPOINTMENT_VERSION_CONFLICT");
         const current = await repo.visitById(context.clinic.id, visitId);
         if (!current) throw this.notFound("VISIT_NOT_FOUND");
+        const performedServiceLines = current.serviceLines.filter(
+          (line: any) => line.clinicalStatus !== "PLANNED",
+        );
         const orthodonticMode = appointment.purpose === "ORTHODONTIC_FOLLOW_UP";
         if (orthodonticMode) {
           const orthodonticCase = await repo.lockActiveOrthodonticCase(
@@ -1855,7 +1868,7 @@ export class JourneyService {
           )
             throw this.conflict("ORTHODONTIC_CASE_CONTEXT_REVIEW_REQUIRED");
           if (
-            current.serviceLines.length &&
+            performedServiceLines.length &&
             current.outcome !== "PERFORMED_SERVICES"
           )
             throw this.conflict("VISIT_OUTCOME_REQUIRED");
@@ -1865,9 +1878,9 @@ export class JourneyService {
           if (
             !current.outcome ||
             (current.outcome === "PERFORMED_SERVICES" &&
-              current.serviceLines.length === 0) ||
+              performedServiceLines.length === 0) ||
             (current.outcome === "CONSULTATION_NO_PROCEDURE" &&
-              current.serviceLines.length > 0)
+              performedServiceLines.length > 0)
           )
             throw this.conflict("VISIT_OUTCOME_REQUIRED");
         }
@@ -2058,6 +2071,23 @@ export class JourneyService {
     const visits = canViewVisits
       ? data.visits.map((visit) => this.visitProjection(context, visit))
       : [];
+    const treatmentPlans = canViewPlans
+      ? context.roles.includes("DOCTOR") && !context.roles.includes("OWNER")
+        ? data.treatmentPlans.map((plan: any) => ({
+            ...plan,
+            items: plan.items.map((item: any) => {
+              const {
+                estimatedCost: _estimatedCost,
+                billingUnit: _billingUnit,
+                financialActivationType: _financialActivationType,
+                orthodonticBillingRelationship: _orthodonticBillingRelationship,
+                ...clinicalItem
+              } = item;
+              return clinicalItem;
+            }),
+          }))
+        : data.treatmentPlans
+      : [];
     const timeline = [
       ...data.appointmentEvents.map((event: any) => ({
         id: event.id,
@@ -2140,7 +2170,7 @@ export class JourneyService {
         this.appointmentProjection(context, appointment),
       ),
       visits,
-      treatmentPlans: canViewPlans ? data.treatmentPlans : [],
+      treatmentPlans,
       account: canViewAccount ? data.account : null,
       timeline,
       bookingContext: data.bookingContext,
@@ -3552,6 +3582,52 @@ export class JourneyService {
   }
   private visitProjection(context: AuthContext, visit: any) {
     if (!visit) return null;
+    if (context.roles.includes("DOCTOR") && !context.roles.includes("OWNER")) {
+      const {
+        initialExamination: _initialExamination,
+        paymentNotes: _paymentNotes,
+        serviceLines = [],
+        treatmentPlan,
+        ...clinicalVisit
+      } = visit;
+      return {
+        ...clinicalVisit,
+        serviceLines: serviceLines.map((line: any) => {
+          const {
+            referencePrice: _referencePrice,
+            actualCharge: _actualCharge,
+            priceSource: _priceSource,
+            zeroChargeReason: _zeroChargeReason,
+            estimatedPriceSuggestion: _estimatedPriceSuggestion,
+            restoration,
+            ...clinicalLine
+          } = line;
+          return {
+            ...clinicalLine,
+            ...(restoration ? {
+              restoration: {
+                mode: restoration.mode,
+                materialCode: restoration.materialCode,
+                prostheticUnitCount: restoration.prostheticUnitCount,
+              },
+            } : {}),
+          };
+        }),
+        treatmentPlan: treatmentPlan ? {
+          ...treatmentPlan,
+          items: treatmentPlan.items.map((item: any) => {
+            const {
+              estimatedCost: _estimatedCost,
+              billingUnit: _billingUnit,
+              financialActivationType: _financialActivationType,
+              orthodonticBillingRelationship: _orthodonticBillingRelationship,
+              ...clinicalItem
+            } = item;
+            return clinicalItem;
+          }),
+        } : null,
+      };
+    }
     const clinical =
       context.permissions.includes("patients.view_clinical") ||
       context.permissions.includes("clinical.visit.edit");
@@ -3651,12 +3727,23 @@ export class JourneyService {
     };
   }
   private visitDraft(input: Record<string, unknown>): VisitDraftInput {
+    if (input.paymentNotes !== undefined) throw this.invalid("paymentNotes");
     const lines = Array.isArray(input.serviceLines)
       ? input.serviceLines.map((raw) => {
           if (!raw || typeof raw !== "object")
             throw this.invalid("serviceLines");
           const line = raw as Record<string, unknown>;
-          const actualCharge = this.moneyAllowZero(line.actualCharge);
+          this.rejectUnexpected(line, [
+            "clientLineId",
+            "serviceId",
+            "treatmentPlanItemId",
+            "executionOutcome",
+            "clinicalStatus",
+            "quantity",
+            "toothNumbers",
+            "surfaces",
+            "note",
+          ]);
           const toothNumbers = Array.isArray(line.toothNumbers)
             ? [
                 ...new Set(
@@ -3687,47 +3774,35 @@ export class JourneyService {
                 ),
               ]
             : [];
-          const zeroChargeReason = this.optionalText(
-            line.zeroChargeReason,
-            500,
+          const treatmentPlanItemId =
+            line.treatmentPlanItemId == null || line.treatmentPlanItemId === ""
+              ? null
+              : this.uuid(line.treatmentPlanItemId, "treatmentPlanItemId");
+          const executionOutcome = treatmentPlanItemId
+            ? this.oneOf(
+                line.executionOutcome,
+                ["PARTIAL", "COMPLETE"] as const,
+                "executionOutcome",
+              )
+            : null;
+          const derivedClinicalStatus = executionOutcome === "PARTIAL"
+            ? "IN_PROGRESS"
+            : executionOutcome === "COMPLETE"
+              ? "COMPLETED"
+              : "COMPLETED";
+          const clinicalStatus = this.oneOf(
+            line.clinicalStatus ?? derivedClinicalStatus,
+            ["PLANNED", "IN_PROGRESS", "COMPLETED"] as const,
+            "clinicalStatus",
           );
-          if (cents(actualCharge) === 0n && !zeroChargeReason && !line.treatmentPlanItemId)
-            throw this.invalid("zeroChargeReason");
-          let restoration: ServiceLineInput["restoration"] = null;
-          if (line.restoration != null) {
-            if (
-              typeof line.restoration !== "object" ||
-              Array.isArray(line.restoration)
-            )
-              throw this.invalid("restoration");
-            const value = line.restoration as Record<string, unknown>;
-            const mode = this.oneOf(
-              value.mode,
-              ["SINGLE_CROWN", "BRIDGE"] as const,
-              "restoration.mode",
-            );
-            const prostheticUnitCount = this.integer(
-              value.prostheticUnitCount,
-              "restoration.prostheticUnitCount",
-            );
-            if (
-              (mode === "SINGLE_CROWN" && prostheticUnitCount !== 1) ||
-              (mode === "BRIDGE" && prostheticUnitCount <= 1)
-            )
-              throw this.invalid("restoration.prostheticUnitCount");
-            restoration = {
-              mode,
-              materialCode: this.requiredText(value.materialCode, 80),
-              priceVersionId: this.uuid(
-                value.priceVersionId,
-                "restoration.priceVersionId",
-              ),
-              prostheticUnitCount,
-              authorizedUnitPrice: this.moneyAllowZero(
-                value.authorizedUnitPrice,
-              ),
-            };
-          }
+          if (
+            executionOutcome &&
+            clinicalStatus !== (executionOutcome === "PARTIAL" ? "IN_PROGRESS" : "COMPLETED")
+          ) throw this.invalid("clinicalStatus");
+          const quantity = line.quantity == null
+            ? 1
+            : this.integer(line.quantity, "quantity");
+          if (quantity < 1 || quantity > 100) throw this.invalid("quantity");
           return {
             clientLineId: line.clientLineId
               ? this.uuid(line.clientLineId, "clientLineId")
@@ -3735,24 +3810,13 @@ export class JourneyService {
                 ? (() => { throw this.invalid("clientLineId"); })()
                 : randomUUID(),
             serviceId: this.uuid(line.serviceId, "serviceId"),
-            treatmentPlanItemId:
-              line.treatmentPlanItemId == null || line.treatmentPlanItemId === ""
-                ? null
-                : this.uuid(line.treatmentPlanItemId, "treatmentPlanItemId"),
-            executionOutcome:
-              line.treatmentPlanItemId == null || line.treatmentPlanItemId === ""
-                ? null
-                : this.oneOf(
-                    line.executionOutcome,
-                    ["PARTIAL", "COMPLETE"] as const,
-                    "executionOutcome",
-                  ),
-            actualCharge,
+            treatmentPlanItemId,
+            executionOutcome,
+            clinicalStatus,
+            quantity,
             toothNumbers,
             surfaces,
             note: this.optionalText(line.note, 2000),
-            zeroChargeReason,
-            restoration,
           };
         })
       : [];
@@ -3779,6 +3843,11 @@ export class JourneyService {
           if (!raw || typeof raw !== "object" || Array.isArray(raw))
             throw this.invalid("treatmentPlan.items");
           const item = raw as Record<string, unknown>;
+          if (item.estimatedCost !== undefined)
+            throw this.invalid("treatmentPlan.items.estimatedCost");
+          const itemId = item.id ? this.uuid(item.id, "treatmentPlanItemId") : null;
+          if (!itemId && item.approvalStatus !== undefined && item.approvalStatus !== "PENDING")
+            throw this.invalid("treatmentPlan.items.approvalStatus");
           const toothNumber =
             item.toothNumber == null || item.toothNumber === ""
               ? null
@@ -3801,7 +3870,7 @@ export class JourneyService {
               )
             : [];
           return {
-            id: item.id ? this.uuid(item.id, "treatmentPlanItemId") : null,
+            id: itemId,
             serviceId: item.serviceId
               ? this.uuid(item.serviceId, "serviceId")
               : null,
@@ -3815,10 +3884,7 @@ export class JourneyService {
               ["LOW", "NORMAL", "HIGH", "URGENT"] as const,
               "priority",
             ),
-            estimatedCost:
-              item.estimatedCost == null || item.estimatedCost === ""
-                ? null
-                : this.moneyAllowZero(item.estimatedCost),
+            estimatedCost: null,
             approvalStatus: this.oneOf(
               item.approvalStatus ?? "PENDING",
               ["PENDING", "APPROVED", "DECLINED"] as const,
@@ -3864,7 +3930,7 @@ export class JourneyService {
         input.administrativeDiagnosisSummary,
         1000,
       ),
-      paymentNotes: this.optionalText(input.paymentNotes, 1000),
+      paymentNotes: null,
       needsFollowUp,
       followUpReason: needsFollowUp
         ? this.requiredText(input.followUpReason, 1000)
@@ -4203,6 +4269,10 @@ export class JourneyService {
         failedContactAttemptCount: _failedContactAttemptCount,
         noShowReason: _noShowReason,
         rebookResult: _rebookResult,
+        quotedAmount: _quotedAmount,
+        quotedAt: _quotedAt,
+        quoteSource: _quoteSource,
+        initialExamination: _initialExamination,
         ...doctorSafe
       } = appointment;
       return doctorSafe;

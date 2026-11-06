@@ -443,6 +443,57 @@ export class FinanceService {
     };
   }
 
+  async prepareRecoveryCommand(context: AuthContext, input: Record<string, unknown>) {
+    const operationType = this.oneOf(
+      input.operationType,
+      ["PAYMENT", "PREPAYMENT", "CREDIT_APPLICATION"] as const,
+      "operationType",
+    );
+    if (!input.command || typeof input.command !== "object" || Array.isArray(input.command))
+      throw this.invalid("command");
+    const command = input.command as Record<string, unknown>;
+    const normalized = this.recoverableCommand(context, operationType, command);
+    this.require(context, normalized.permission);
+    await this.assertPatientBranchAccess(this.repository, context, normalized.patientId);
+    if (input.resourceType !== "PATIENT" || (input.resourceId !== undefined && input.resourceId !== normalized.patientId))
+      throw this.invalid("resourceId");
+    return {
+      resourceType: "PATIENT" as const,
+      resourceId: normalized.patientId,
+      branchId: normalized.branchId,
+      operationType,
+      idempotencyKey: normalized.key,
+      canonicalVersion: 1,
+      commandFingerprint: normalized.commandFingerprint,
+      context: {},
+      summary: {
+        amount: normalized.amount,
+        ...("method" in normalized ? { method: normalized.method } : {}),
+      },
+    };
+  }
+
+  async executeRecoveryCommand(context: AuthContext, input: Record<string, unknown>) {
+    const operationType = this.oneOf(
+      input.operationType,
+      ["PAYMENT", "PREPAYMENT", "CREDIT_APPLICATION"] as const,
+      "operationType",
+    );
+    if (!input.command || typeof input.command !== "object" || Array.isArray(input.command))
+      throw this.invalid("command");
+    const command = input.command as Record<string, unknown>;
+    if (operationType === "PAYMENT") return this.postPayment(context, command);
+    if (operationType === "PREPAYMENT") return this.receivePrepayment(context, command);
+    return this.applyPrepayment(context, command);
+  }
+
+  verifyRecoveryCommand(context: AuthContext, input: Record<string, unknown>) {
+    return this.verifyCommandOutcome(context, {
+      operationType: input.operationType,
+      command: input.command,
+    });
+  }
+
   async refundUnusedPrepayment(
     context: AuthContext,
     input: Record<string, unknown>,

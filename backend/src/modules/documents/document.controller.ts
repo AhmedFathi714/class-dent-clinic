@@ -8,6 +8,7 @@ export class DocumentController {
   capabilities = this.handle(() => Promise.resolve(this.service.capabilities()));
   list = this.handle((req) => this.service.list(this.context(req), String(req.params.patientId)));
   agreementVersions = this.handle((req) => this.service.agreementVersions(this.context(req), String(req.params.patientId)));
+  linkOptions = this.handle((req) => this.service.linkOptions(this.context(req), String(req.params.patientId)));
   upload = this.handle((req) => this.service.upload(this.context(req), String(req.params.patientId), this.metadata(req), this.bytes(req)), 201);
   printSnapshot = this.handle((req) => this.service.printSnapshot(this.context(req), String(req.params.patientId), this.body(req)));
   quarantine = this.handle((req) => this.service.quarantine(this.context(req), String(req.params.id), this.body(req).reason));
