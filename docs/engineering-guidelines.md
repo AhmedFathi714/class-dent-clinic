@@ -7,7 +7,7 @@
 3. راجع حسب طبيعة المهمة: duplicate requests، double submit، network retry، concurrent users، Race Conditions، stale screens، invalid state transitions، cross-clinic/branch access، permission bypass، audit loss، partial DB writes، hard deletes، PII in logs، financial duplication، incorrect reporting، وtimezone errors. التدقيق أشد في المال وبيانات المرضى؛ ليس كل بند مطلوبًا لكل Feature.
 4. اعرض الخيارات وانتظر قرار المهندس عند وجود Business Rule غير محسومة. لا تعتبر توصية سابقة قرارًا معتمدًا.
 5. نفّذ الـscope المعتمد فقط في تغييرات صغيرة. Controller لمسائل HTTP، وService/Use Case لقواعد العمل وحدود Transaction، وRepository للوصول للبيانات. ضع التقنيات الخارجية خلف adapters عندما يحقق الفصل فائدة فعلية.
-6. أضف tests للتغييرات السلوكية، وشغّل TypeScript checks والاختبارات المناسبة. راجع `git diff --check` و`git diff`، ووضّح أي خطر أو جزء غير مختبر.
+6. أضف tests للتغييرات السلوكية، وشغّل TypeScript checks والاختبارات المناسبة. اتبع [`release-checklist.md`](release-checklist.md): Stage لكل الملفات المقصودة بما فيها Untracked قبل اعتماد الـfingerprint، ثم شغّل `git diff HEAD --check` و`git diff --cached --check` وراجع الـdiff الكامل. وضّح أي خطر أو جزء غير مختبر.
 7. اعرض للمهندس ما يفتحه وكيف يراجعه. لا تعمل commit أو push إلا بعد موافقة صريحة.
 
 لا تنشئ dead UI، ولا تغيّر ملفات غير مرتبطة، ولا تجعل Frontend visibility بديلًا عن Backend authorization. لا تغيّر سجلًا تاريخيًا ماليًا أو تجاريًا بصمت، ولا تعمل hard-delete للتاريخ المالي.
@@ -37,3 +37,4 @@
 - Product contracts: [`product/`](product/)
 - Observability contract and roadmap overlay: [`product/observability.md`](product/observability.md)
 - Auth release checks: [`auth-production-readiness.md`](auth-production-readiness.md)
+- Source/QA release checks: [`release-checklist.md`](release-checklist.md)
