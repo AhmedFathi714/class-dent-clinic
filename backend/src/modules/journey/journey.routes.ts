@@ -23,6 +23,11 @@ export function createJourneyRouter(auth: RequestAuthenticator, service: Journey
   router.get("/operations/orthodontic-files", controller.orthodonticFiles);
   router.get("/appointments/:id/orthodontic-workspace", controller.orthodonticWorkspace);
   router.post("/appointments/:id/orthodontic-case", controller.createOrthodonticCase);
+  router.post("/appointments/:id/orthodontic-diagnostics", controller.requestOrthodonticDiagnostic);
+  router.post("/appointments/:id/orthodontic-diagnostics/:requestId/results", controller.linkOrthodonticDiagnosticResult);
+  router.post("/appointments/:id/orthodontic-diagnostics/:requestId/review", controller.reviewOrthodonticDiagnostic);
+  router.post("/appointments/:id/orthodontic-proposals", controller.proposeOrthodonticTreatment);
+  router.post("/appointments/:id/orthodontic-case/progress", controller.transitionOrthodonticCase);
   router.post("/orthodontic-notes/:id/addenda", controller.addOrthodonticAddendum);
   router.get("/operations/reception-handoffs", controller.receptionHandoffs); router.post("/operations/reception-handoffs/:id/acknowledge", controller.acknowledgeReceptionHandoff);
   router.get("/patients/:id/journey", controller.patientJourney);

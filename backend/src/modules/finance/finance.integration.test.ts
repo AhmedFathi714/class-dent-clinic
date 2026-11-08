@@ -13,6 +13,8 @@ import { ReportService } from "../reports/report.service";
 import { JourneyService } from "../journey/application/journey.service";
 import { ScheduleService } from "../schedules/application/schedule.service";
 import { KnexScheduleRepository } from "../schedules/infrastructure/knex-schedule.repository";
+import { FinancialRecoveryRepository } from "../financial-recovery/financial-recovery.repository";
+import { FinancialRecoveryService } from "../financial-recovery/financial-recovery.service";
 
 const enabled = process.env.RUN_DB_INTEGRATION === "true";
 const { assertSafeTestDatabase } = require("../../../scripts/test-database-guard") as { assertSafeTestDatabase: () => string };
@@ -53,6 +55,71 @@ describe.skipIf(!enabled)("Finance V1 PostgreSQL integration", () => {
   });
 
   afterAll(async () => { await db.destroy(); });
+
+  it("rejects patient-finance and recovery overflow before any PostgreSQL write", async () => {
+    const fixture = await createChargedPatient(["500.00"]);
+    const key = `overflow-payment-${fixture.patientId}`;
+    const command = { patientId: fixture.patientId, branchId, amount: "10000000000.00", method: "CARD", idempotencyKey: key };
+    const before = {
+      payments: Number((await db("payments").where({ clinic_id: clinicId, patient_id: fixture.patientId }).count({ count: "*" }).first())!.count),
+      commands: Number((await db("finance_idempotency_commands").where({ clinic_id: clinicId, idempotency_key: key }).count({ count: "*" }).first())!.count),
+      recovery: Number((await db("financial_recovery_envelopes").where({ clinic_id: clinicId, resource_id: fixture.patientId }).count({ count: "*" }).first())!.count),
+    };
+
+    await expect(service.postPayment(context(), command)).rejects.toMatchObject({ statusCode: 400, code: "FINANCE_INVALID_INPUT" });
+    const recovery = new FinancialRecoveryService(new FinancialRecoveryRepository(db), {
+      PATIENT: {
+        prepare: (actor, input) => service.prepareRecoveryCommand(actor, input),
+        execute: (actor, input) => service.executeRecoveryCommand(actor, input),
+        verify: (actor, input) => service.verifyRecoveryCommand(actor, input),
+      },
+    }, () => now);
+    await expect(recovery.create(context(), { recoveryId: randomUUID(), resourceType: "PATIENT", resourceId: fixture.patientId, operationType: "PAYMENT", command })).rejects.toMatchObject({ statusCode: 400, code: "FINANCE_INVALID_INPUT" });
+    expect({
+      payments: Number((await db("payments").where({ clinic_id: clinicId, patient_id: fixture.patientId }).count({ count: "*" }).first())!.count),
+      commands: Number((await db("finance_idempotency_commands").where({ clinic_id: clinicId, idempotency_key: key }).count({ count: "*" }).first())!.count),
+      recovery: Number((await db("financial_recovery_envelopes").where({ clinic_id: clinicId, resource_id: fixture.patientId }).count({ count: "*" }).first())!.count),
+    }).toEqual(before);
+  });
+
+  it("keeps the Cash Day lock, balance check, and payment timestamp on one Cairo business date", async () => {
+    const midnightBranchId = randomUUID();
+    await db("branches").insert({
+      id: midnightBranchId,
+      clinic_id: clinicId,
+      name: "Synthetic Midnight Finance Branch",
+      code: `MID_${randomUUID().slice(0, 8)}`,
+      is_active: true,
+    });
+    await db("cash_days").insert([
+      { clinic_id: clinicId, branch_id: midnightBranchId, business_date: "2026-10-13", opening_cash: "0.00", status: "OPEN", version: 1, opened_by: ownerId, opened_at: new Date("2026-10-13T20:59:59.900Z") },
+      { clinic_id: clinicId, branch_id: midnightBranchId, business_date: "2026-10-14", opening_cash: "0.00", status: "OPEN", version: 1, opened_by: ownerId, opened_at: new Date("2026-10-13T21:00:00.100Z") },
+    ]);
+    const fixture = await createChargedPatient(["100.00"], midnightBranchId);
+    const midnightContext = context({ branches: [{ id: midnightBranchId, name: "Synthetic Midnight Finance Branch" }] });
+    const instants = [
+      new Date("2026-10-13T20:59:59.900Z"),
+      new Date("2026-10-13T21:00:00.100Z"),
+      new Date("2026-10-13T21:00:00.100Z"),
+    ];
+    const midnightService = new FinanceService(
+      new KnexFinanceRepository(db),
+      () => instants.shift() ?? new Date("2026-10-13T21:00:00.100Z"),
+    );
+
+    const payment = await midnightService.postPayment(midnightContext, {
+      patientId: fixture.patientId,
+      branchId: midnightBranchId,
+      amount: "100.00",
+      method: "CASH",
+      idempotencyKey: `midnight-payment-${fixture.patientId}`,
+    });
+
+    expect(new Date(payment.occurred_at).toISOString()).toBe("2026-10-13T20:59:59.900Z");
+    const repository = new KnexJourneyRepository(db);
+    expect((await repository.dailySummary(clinicId, midnightBranchId, new Date("2026-10-12T21:00:00.000Z"), new Date("2026-10-13T21:00:00.000Z"), "2026-10-13")).expectedPhysicalCash).toBe("100.00");
+    expect((await repository.dailySummary(clinicId, midnightBranchId, new Date("2026-10-13T21:00:00.000Z"), new Date("2026-10-14T21:00:00.000Z"), "2026-10-14")).expectedPhysicalCash).toBe("0.00");
+  });
 
   it("allocates partial payments oldest-first, blocks overpayment, and keeps stable receipts", async () => {
     const cash = await service.postPayment(context(), { patientId, branchId, amount: "900.00", method: "CASH", idempotencyKey: "finance-cash-payment-fixture" });

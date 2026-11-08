@@ -1,7 +1,7 @@
 import { expect, test, type APIRequestContext, type Browser, type Locator, type Page } from '@playwright/test'
 import path from 'node:path'
 
-type Fixture = { branchId:string;safeBranchId:string;ownerUserId:string;receptionUserId:string;patientId:string;draftPatientId:string;caseId:string;draftCaseId:string;planNote:string;serviceIds:string[] }
+type Fixture = { branchId:string;safeBranchId:string;ownerUserId:string;receptionUserId:string;patientId:string;draftPatientId:string;caseId:string;draftCaseId:string;agreementId:string;agreementVersionOneId:string;draftAgreementId:string;planNote:string;serviceIds:string[] }
 const fixture=JSON.parse(process.env.FULLSTACK_FIXTURE??'{}') as Fixture
 const outputDir=process.env.DOCUMENT_PDF_OUTPUT!
 const ownerPassword=process.env.DEV_OWNER_PASSWORD!
@@ -28,17 +28,13 @@ test('private patient documents and A4 output survive a real restart',async({pag
     expect(retried.id).toBe(radiograph.id)
     const download=await page.request.get(`/api/documents/attachments/${radiograph.id}/content`,{headers:{Authorization:`Bearer ${doctor}`}});expect(Buffer.compare(Buffer.from(await download.body()),pngBytes)).toBe(0)
 
-    const agreementInput={patientId:fixture.patientId,orthodonticCaseId:fixture.caseId,branchId:fixture.branchId,paymentMode:'DOWN_PAYMENT_INSTALLMENTS',dueBasis:'CALENDAR_DATE',pricingMethod:'FIXED_MONTHLY',downPaymentAmount:'3000',downPaymentDueDate:'2026-10-15',firstInstallmentDate:'2026-11-15',monthlyInstallmentCount:24,monthlyInstallmentAmount:'500',finalPaymentAmount:'0',administrativeNotes:'Synthetic document gate version one',scopeItems:[{serviceId:fixture.serviceIds[0],description:'تقويم شامل تجريبي',billingRelationship:'INCLUDED_IN_AGREEMENT'}]}
-    const draft=await api(page.request,reception,'post','/api/orthodontic-agreements',agreementInput)
     const versionsV1=await api(page.request,reception,'get',`/api/documents/patients/${fixture.patientId}/agreement-versions`)
-    const versionOne=versionsV1.find((row:{agreementId:string;version:number})=>row.agreementId===draft.id&&row.version===1)
-    const signed=await upload(page.request,reception,fixture.patientId,pdfBytes,{branchId:fixture.branchId,category:'SIGNED_AGREEMENT',title:'نسخة اتفاق موقعة تجريبية',originalFilename:'synthetic-signed-agreement.pdf',documentDate:'2026-10-15',agreementId:draft.id,agreementVersionId:versionOne.versionId,idempotencyKey:'documents-gate-signed-v1'})
+    const versionOne=versionsV1.find((row:{agreementId:string;version:number})=>row.agreementId===fixture.agreementId&&row.version===1)
+    expect(versionOne.versionId).toBe(fixture.agreementVersionOneId)
+    const signed=await upload(page.request,reception,fixture.patientId,pdfBytes,{branchId:fixture.branchId,category:'SIGNED_AGREEMENT',title:'نسخة اتفاق موقعة تجريبية',originalFilename:'synthetic-signed-agreement.pdf',documentDate:'2026-10-15',agreementId:fixture.agreementId,agreementVersionId:versionOne.versionId,idempotencyKey:'documents-gate-signed-v1'})
     expect(signed.agreementVersionId).toBe(versionOne.versionId)
-    await api(page.request,reception,'patch',`/api/orthodontic-agreements/${draft.id}`,{...agreementInput,expectedVersion:1,administrativeNotes:'Synthetic document gate revised version two'})
-    await api(page.request,reception,'post',`/api/orthodontic-agreements/${draft.id}/submit-review`,{expectedVersion:2})
-    await api(page.request,reception,'post',`/api/orthodontic-agreements/${draft.id}/acceptance`,{expectedVersion:2,method:'IN_PERSON_ADMINISTRATIVE_RECORD',reference:'SYNTHETIC-DOC-GATE'})
     const owner=await login(page.request,'owner',ownerPassword)
-    await api(page.request,owner,'post',`/api/orthodontic-agreements/${draft.id}/activate`,{expectedVersion:2,idempotencyKey:'documents-gate-activate-v2'})
+    await api(page.request,owner,'post',`/api/orthodontic-agreements/${fixture.agreementId}/activate`,{expectedVersion:2,idempotencyKey:'documents-gate-activate-v2'})
     const credit=await api(page.request,reception,'post','/api/finance/prepayments',{patientId:fixture.patientId,branchId:fixture.branchId,amount:'3000.00',method:'CASH',idempotencyKey:'documents-gate-prepayment'})
     let agreements=await api(page.request,reception,'get',`/api/orthodontic-agreements/patients/${fixture.patientId}`),active=agreements.agreements[0]
     const down=active.obligations.find((row:{type:string})=>row.type==='DOWN_PAYMENT')
@@ -59,8 +55,8 @@ test('private patient documents and A4 output survive a real restart',async({pag
     const approvedRefund=await api(page.request,owner,'post',`/api/finance/requests/${refundRequest.id}/approve`,{reviewerNote:'Synthetic document gate approval'})
     await api(page.request,owner,'post',`/api/finance/requests/${refundRequest.id}/execute`,{version:approvedRefund.request_version})
 
-    const draftAgreement=await api(page.request,reception,'post','/api/orthodontic-agreements',{patientId:fixture.draftPatientId,orthodonticCaseId:fixture.draftCaseId,branchId:fixture.branchId,paymentMode:'DOWN_PAYMENT_INSTALLMENTS',dueBasis:'CALENDAR_DATE',pricingMethod:'AGREED_TOTAL',agreedTotal:'12000',downPaymentAmount:'2000',downPaymentDueDate:'2026-10-15',firstInstallmentDate:'2026-11-15',monthlyInstallmentCount:10,monthlyInstallmentAmount:'1000',finalPaymentAmount:'0',administrativeNotes:'Synthetic unapproved draft',scopeItems:[{serviceId:fixture.serviceIds[0],description:'خطة تقويم تجريبية غير معتمدة',billingRelationship:'INCLUDED_IN_AGREEMENT'}]})
-    expect(draftAgreement.version).toBe(1)
+    const draftAgreement=await api(page.request,reception,'get',`/api/orthodontic-agreements/patients/${fixture.draftPatientId}`)
+    expect(draftAgreement.agreements[0]).toMatchObject({id:fixture.draftAgreementId,version:1,status:'DRAFT',acceptancePolicyStatus:'LEGACY_WORKFLOW'})
 
     const call=await login(page.request,'callcenter',teamPassword)
     for(const route of [`/api/documents/patients/${fixture.patientId}/attachments`,`/api/documents/patients/${fixture.patientId}/print-snapshots`]){const response=route.endsWith('print-snapshots')?await page.request.post(route,{headers:{Authorization:`Bearer ${call}`},data:{type:'ACCOUNT_STATEMENT'}}):await page.request.get(route,{headers:{Authorization:`Bearer ${call}`}});expect(response.status()).toBe(403)}

@@ -20,11 +20,13 @@ import {
 } from "../finance.types";
 import {
   centsToMoney,
+  MONEY_NUMERIC_12_2_MAX_CENTS,
   moneyToCents,
-  normalizeMoney,
+  normalizeMoneyWithin,
 } from "../../../shared/money";
 import { calendarDate } from "../../../shared/time/calendar-date";
 import { financialCommandFingerprint } from "../../../shared/financial-command-identity";
+import { applyCashDrawerAdjustment } from "../../../shared/cash-drawer";
 
 const UUID =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -179,6 +181,7 @@ export class FinanceService {
   async postPayment(context: AuthContext, input: Record<string, unknown>) {
     this.require(context, "payments.create");
     const { patientId, branchId, amount, method, key, externalReference, visitId, requested, commandFingerprint } = this.paymentCommand(context, input);
+    const operationAt = this.now();
     return this.repository.transaction(async (repo) => {
       await this.assertPatientBranchAccess(repo, context, patientId);
       if (requested.length) {
@@ -201,7 +204,7 @@ export class FinanceService {
       if (replay) return replay;
       if (!(await repo.lockPatient(context.clinic.id, patientId)))
         throw this.notFound("PATIENT_NOT_FOUND");
-      await this.assertWritable(repo, context.clinic.id, branchId, method);
+      await this.assertWritable(repo, context.clinic.id, branchId, method, moneyToCents(amount), operationAt);
       if (
         moneyToCents(amount) >
         moneyToCents(await repo.patientBalance(context.clinic.id, patientId))
@@ -257,7 +260,7 @@ export class FinanceService {
           external_reference: externalReference,
           idempotency_key: key,
           created_by: context.user.id,
-          occurred_at: this.now(),
+          occurred_at: operationAt,
         },
         allocations,
       );
@@ -270,13 +273,14 @@ export class FinanceService {
   ) {
     this.require(context, "patient_credits.create");
     const { patientId, branchId, amount, method, key, externalReference, note, commandFingerprint } = this.prepaymentCommand(context, input);
+    const operationAt = this.now();
     return this.repository.transaction(async (repo) => {
       await this.assertPatientBranchAccess(repo, context, patientId);
       const replay = await this.resolveIdempotentCommand(repo, context.clinic.id, "PREPAYMENT", key, commandFingerprint, () => repo.creditByKey(context.clinic.id, key));
       if (replay) return replay;
       if (!(await repo.lockPatient(context.clinic.id, patientId)))
         throw this.notFound("PATIENT_NOT_FOUND");
-      await this.assertWritable(repo, context.clinic.id, branchId, method);
+      await this.assertWritable(repo, context.clinic.id, branchId, method, moneyToCents(amount), operationAt);
       const timezone =
         (await repo.clinicTimezone(context.clinic.id)) ?? "Africa/Cairo";
       const reference = await repo.nextReference(context.clinic.id, "CRD");
@@ -288,12 +292,12 @@ export class FinanceService {
         method,
         reference_number: reference,
         idempotency_key: key,
-        business_date: localDateAt(this.now(), timezone),
+        business_date: localDateAt(operationAt, timezone),
         external_reference: externalReference,
         administrative_note: note,
         status: "POSTED",
         created_by: context.user.id,
-        occurred_at: this.now(),
+        occurred_at: operationAt,
       });
     });
   }
@@ -301,6 +305,7 @@ export class FinanceService {
   async applyPrepayment(context: AuthContext, input: Record<string, unknown>) {
     this.require(context, "patient_credits.apply");
     const { patientId, branchId, amount, key, sources, chargesRequested, commandFingerprint } = this.creditApplicationCommand(context, input);
+    const operationAt = this.now();
     if (!sources.length || !chargesRequested.length)
       throw this.invalid("allocations");
     return this.repository.transaction(async (repo) => {
@@ -313,7 +318,7 @@ export class FinanceService {
       if (replay) return replay;
       if (!(await repo.lockPatient(context.clinic.id, patientId)))
         throw this.notFound("PATIENT_NOT_FOUND");
-      await this.assertWritable(repo, context.clinic.id, branchId, "CARD");
+      await this.assertWritable(repo, context.clinic.id, branchId, "CARD", 0n, operationAt);
       const credits = await repo.creditBalances(
           context.clinic.id,
           patientId,
@@ -386,9 +391,9 @@ export class FinanceService {
           amount,
           reference_number: reference,
           idempotency_key: key,
-          business_date: localDateAt(this.now(), timezone),
+          business_date: localDateAt(operationAt, timezone),
           created_by: context.user.id,
-          occurred_at: this.now(),
+          occurred_at: operationAt,
         },
         details,
       );
@@ -511,6 +516,7 @@ export class FinanceService {
       reason = this.text(input.reason, 1000),
       key = this.idempotency(input.idempotencyKey),
       externalReference = this.optionalText(input.externalReference, 180);
+    const operationAt = this.now();
     const commandFingerprint = financialCommandFingerprint("CREDIT_REFUND", {
       clinicId: context.clinic.id,
       patientId,
@@ -530,7 +536,7 @@ export class FinanceService {
       if (replay) return replay;
       if (!(await repo.lockPatient(context.clinic.id, patientId)))
         throw this.notFound("PATIENT_NOT_FOUND");
-      await this.assertWritable(repo, context.clinic.id, branchId, method);
+      await this.assertWritable(repo, context.clinic.id, branchId, method, -moneyToCents(amount), operationAt);
       const source = (
         await repo.creditBalances(context.clinic.id, patientId, true)
       ).find((row) => row.id === creditId);
@@ -554,9 +560,9 @@ export class FinanceService {
         external_reference: externalReference,
         reference_number: reference,
         idempotency_key: key,
-        business_date: localDateAt(this.now(), timezone),
+        business_date: localDateAt(operationAt, timezone),
         created_by: context.user.id,
-        occurred_at: this.now(),
+        occurred_at: operationAt,
       });
     });
   }
@@ -570,6 +576,7 @@ export class FinanceService {
     const id = this.uuid(paymentId, "paymentId");
     const reason = this.text(input.reason, 1000);
     const key = this.idempotency(input.idempotencyKey);
+    const operationAt = this.now();
     return this.repository.transaction(async (repo) => {
       const payment = await repo.lockPayment(context.clinic.id, id);
       if (!payment) throw this.notFound("PAYMENT_NOT_FOUND");
@@ -596,6 +603,8 @@ export class FinanceService {
         context.clinic.id,
         payment.branch_id,
         payment.method,
+        -moneyToCents(payment.amount),
+        operationAt,
       );
       const reversalId = randomUUID();
       const reference = await repo.nextReference(context.clinic.id, "REV");
@@ -607,7 +616,7 @@ export class FinanceService {
         reference_number: reference,
         idempotency_key: key,
         reversed_by: context.user.id,
-        reversed_at: this.now(),
+        reversed_at: operationAt,
       });
     });
   }
@@ -728,6 +737,7 @@ export class FinanceService {
     const reason = this.text(input.reason, 1000);
     const key = this.idempotency(input.idempotencyKey);
     const requested = this.refundAllocations(input.allocations).map((allocation) => ({ paymentAllocationId: allocation.paymentAllocationId, amount: this.positiveMoney(allocation.amount) }));
+    const operationAt = this.now();
     return this.repository.transaction(async (repo) => {
       const payment = await repo.lockPayment(context.clinic.id, paymentId);
       if (!payment || payment.status !== "POSTED")
@@ -757,6 +767,8 @@ export class FinanceService {
         context.clinic.id,
         payment.branch_id,
         method,
+        -moneyToCents(amount),
+        operationAt,
       );
       const source = sourceAllocations;
       const available = new Map(
@@ -811,7 +823,7 @@ export class FinanceService {
           idempotency_key: key,
           status: "POSTED",
           created_by: context.user.id,
-          occurred_at: this.now(),
+          occurred_at: operationAt,
         },
         allocations,
       );
@@ -1174,6 +1186,7 @@ export class FinanceService {
       version = Number(input.version);
     if (!Number.isInteger(version) || version < 1)
       throw this.invalid("version");
+    const operationAt = this.now();
     return this.repository.transaction(async (repo) => {
       const request = await repo.lockFinanceRequest(context.clinic.id, id);
       if (!request) throw this.notFound("FINANCE_REQUEST_NOT_FOUND");
@@ -1239,6 +1252,8 @@ export class FinanceService {
           context.clinic.id,
           request.branch_id,
           request.payment_method,
+          request.payment_method === "CASH" ? -moneyToCents(request.amount) : 0n,
+          operationAt,
         );
         if (
           !(await repo.expenseCategory(context.clinic.id, request.category_id))
@@ -1262,7 +1277,7 @@ export class FinanceService {
             reference_number: reference,
             idempotency_key: resultKey,
             created_by: context.user.id,
-            occurred_at: this.now(),
+            occurred_at: operationAt,
           }));
         entityType = "EXPENSE";
         entityId = expense.id;
@@ -1282,6 +1297,8 @@ export class FinanceService {
             context.clinic.id,
             request.branch_id,
             request.payment_method,
+            request.payment_method === "CASH" ? -moneyToCents(request.amount) : 0n,
+            operationAt,
           );
           const source = (
             await repo.creditBalances(
@@ -1311,12 +1328,12 @@ export class FinanceService {
               reference_number: reference,
               idempotency_key: resultKey,
               business_date: localDateAt(
-                this.now(),
+                operationAt,
                 (await repo.clinicTimezone(context.clinic.id)) ??
                   "Africa/Cairo",
               ),
               created_by: context.user.id,
-              occurred_at: this.now(),
+              occurred_at: operationAt,
             });
           entityType = "PATIENT_CREDIT_REFUND";
           entityId = refund.id;
@@ -1343,6 +1360,8 @@ export class FinanceService {
             context.clinic.id,
             request.branch_id,
             request.payment_method,
+            request.payment_method === "CASH" ? -moneyToCents(request.amount) : 0n,
+            operationAt,
           );
           const available = new Map(
               (
@@ -1382,7 +1401,7 @@ export class FinanceService {
                 idempotency_key: resultKey,
                 status: "POSTED",
                 created_by: context.user.id,
-                occurred_at: this.now(),
+                occurred_at: operationAt,
               },
               rows,
             );
@@ -1417,13 +1436,13 @@ export class FinanceService {
             const candidate = await repo.initialExamCorrectionCandidate(context.clinic.id, request.charge_id);
             if (!charge || !candidate || moneyToCents(charge.paid) !== 0n) throw this.conflict("FINANCE_REQUEST_STALE");
             const before = money(charge.effectiveAmount);
-            await repo.createAdjustment({ clinic_id: context.clinic.id, patient_id: request.patient_id, charge_id: request.charge_id, adjustment_type: "CHARGE_CORRECTION", before_effective_amount: before, delta_amount: centsToMoney(-moneyToCents(before)), after_effective_amount: "0.00", reason: request.note, reference_number: await repo.nextReference(context.clinic.id, "ADJ"), idempotency_key: correctionKey, created_by: context.user.id, created_at: this.now() });
+            await repo.createAdjustment({ clinic_id: context.clinic.id, patient_id: request.patient_id, charge_id: request.charge_id, adjustment_type: "CHARGE_CORRECTION", before_effective_amount: before, delta_amount: centsToMoney(-moneyToCents(before)), after_effective_amount: "0.00", reason: request.note, reference_number: await repo.nextReference(context.clinic.id, "ADJ"), idempotency_key: correctionKey, created_by: context.user.id, created_at: operationAt });
           }
           await repo.cancelInitialExamForCharge(
             context.clinic.id,
             request.charge_id,
             context.user.id,
-            this.now(),
+            operationAt,
           );
         }
       } else if (
@@ -1481,7 +1500,7 @@ export class FinanceService {
               reference_number: reference,
               idempotency_key: resultKey,
               created_by: context.user.id,
-              created_at: this.now(),
+              created_at: operationAt,
             });
           entityType = "FINANCIAL_ADJUSTMENT";
           entityId = adjustment.id;
@@ -1516,6 +1535,8 @@ export class FinanceService {
             context.clinic.id,
             request.branch_id,
             payment.method,
+            payment.method === "CASH" ? -moneyToCents(payment.amount) : 0n,
+            operationAt,
           );
           const reference = await repo.nextReference(context.clinic.id, "REV"),
             reversal = await repo.reversePayment({
@@ -1526,7 +1547,7 @@ export class FinanceService {
               reference_number: reference,
               idempotency_key: resultKey,
               reversed_by: context.user.id,
-              reversed_at: this.now(),
+              reversed_at: operationAt,
             });
           entityType = "PAYMENT_REVERSAL";
           entityId = reversal.id;
@@ -1538,7 +1559,7 @@ export class FinanceService {
         {
           status: "EXECUTED",
           executed_by: context.user.id,
-          executed_at: this.now(),
+          executed_at: operationAt,
           resulting_entity_type: entityType,
           resulting_entity_id: entityId,
           ...(entityType === "EXPENSE"
@@ -1556,16 +1577,26 @@ export class FinanceService {
     clinicId: string,
     branchId: string,
     method: PaymentMethod,
+    cashAdjustment = 0n,
+    operationAt = this.now(),
   ) {
     const timezone = (await repo.clinicTimezone(clinicId)) ?? "Africa/Cairo";
     const day = await repo.lockCashDay(
       clinicId,
       branchId,
-      localDateAt(this.now(), timezone),
+      localDateAt(operationAt, timezone),
     );
     if (day?.status === "CLOSED") throw this.conflict("CASH_DAY_CLOSED");
     if (method === "CASH" && day?.status !== "OPEN")
       throw this.conflict("CASH_DAY_NOT_OPEN");
+    if (method === "CASH") {
+      const businessDate = localDateAt(operationAt, timezone);
+      const range = localDayUtcRange(businessDate, timezone);
+      const current = await repo.cashDrawerExpectedCents({ clinicId, branchId, businessDate, ...range });
+      const resulting = applyCashDrawerAdjustment(current, cashAdjustment);
+      if (resulting < 0n) throw this.conflict("CASH_DRAWER_INSUFFICIENT_FUNDS");
+      if (resulting > MONEY_NUMERIC_12_2_MAX_CENTS) throw this.conflict("CASH_DRAWER_BALANCE_OUT_OF_RANGE");
+    }
   }
   private allocations(value: unknown): AllocationInput[] {
     if (value === undefined) return [];
@@ -1827,7 +1858,7 @@ export class FinanceService {
   }
   private nonNegativeMoney(value: unknown) {
     try {
-      const normalized = normalizeMoney(value);
+      const normalized = normalizeMoneyWithin(value, MONEY_NUMERIC_12_2_MAX_CENTS);
       if (moneyToCents(normalized) < 0n) throw new Error();
       return normalized;
     } catch {

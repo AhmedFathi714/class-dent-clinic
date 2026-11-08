@@ -67,12 +67,13 @@ type CallCenterAgent = { id: string; fullName: string; branchId: string };
 export function CallCenterWorkspacePage({
   view,
 }: {
-  view?: "followups" | "confirmations";
+  view?: "followups";
 }) {
   const { accessToken, can, currentUser } = useAuth();
   const queryClient = useQueryClient();
   const navigate = useNavigate();
   const [params] = useSearchParams();
+  const confirmationView=params.get("section")==="confirmations"||(currentUser?.roles.includes("CONFIRMATION_AGENT")&&!can("followups.manage"));
   const [editing, setEditing] = useState<Appointment | null>(null);
   const [contacting, setContacting] = useState<Appointment | null>(null);
   const [confirmationFilter, setConfirmationFilter] = useState<
@@ -88,11 +89,11 @@ export function CallCenterWorkspacePage({
     timeZone: "Africa/Cairo",
   });
   const query = useQuery({
-    queryKey: ["call-center-appointments", view, date, confirmationDateTo],
+    queryKey: ["call-center-appointments", confirmationView?"confirmations":view, date, confirmationDateTo],
     queryFn: () =>
       journeyApi.appointments(
         accessToken!,
-        view === "confirmations"
+        confirmationView
           ? { dateFrom: date, dateTo: confirmationDateTo }
           : { date },
       ),
@@ -184,7 +185,7 @@ export function CallCenterWorkspacePage({
     )[params.get("state") ?? ""];
     if (requested) setConfirmationFilter(requested);
   }, [params]);
-  if (["confirmations"].includes(view ?? ""))
+  if (confirmationView)
     return (
       <ConfirmationsWorkspace
         items={query.data?.items ?? []}
@@ -298,7 +299,7 @@ export function CallCenterWorkspacePage({
           aria-label="شغل اليوم"
         >
           <Queue
-            to="/call-center/confirmations"
+            to="/call-center?section=confirmations"
             label="تحتاج تأكيد"
             value={
               confirmationQueue.filter(
@@ -307,7 +308,7 @@ export function CallCenterWorkspacePage({
             }
           />
           <Queue
-            to="/call-center/confirmations?state=reschedule"
+            to="/call-center?section=confirmations&state=reschedule"
             label="إعادة جدولة"
             value={
               confirmationQueue.filter(
@@ -733,7 +734,7 @@ function ConfirmationsWorkspace({
                     {can("patients.view") ? (
                       <Link
                         to={`/patients/${item.patientId}`}
-                        state={{ returnTo: "/call-center/confirmations" }}
+                        state={{ returnTo: "/call-center?section=confirmations" }}
                         className="font-bold hover:text-gold-500"
                       >
                         {item.patientName}

@@ -151,6 +151,19 @@ describe.skipIf(!enabled)("Treatment billing and clinical execution PostgreSQL i
     expect(charge.amount).toBe("375.00");
   });
 
+  it("rejects a calculated catalog total beyond numeric(12,2) before Charge or idempotency writes", async () => {
+    const fixture = await createCompletedClinicalLines(["COMPLETED"]);
+    const [service] = await db("services").insert({ clinic_id: clinicId, name: `Synthetic overflow service ${randomUUID().slice(0, 8)}`, category: "GENERAL", reference_price: "9999999999.99", pricing_mode: "APPROVED_DEFAULT", pricing_unit: "PER_UNIT", status: "ACTIVE" }).returning("*");
+    await db("visit_service_lines").where({ id: fixture.lines[0].id }).update({ service_id: service.id, service_name_snapshot: service.name, reference_price: service.reference_price, quantity: 2, tooth_numbers: [] });
+    const billing = new TreatmentBillingService(new TreatmentBillingRepository(db), () => now);
+    const key = `calculated-overflow-${fixture.lines[0].id}`;
+
+    await expect(billing.activateClinicalService(receptionContext(), fixture.lines[0].id, { branchId, idempotencyKey: key }))
+      .rejects.toMatchObject({ statusCode: 400, code: "TREATMENT_BILLING_INVALID_INPUT", details: { field: "catalogAmount" } });
+    expect(await db("charges").where({ service_line_id: fixture.lines[0].id })).toHaveLength(0);
+    expect(await db("finance_idempotency_commands").where({ operation_type: "CLINICAL_SERVICE_FINANCE_ACTIVATION", idempotency_key: key })).toHaveLength(0);
+  });
+
   it("does not activate planned work and resists concurrent duplicate clinical Charge creation", async () => {
     const fixture = await createCompletedClinicalLines(["PLANNED", "COMPLETED"]);
     const billing = new TreatmentBillingService(new TreatmentBillingRepository(db), () => now);

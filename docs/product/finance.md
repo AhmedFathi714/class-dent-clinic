@@ -82,6 +82,10 @@ V1 هو Operational Clinic Finance وليس General Ledger أو P&L أو Balance
 
 ## Orthodontic financial agreements
 
+- A new agreement draft must reference the exact current Orthodontic Case proposal version. Finance sees only the minimum clinical proposal summary required to prepare terms; Doctor projections contain no prices, balances, installments, or patient contact details.
+- Mahmoud's V1 acceptance-evidence policy is not yet approved. Therefore new proposal-bound versions use `acceptance_policy_status=UNRESOLVED`: they may be drafted and reviewed, but acceptance, activation, `Charge` creation, and debt recognition fail closed. Existing historical `LEGACY_WORKFLOW` agreements keep their recorded history and behavior.
+- Submitting a proposal-bound draft for review creates no obligation or `Charge`. The agreement only becomes financially effective through the existing authorized activation transaction after a future approved acceptance policy is implemented.
+
 - `Orthodontic Financial Agreement` عقد مالي منفصل عن `Orthodontic Case` الإكلينيكي و`Treatment Plan`.
 - الاتفاق يمر بـ`DRAFT → REVIEW → ACTIVE`. المسودة والمراجعة لا تنشئان دينًا. التفعيل يتطلب قبول النسخة الحالية المسجل إداريًا واعتماد Owner.
 - التفعيل ينشئ جدول `orthodontic_agreement_obligations` كاملًا باعتباره الجدول التعاقدي. البنود المؤرخة تُنشئ `Charge` واحدًا بمصدر `AGREEMENT_OBLIGATION`، لكن بنود `ATTENDANCE` المستقبلية لا تنشئ `Charge` عند التفعيل.

@@ -41,6 +41,22 @@ function runPlaywright(environment) {
   })
 }
 
+async function seedLegacyActiveAgreement(db, input) {
+  return db.transaction(async (connection) => {
+    const agreementId = randomUUID(), versionId = randomUUID()
+    await connection('orthodontic_financial_agreements').insert({ id: agreementId, clinic_id: input.clinicId, branch_id: input.branchId, patient_id: input.patientId, orthodontic_case_id: input.caseId, responsible_doctor_id: input.doctorId, agreement_number: `LEGACY-FS-${randomBytes(4).toString('hex')}`, status: 'ACTIVE', current_version: 1, activation_idempotency_key: input.activationKey, created_by: input.ownerId })
+    await connection('orthodontic_agreement_versions').insert({ id: versionId, clinic_id: input.clinicId, agreement_id: agreementId, version: 1, status: 'ACTIVE', currency: 'EGP', pricing_method: 'FIXED_MONTHLY', payment_mode: 'DOWN_PAYMENT_INSTALLMENTS', due_basis: 'CALENDAR_DATE', agreed_total: input.agreedTotal, down_payment_amount: input.downPaymentAmount, down_payment_due_date: '2026-10-15', first_installment_date: '2026-11-30', monthly_installment_count: input.monthlyCount, monthly_installment_amount: input.monthlyAmount, final_payment_amount: '0.00', final_due_type: 'NONE', submitted_for_review_by: input.receptionId, submitted_for_review_at: '2026-10-15T08:30:00Z', acceptance_method: 'IN_PERSON_ADMINISTRATIVE_RECORD', acceptance_reference: input.acceptanceReference, acceptance_recorded_by: input.receptionId, accepted_at: '2026-10-15T08:45:00Z', approved_by: input.ownerId, approved_at: '2026-10-15T08:50:00Z', activated_at: '2026-10-15T08:50:00Z', acceptance_policy_status: 'LEGACY_WORKFLOW', created_by: input.receptionId })
+    await connection('orthodontic_agreement_scope_items').insert(input.scopes.map((scope) => ({ clinic_id: input.clinicId, agreement_version_id: versionId, service_id: scope.serviceId, description: scope.description, billing_relationship: scope.billingRelationship })))
+    const obligations = [{ type: 'DOWN_PAYMENT', label: 'الدفعة المقدمة', amount: input.downPaymentAmount, date: '2026-10-15' }]
+    for (let index = 0; index < input.monthlyCount; index += 1) { const date = new Date(Date.UTC(2026, 10 + index, 30)); obligations.push({ type: 'MONTHLY_INSTALLMENT', label: `القسط الشهري ${index + 1}`, amount: input.monthlyAmount, date: date.toISOString().slice(0, 10) }) }
+    for (const [index, item] of obligations.entries()) {
+      const [obligation] = await connection('orthodontic_agreement_obligations').insert({ clinic_id: input.clinicId, branch_id: input.branchId, patient_id: input.patientId, agreement_id: agreementId, agreement_version_id: versionId, obligation_type: item.type, sequence: index + 1, label: item.label, amount: item.amount, due_type: 'DATE', due_date: item.date }).returning('*')
+      await connection('charges').insert({ clinic_id: input.clinicId, patient_id: input.patientId, visit_id: null, service_line_id: null, doctor_id: null, service_id: null, service_name_snapshot: item.label, tooth_numbers: [], surfaces: [], source: 'AGREEMENT_OBLIGATION', agreement_obligation_id: obligation.id, amount: item.amount, finalized_at: '2026-10-15T08:50:00Z', status: 'ACTIVE' })
+    }
+    return agreementId
+  })
+}
+
 async function seedFixture(db, databaseName) {
   const clinic = await db('clinics').where({ code: 'CLASS_DENT' }).first()
   const branch = await db('branches').where({ clinic_id: clinic.id, code: 'MAIN' }).first()
@@ -76,8 +92,11 @@ async function seedFixture(db, databaseName) {
   await db('orthodontic_cases').insert({ id: caseId, clinic_id: clinic.id, patient_id: patient05, origin_branch_id: branch.id, responsible_doctor_id: doctor.id, diagnosis_summary: 'Synthetic orthodontic gate case', estimated_duration_months: 12, status: 'ACTIVE', created_by: owner.id })
   const requestCaseId = randomUUID()
   await db('orthodontic_cases').insert({ id: requestCaseId, clinic_id: clinic.id, patient_id: patientRequests, origin_branch_id: branch.id, responsible_doctor_id: doctor.id, diagnosis_summary: 'Synthetic request-list gate case', estimated_duration_months: 20, status: 'ACTIVE', created_by: owner.id })
+  const reception = await db('users').where({ clinic_id: clinic.id, username: 'reception' }).first()
+  const agreementId = await seedLegacyActiveAgreement(db, { clinicId: clinic.id, branchId: branch.id, patientId: patient05, caseId, doctorId: doctor.id, ownerId: owner.id, receptionId: reception.id, agreedTotal: '17000.00', downPaymentAmount: '5000.00', monthlyCount: 12, monthlyAmount: '1000.00', activationKey: 'fs-task05-activation', acceptanceReference: 'SYNTHETIC-FS-ACCEPTANCE', scopes: [{ serviceId: services[0].id, description: 'Synthetic included service', billingRelationship: 'INCLUDED_IN_AGREEMENT' }, { serviceId: services[1].id, description: 'Synthetic separate service', billingRelationship: 'SEPARATE_BILLABLE_SERVICE' }] })
+  const requestAgreementId = await seedLegacyActiveAgreement(db, { clinicId: clinic.id, branchId: branch.id, patientId: patientRequests, caseId: requestCaseId, doctorId: doctor.id, ownerId: owner.id, receptionId: reception.id, agreedTotal: '20000.00', downPaymentAmount: '1000.00', monthlyCount: 19, monthlyAmount: '1000.00', activationKey: 'fs-request-semantics-activation', acceptanceReference: 'SYNTHETIC-REQUEST-LIST', scopes: [{ serviceId: services[0].id, description: 'Synthetic request semantics service', billingRelationship: 'INCLUDED_IN_AGREEMENT' }] })
   await db('cash_days').insert({ clinic_id: clinic.id, branch_id: branch.id, business_date: '2026-10-15', opening_cash: '0.00', status: 'OPEN', version: 1, opened_by: owner.id, opened_at: start })
-  return { databaseName, clinicId: clinic.id, branchId: branch.id, patient04, patient05, patientRequests, patientRefund, patientBilling, billingItemId: billingItem.id, billingItemTwoId: billingItemTwo.id, caseId, requestCaseId, serviceIds: services.map((row) => row.id) }
+  return { databaseName, clinicId: clinic.id, branchId: branch.id, patient04, patient05, patientRequests, patientRefund, patientBilling, billingItemId: billingItem.id, billingItemTwoId: billingItemTwo.id, caseId, requestCaseId, agreementId, requestAgreementId, serviceIds: services.map((row) => row.id) }
 }
 
 async function main() {

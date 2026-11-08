@@ -7,7 +7,7 @@ export function defaultWorkspace(permissions: readonly Permission[]) {
   if (has('visits.view') && has('visits.start')) return '/doctor'
   if (has('appointments.view') && has('appointments.check_in')) return '/reception/today'
   if (has('followups.manage') && has('appointments.create')) return '/call-center'
-  if (has('appointments.communication.manage')) return '/call-center/confirmations'
+  if (has('appointments.communication.manage')) return '/call-center?section=confirmations'
   if (has('patients.search')) return '/patients'
   return '/unauthorized'
 }

@@ -10,4 +10,24 @@ describe('journeyApi', () => {
   it('loads the clinic-scoped Patient Journey endpoint', async () => { const fetchMock=vi.fn<typeof fetch>(()=>ok({appointments:[],visits:[],account:{}}));vi.stubGlobal('fetch',fetchMock);await journeyApi.patientJourney('token','patient-1');expect(fetchMock.mock.calls[0][0]).toBe('/api/patients/patient-1/journey') })
   it('loads aggregate Owner and own Doctor projections without client-selected identity', async () => { const fetchMock=vi.fn<typeof fetch>(()=>ok({}));vi.stubGlobal('fetch',fetchMock);await journeyApi.ownerToday('token');await journeyApi.ownDoctorSchedule('token');expect(fetchMock.mock.calls.map((call)=>call[0])).toEqual(['/api/operations/today-summary','/api/operations/doctor-schedule']) })
   it('loads and updates orthodontic records without accepting a client-selected doctor', async () => { const fetchMock=vi.fn<typeof fetch>(()=>ok({}));vi.stubGlobal('fetch',fetchMock);await journeyApi.orthodonticFiles('token','2026-10-14');await journeyApi.createOrthodonticCase('token','appointment-1',{diagnosisSummary:'Fixture'});await journeyApi.addOrthodonticAddendum('token','note-1',{clarification:'Fixture clarification',reason:'Fixture reason'});expect(fetchMock.mock.calls.map(call=>call[0])).toEqual(['/api/operations/orthodontic-files?date=2026-10-14','/api/appointments/appointment-1/orthodontic-case','/api/orthodontic-notes/note-1/addenda']);expect(String(fetchMock.mock.calls[1][1]?.body)).not.toContain('doctorId') })
+  it('keeps the orthodontic diagnostic and proposal API clinical-only and versioned', async () => {
+    const fetchMock=vi.fn<typeof fetch>(()=>ok({}))
+    vi.stubGlobal('fetch',fetchMock)
+    await journeyApi.requestOrthodonticDiagnostic('token','appointment-1',{expectedCaseVersion:2,requestedStudy:'Panoramic radiograph',clinicalReason:'Assess impacted teeth'})
+    await journeyApi.linkOrthodonticDiagnosticResult('token','appointment-1','request-1',{expectedCaseVersion:3,attachmentId:'attachment-1'})
+    await journeyApi.reviewOrthodonticDiagnostic('token','appointment-1','request-1',{expectedCaseVersion:4,findings:'Supports fixed appliance treatment'})
+    await journeyApi.proposeOrthodonticTreatment('token','appointment-1',{expectedCaseVersion:5,proposedTreatment:'Fixed appliance treatment',expectedDurationMonths:18,followUpIntervalDays:28,followUpDurationMinutes:15})
+    await journeyApi.transitionOrthodonticCase('token','appointment-1',{expectedCaseVersion:6,clinicalProgressStatus:'ACTIVE_TREATMENT',reason:'Clinical preparation is complete'})
+    expect(fetchMock.mock.calls.map(call=>call[0])).toEqual([
+      '/api/appointments/appointment-1/orthodontic-diagnostics',
+      '/api/appointments/appointment-1/orthodontic-diagnostics/request-1/results',
+      '/api/appointments/appointment-1/orthodontic-diagnostics/request-1/review',
+      '/api/appointments/appointment-1/orthodontic-proposals',
+      '/api/appointments/appointment-1/orthodontic-case/progress',
+    ])
+    const payloads=fetchMock.mock.calls.map(call=>String(call[1]?.body))
+    expect(payloads.join(' ')).not.toMatch(/price|amount|balance|installment|contact|phone/i)
+    expect(JSON.parse(payloads[3])).toEqual({expectedCaseVersion:5,proposedTreatment:'Fixed appliance treatment',expectedDurationMonths:18,followUpIntervalDays:28,followUpDurationMinutes:15})
+    expect(JSON.parse(payloads[4])).toEqual({expectedCaseVersion:6,clinicalProgressStatus:'ACTIVE_TREATMENT',reason:'Clinical preparation is complete'})
+  })
 })

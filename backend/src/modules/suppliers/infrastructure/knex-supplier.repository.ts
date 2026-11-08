@@ -3,6 +3,7 @@ import { db } from "../../../shared/database/knex";
 import { nextFinanceReference, type FinanceReferenceType } from "../../../shared/finance-reference";
 import { centsToMoney, moneyToCents, normalizeMoney } from "../../../shared/money";
 import { calendarDate } from "../../../shared/time/calendar-date";
+import { lockCashDay, readCashDrawerExpectedCents } from "../../../shared/cash-drawer";
 
 type Connection = Knex | Knex.Transaction;
 type Row = Record<string, any>;
@@ -22,8 +23,11 @@ export class KnexSupplierRepository {
   }
 
   async lockCashDay(clinicId: string, branchId: string, businessDate: string) {
-    await this.connection.raw("SELECT pg_advisory_xact_lock(hashtextextended(?, 0))", [`cash-day:${clinicId}:${branchId}:${businessDate}`]);
-    return this.connection("cash_days").where({ clinic_id: clinicId, branch_id: branchId, business_date: businessDate }).forUpdate().first();
+    return lockCashDay(this.connection, clinicId, branchId, businessDate);
+  }
+
+  cashDrawerExpectedCents(input: { clinicId: string; branchId: string; businessDate: string; start: Date; end: Date }) {
+    return readCashDrawerExpectedCents(this.connection, input);
   }
 
   async hasLiveOwnerAuthorization(clinicId: string, userId: string, branchId: string, permission: string) {
@@ -159,8 +163,21 @@ export class KnexSupplierRepository {
   }
 
   lockPayment(clinicId: string, supplierId: string, branchId: string, id: string) {
-    return this.connection("supplier_payments")
-      .where({ clinic_id: clinicId, supplier_id: supplierId, branch_id: branchId, id, record_origin: "ERP_V1" })
+    return this.connection("supplier_payments as payment")
+      .where({
+        "payment.clinic_id": clinicId,
+        "payment.supplier_id": supplierId,
+        "payment.branch_id": branchId,
+        "payment.id": id,
+        "payment.record_origin": "ERP_V1",
+      })
+      .whereNotExists(function activePayment() {
+        this.select(1)
+          .from("supplier_payment_reversals as reversal")
+          .whereRaw("reversal.clinic_id = payment.clinic_id")
+          .whereRaw("reversal.supplier_payment_id = payment.id");
+      })
+      .select("payment.*")
       .forUpdate()
       .first();
   }
@@ -291,7 +308,7 @@ export class KnexSupplierRepository {
       paymentId: input.supplier_payment_id,
       invoiceId: input.supplier_invoice_id,
       referenceNumber: input.reference_number,
-    });
+    }, input.reversed_at);
     return row;
   }
 
@@ -312,7 +329,7 @@ export class KnexSupplierRepository {
       supplierId: input.supplier_id,
       replacementPaymentId: input.replacement_payment_id,
       referenceNumber: input.reference_number,
-    });
+    }, input.reversed_at);
     return row;
   }
 
@@ -330,7 +347,7 @@ export class KnexSupplierRepository {
       refundDate: input.refund_date,
       businessDate: input.business_date,
       referenceNumber: input.reference_number,
-    });
+    }, input.occurred_at);
     return this.projectRefund(row);
   }
 
@@ -348,7 +365,7 @@ export class KnexSupplierRepository {
       paymentDate: input.payment_date,
       businessDate: input.business_date,
       allocations: allocationRows.map((row) => ({ invoiceId: row.supplier_invoice_id, amount: money(row.amount) })),
-    });
+    }, input.occurred_at);
   }
 
   async lockInvoices(clinicId: string, supplierId: string, branchId: string, invoiceIds: string[]) {
@@ -551,7 +568,17 @@ export class KnexSupplierRepository {
     occurredAt: row.occurred_at,
   });
 
-  async audit(clinicId: string, branchId: string | null, actor: string, action: string, type: string, id: string, reason: string | null, metadata: Row) {
+  async audit(
+    clinicId: string,
+    branchId: string | null,
+    actor: string,
+    action: string,
+    type: string,
+    id: string,
+    reason: string | null,
+    metadata: Row,
+    occurredAt?: Date,
+  ) {
     await this.connection("audit_logs").insert({
       clinic_id: clinicId,
       branch_id: branchId,
@@ -561,6 +588,7 @@ export class KnexSupplierRepository {
       entity_id: id,
       reason,
       metadata: JSON.stringify(metadata),
+      ...(occurredAt ? { created_at: occurredAt } : {}),
     });
   }
 }

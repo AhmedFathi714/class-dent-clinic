@@ -1,4 +1,4 @@
-import { centsToMoney, moneyToCents, normalizeMoney } from '../../../shared/money'
+import { MONEY_NUMERIC_12_2_MAX_CENTS, centsToMoney, moneyToCents, normalizeMoneyWithin } from '../../../shared/money'
 
 export type PricingMethod = 'FIXED_MONTHLY' | 'AGREED_TOTAL'
 export type FinalDueType = 'NONE' | 'FIXED_DATE' | 'MILESTONE'
@@ -56,8 +56,7 @@ export class AgreementScheduleError extends Error {
 }
 
 export function calculateAgreementSchedule(input: AgreementScheduleInput): AgreementCalculation {
-  const paymentMode = oneOf(input.paymentMode ?? 'DOWN_PAYMENT_INSTALLMENTS', ['FULL_PAYMENT', 'DOWN_PAYMENT_INSTALLMENTS'] as const, 'paymentMode')
-  const dueBasis = oneOf(input.dueBasis ?? 'QUALIFYING_ATTENDANCE', ['CALENDAR_DATE', 'QUALIFYING_ATTENDANCE'] as const, 'dueBasis')
+  const paymentMode = oneOf(input.paymentMode, ['FULL_PAYMENT', 'DOWN_PAYMENT_INSTALLMENTS'] as const, 'paymentMode')
   if (paymentMode === 'FULL_PAYMENT') {
     if (input.pricingMethod !== 'AGREED_TOTAL') throw new AgreementScheduleError('pricingMethod')
     const total = positiveMoney(input.agreedTotal, 'agreedTotal')
@@ -71,9 +70,10 @@ export function calculateAgreementSchedule(input: AgreementScheduleInput): Agree
       rows: [{ type: 'DOWN_PAYMENT', sequence: 1, label: 'المبلغ الكامل المتفق عليه', amount: total, dueType: 'DATE', dueDate, milestoneCode: null }],
     }
   }
-  const count = integer(input.monthlyInstallmentCount ?? 0, 'monthlyInstallmentCount', 0, 120)
-  const finalAmount = nonNegativeMoney(input.finalPaymentAmount ?? '0', 'finalPaymentAmount')
-  const finalDueType = oneOf(input.finalDueType ?? (moneyToCents(finalAmount) > 0n ? 'FIXED_DATE' : 'NONE'), ['NONE', 'FIXED_DATE', 'MILESTONE'] as const, 'finalDueType')
+  const dueBasis = oneOf(input.dueBasis, ['CALENDAR_DATE', 'QUALIFYING_ATTENDANCE'] as const, 'dueBasis')
+  const count = integer(input.monthlyInstallmentCount, 'monthlyInstallmentCount', 0, 120)
+  const finalAmount = nonNegativeMoney(required(input.finalPaymentAmount, 'finalPaymentAmount'), 'finalPaymentAmount')
+  const finalDueType = oneOf(input.finalDueType, ['NONE', 'FIXED_DATE', 'MILESTONE'] as const, 'finalDueType')
   if (finalDueType === 'MILESTONE') throw new AgreementScheduleError('finalDueType', 'Milestone final payments are not supported until an authorized case event exists')
   const finalDueDate = finalDueType === 'FIXED_DATE' ? dateOnly(input.finalDueDate, 'finalDueDate') : null
   if (moneyToCents(finalAmount) === 0n && finalDueType !== 'NONE') throw new AgreementScheduleError('finalPaymentAmount')
@@ -86,10 +86,12 @@ export function calculateAgreementSchedule(input: AgreementScheduleInput): Agree
   let monthlyCents: bigint[] = []
 
   if (input.pricingMethod === 'FIXED_MONTHLY') {
-    down = nonNegativeMoney(input.downPaymentAmount ?? '0', 'downPaymentAmount')
+    total = positiveMoney(input.agreedTotal, 'agreedTotal')
+    down = nonNegativeMoney(required(input.downPaymentAmount, 'downPaymentAmount'), 'downPaymentAmount')
     if (count < 1) throw new AgreementScheduleError('monthlyInstallmentCount')
     monthly = positiveMoney(input.monthlyInstallmentAmount, 'monthlyInstallmentAmount')
-    total = centsToMoney(moneyToCents(down) + BigInt(count) * moneyToCents(monthly) + moneyToCents(finalAmount))
+    const scheduledTotal = moneyToCents(down) + BigInt(count) * moneyToCents(monthly) + moneyToCents(finalAmount)
+    if (scheduledTotal !== moneyToCents(total)) throw new AgreementScheduleError('agreedTotal', 'Schedule does not equal agreed total')
     monthlyCents = Array.from({ length: count }, () => moneyToCents(monthly!))
   } else if (input.pricingMethod === 'AGREED_TOTAL') {
     total = positiveMoney(input.agreedTotal, 'agreedTotal')
@@ -159,13 +161,17 @@ function dateOnly(value: unknown, field: string): string {
 }
 
 function integer(value: unknown, field: string, min: number, max: number): number {
-  const number = Number(value)
+  const number = typeof value === 'number'
+    ? value
+    : typeof value === 'string' && /^\d+$/.test(value.trim())
+      ? Number(value.trim())
+      : Number.NaN
   if (!Number.isInteger(number) || number < min || number > max) throw new AgreementScheduleError(field)
   return number
 }
 
 function nonNegativeMoney(value: unknown, field: string): string {
-  try { const amount = normalizeMoney(value); if (moneyToCents(amount) < 0n) throw new Error(); return amount } catch { throw new AgreementScheduleError(field) }
+  try { const amount = normalizeMoneyWithin(value, MONEY_NUMERIC_12_2_MAX_CENTS); if (moneyToCents(amount) < 0n) throw new Error(); return amount } catch { throw new AgreementScheduleError(field) }
 }
 
 function positiveMoney(value: unknown, field: string): string {
@@ -183,4 +189,9 @@ function percentageValue(value: unknown): string {
 function oneOf<T extends readonly string[]>(value: unknown, allowed: T, field: string): T[number] {
   if (typeof value !== 'string' || !allowed.includes(value)) throw new AgreementScheduleError(field)
   return value as T[number]
+}
+
+function required(value: unknown, field: string): unknown {
+  if (value === undefined || value === null || value === '') throw new AgreementScheduleError(field)
+  return value
 }

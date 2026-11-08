@@ -2,6 +2,7 @@ import { defineConfig } from '@playwright/test'
 
 export default defineConfig({
   testDir: './e2e',
+  outputDir: './test-results/crm-fullstack',
   testMatch: 'crm-call-center.fullstack.spec.ts',
   fullyParallel: false,
   workers: 1,

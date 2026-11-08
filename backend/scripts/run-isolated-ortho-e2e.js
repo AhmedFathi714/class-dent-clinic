@@ -64,6 +64,23 @@ async function reconcile(db, result) {
   const appointment = await db('appointments').where({ id: result.appointmentId, patient_id: result.patientId }).first()
   const clinicalCase = await db('orthodontic_cases').where({ patient_id: result.patientId }).first()
   const agreement = await db('orthodontic_financial_agreements').where({ patient_id: result.patientId }).first()
+  if (result.stage === 'ACCEPTANCE_POLICY_PENDING') {
+    const version = agreement ? await db('orthodontic_agreement_versions').where({ agreement_id: agreement.id, version: agreement.current_version }).first() : null
+    const obligations = agreement ? await db('orthodontic_agreement_obligations').where({ agreement_id: agreement.id }) : []
+    const agreementCharges = agreement ? await db('charges').whereIn('agreement_obligation_id', obligations.map((row) => row.id)) : []
+    const activationAudits = agreement ? await db('audit_logs').where({ entity_id: agreement.id }).whereIn('action', ['ORTHODONTIC_AGREEMENT_ACCEPTANCE_RECORDED', 'ORTHODONTIC_AGREEMENT_ACTIVATED']) : []
+    const failures = []
+    if (!patient?.file_number) failures.push('patient file number missing')
+    if (!clinicalCase || clinicalCase.clinical_progress_status !== 'ACTIVE_TREATMENT') failures.push('clinical case did not enter active treatment')
+    if (agreement?.status !== 'REVIEW') failures.push(`agreement status is ${agreement?.status ?? 'missing'}, expected REVIEW`)
+    if (version?.acceptance_policy_status !== 'UNRESOLVED') failures.push('agreement version is not fail-closed for unresolved acceptance')
+    if (!version?.clinical_proposal_id || !version?.clinical_proposal_version) failures.push('clinical proposal provenance missing')
+    if (obligations.length || agreementCharges.length) failures.push('pending agreement created debt')
+    if (activationAudits.length) failures.push('pending agreement recorded fabricated acceptance or activation')
+    if (failures.length) throw new Error(`ORTHO-E2E pending-policy reconciliation failed: ${failures.join('; ')}`)
+    console.log(JSON.stringify({ patientId: patient.id, clinicalProgress: clinicalCase.clinical_progress_status, agreement: agreement.status, acceptancePolicy: version.acceptance_policy_status, proposalVersion: version.clinical_proposal_version, obligations: 0, agreementCharges: 0, activationAudits: 0, persistentDatabaseChanged: false }, null, 2))
+    return
+  }
   const executions = Number((await db('clinical_executions').where({ patient_id: result.patientId }).count({ count: '*' }).first())?.count ?? 0)
   const payments = await db('payments').where({ patient_id: result.patientId, status: 'POSTED' }).sum({ total: 'amount' }).first()
   const performedCharges = Number((await db('charges').where({ patient_id: result.patientId, source: 'PERFORMED_SERVICE' }).count({ count: '*' }).first())?.count ?? 0)

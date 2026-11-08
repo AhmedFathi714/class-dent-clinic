@@ -6,6 +6,7 @@ import { centsToMoney, moneyToCents, normalizeMoney } from "../../../shared/mone
 import { AppError } from "../../../shared/errors/appError";
 import { doctorCanAccessCurrentPatient } from "../../../shared/authorization/doctor-patient-access";
 import type { VisitDraftInput } from "../journey.types";
+import { calculateExpectedCashCents, lockCashDay, readCashDrawerExpectedCents } from "../../../shared/cash-drawer";
 
 type Connection = Knex | Knex.Transaction;
 type Row = Record<string, any>;
@@ -344,8 +345,10 @@ export class KnexJourneyRepository {
   }
   async lockPatientAccount(clinicId: string, patientId: string) { return this.connection("patients").select("id").where({ clinic_id: clinicId, id: patientId }).forUpdate().first(); }
   async lockCashDay(clinicId: string, branchId: string, businessDate: string) {
-    await this.connection.raw("SELECT pg_advisory_xact_lock(hashtextextended(?, 0))", [`cash-day:${clinicId}:${branchId}:${businessDate}`]);
-    return this.connection("cash_days").where({ clinic_id: clinicId, branch_id: branchId, business_date: businessDate }).forUpdate().first();
+    return lockCashDay(this.connection, clinicId, branchId, businessDate);
+  }
+  cashDrawerExpectedCents(input: { clinicId: string; branchId: string; businessDate: string; start: Date; end: Date }) {
+    return readCashDrawerExpectedCents(this.connection, input);
   }
   async openCashDay(input: Row) { const [row] = await this.connection("cash_days").insert(input).returning("*"); await this.connection("cash_day_events").insert({ clinic_id: input.clinic_id, branch_id: input.branch_id, cash_day_id: row.id, event_type: "OPENED", opening_cash: input.opening_cash, actor_id: input.opened_by, occurred_at: input.opened_at }); await this.audit(input.clinic_id, input.opened_by, "CASH_DAY_OPENED", "CASH_DAY", row.id, { branchId: input.branch_id, businessDate: input.business_date, openingCash: money(input.opening_cash) }); return row; }
   async updateCashDay(clinicId: string, id: string, fields: Row, actor: string, action: string, metadata: Row) { const [row] = await this.connection("cash_days").where({ clinic_id: clinicId, id }).update(fields).returning("*"); if (row) { const eventType = action === "CASH_DAY_CLOSED" ? "CLOSED" : action === "CASH_DAY_REOPENED" ? "REOPENED" : null; if (eventType) await this.connection("cash_day_events").insert({ clinic_id: clinicId, branch_id: row.branch_id, cash_day_id: id, event_type: eventType, opening_cash: eventType === "REOPENED" ? row.opening_cash : null, expected_cash: eventType === "CLOSED" ? fields.expected_closing_cash : null, actual_cash: eventType === "CLOSED" ? fields.actual_counted_cash : null, variance: eventType === "CLOSED" ? fields.variance : null, reason: eventType === "CLOSED" ? fields.note : fields.reopen_reason, actor_id: actor, occurred_at: eventType === "CLOSED" ? fields.closed_at : fields.reopened_at }); await this.audit(clinicId, actor, action, "CASH_DAY", id, metadata); } return row ?? null; }
@@ -408,15 +411,101 @@ export class KnexJourneyRepository {
     await this.audit(input.clinic_id, input.created_by, "ORTHODONTIC_CASE_CREATED", "ORTHODONTIC_CASE", row.id, { patientId: input.patient_id, responsibleDoctorId: input.responsible_doctor_id, treatmentPlanId: plan?.id ?? null });
     return row;
   }
-  async orthodonticWorkspace(clinicId: string, appointmentId: string, limit: number, offset: number) {
+  async createOrthodonticDiagnosticRequest(input: { clinicId:string;caseId:string;expectedCaseVersion:number;doctorId:string;actorUserId:string;requestedStudy:string;clinicalReason:string;now:Date }) {
+    const [updatedCase] = await this.connection("orthodontic_cases").where({ clinic_id: input.clinicId, id: input.caseId, status: "ACTIVE", version: input.expectedCaseVersion }).update({ version: input.expectedCaseVersion + 1 }).returning("version");
+    if (!updatedCase) return null;
+    const [request] = await this.connection("orthodontic_diagnostic_requests").insert({ clinic_id:input.clinicId,case_id:input.caseId,requested_by_doctor_id:input.doctorId,requested_study:input.requestedStudy,clinical_reason:input.clinicalReason,status:"REQUESTED",created_at:input.now,updated_at:input.now }).returning("*");
+    await this.audit(input.clinicId,input.actorUserId,"ORTHODONTIC_DIAGNOSTIC_REQUESTED","ORTHODONTIC_DIAGNOSTIC_REQUEST",request.id,{caseId:input.caseId,caseVersion:updatedCase.version});
+    return { request, caseVersion:Number(updatedCase.version) };
+  }
+  async diagnosticRequestForCase(clinicId:string,caseId:string,requestId:string,lock=false) {
+    const query=this.connection("orthodontic_diagnostic_requests").where({clinic_id:clinicId,case_id:caseId,id:requestId});
+    if(lock)query.forUpdate();
+    return query.first();
+  }
+  diagnosticAttachmentForCase(clinicId:string,patientId:string,caseId:string,branchId:string,attachmentId:string,lock=false){
+    const query=this.connection("patient_attachments").where({clinic_id:clinicId,patient_id:patientId,orthodontic_case_id:caseId,branch_id:branchId,id:attachmentId,availability_status:"AVAILABLE"}).whereIn("category",["RADIOGRAPH","DIAGNOSTIC_IMAGE"]);
+    if(lock)query.forUpdate();
+    return query.first();
+  }
+  availableDiagnosticResultForRequest(clinicId:string,caseId:string,requestId:string,patientId:string,branchId:string,lock=false){
+    const query=this.connection("orthodontic_diagnostic_results as result").select("result.id").join("orthodontic_diagnostic_requests as request",function(){this.on("request.id","=","result.request_id").andOn("request.clinic_id","=","result.clinic_id")}).join("patient_attachments as attachment",function(){this.on("attachment.id","=","result.attachment_id").andOn("attachment.clinic_id","=","result.clinic_id")}).where({"result.clinic_id":clinicId,"result.request_id":requestId,"request.case_id":caseId,"attachment.patient_id":patientId,"attachment.orthodontic_case_id":caseId,"attachment.branch_id":branchId,"attachment.availability_status":"AVAILABLE"}).whereIn("attachment.category",["RADIOGRAPH","DIAGNOSTIC_IMAGE"]);
+    if(lock)query.forUpdate("attachment");
+    return query.first();
+  }
+  lockDiagnosticEvidenceForCase(clinicId:string,caseId:string,patientId:string,branchId:string){
+    return this.connection("patient_attachments as attachment")
+      .select("attachment.id")
+      .join("orthodontic_diagnostic_results as result",function(){this.on("result.attachment_id","=","attachment.id").andOn("result.clinic_id","=","attachment.clinic_id")})
+      .join("orthodontic_diagnostic_requests as request",function(){this.on("request.id","=","result.request_id").andOn("request.clinic_id","=","result.clinic_id")})
+      .where({"attachment.clinic_id":clinicId,"attachment.patient_id":patientId,"attachment.orthodontic_case_id":caseId,"attachment.branch_id":branchId,"request.case_id":caseId})
+      .whereIn("attachment.category",["RADIOGRAPH","DIAGNOSTIC_IMAGE"])
+      .forUpdate("attachment");
+  }
+  async linkOrthodonticDiagnosticResult(input:{clinicId:string;caseId:string;requestId:string;attachmentId:string;expectedCaseVersion:number;actorUserId:string;now:Date}){
+    const [updatedCase]=await this.connection("orthodontic_cases").where({clinic_id:input.clinicId,id:input.caseId,status:"ACTIVE",version:input.expectedCaseVersion}).update({version:input.expectedCaseVersion+1}).returning("version");
+    if(!updatedCase)return null;
+    const [result]=await this.connection("orthodontic_diagnostic_results").insert({clinic_id:input.clinicId,request_id:input.requestId,attachment_id:input.attachmentId,linked_by:input.actorUserId,linked_at:input.now}).returning("*");
+    await this.connection("orthodontic_diagnostic_requests").where({clinic_id:input.clinicId,id:input.requestId}).whereIn("status",["REQUESTED","RESULT_ATTACHED","REVIEWED"]).update({status:"RESULT_ATTACHED",reviewed_findings:null,reviewed_by_doctor_id:null,reviewed_at:null,updated_at:input.now});
+    await this.audit(input.clinicId,input.actorUserId,"ORTHODONTIC_DIAGNOSTIC_RESULT_LINKED","ORTHODONTIC_DIAGNOSTIC_REQUEST",input.requestId,{caseId:input.caseId,attachmentId:input.attachmentId,caseVersion:updatedCase.version});
+    return {result,caseVersion:Number(updatedCase.version)};
+  }
+  async reviewOrthodonticDiagnostic(input:{clinicId:string;caseId:string;requestId:string;expectedCaseVersion:number;doctorId:string;actorUserId:string;findings:string;now:Date}){
+    const [updatedCase]=await this.connection("orthodontic_cases").where({clinic_id:input.clinicId,id:input.caseId,status:"ACTIVE",version:input.expectedCaseVersion}).update({version:input.expectedCaseVersion+1}).returning("version");
+    if(!updatedCase)return null;
+    const [request]=await this.connection("orthodontic_diagnostic_requests").where({clinic_id:input.clinicId,case_id:input.caseId,id:input.requestId,status:"RESULT_ATTACHED"}).update({status:"REVIEWED",reviewed_findings:input.findings,reviewed_by_doctor_id:input.doctorId,reviewed_at:input.now,updated_at:input.now}).returning("*");
+    if(!request)throw Object.assign(new Error("ORTHODONTIC_DIAGNOSTIC_RESULT_REQUIRED"),{code:"ORTHODONTIC_DIAGNOSTIC_RESULT_REQUIRED"});
+    await this.connection("orthodontic_diagnostic_reviews").insert({clinic_id:input.clinicId,request_id:input.requestId,reviewed_by_doctor_id:input.doctorId,findings:input.findings,reviewed_at:input.now});
+    await this.audit(input.clinicId,input.actorUserId,"ORTHODONTIC_DIAGNOSTIC_REVIEWED","ORTHODONTIC_DIAGNOSTIC_REQUEST",input.requestId,{caseId:input.caseId,caseVersion:updatedCase.version});
+    return {request,caseVersion:Number(updatedCase.version)};
+  }
+  async orthodonticDiagnosticSummary(clinicId:string,caseId:string,patientId:string,branchId:string){
+    const row=await this.connection("orthodontic_diagnostic_requests as request")
+      .where({"request.clinic_id":clinicId,"request.case_id":caseId})
+      .whereNot({"request.status":"CANCELLED"})
+      .select(
+        this.connection.raw("count(*)::integer as total"),
+        this.connection.raw(`count(*) filter (where request.status='REVIEWED' and exists (
+          select 1 from orthodontic_diagnostic_results result
+          join patient_attachments attachment on attachment.id=result.attachment_id and attachment.clinic_id=result.clinic_id
+          where result.clinic_id=request.clinic_id and result.request_id=request.id
+            and attachment.patient_id=? and attachment.orthodontic_case_id=? and attachment.branch_id=?
+            and attachment.availability_status='AVAILABLE' and attachment.category in ('RADIOGRAPH','DIAGNOSTIC_IMAGE')
+        ))::integer as reviewed`,[patientId,caseId,branchId]),
+      ).first();
+    return {total:Number(row?.total??0),reviewed:Number(row?.reviewed??0)};
+  }
+  async createOrthodonticProposal(input:{clinicId:string;caseId:string;expectedCaseVersion:number;doctorId:string;actorUserId:string;proposedTreatment:string;expectedDurationMonths:number;followUpIntervalDays:number;followUpDurationMinutes:number;now:Date}){
+    const [updatedCase]=await this.connection("orthodontic_cases").where({clinic_id:input.clinicId,id:input.caseId,status:"ACTIVE",version:input.expectedCaseVersion}).update({version:input.expectedCaseVersion+1,estimated_duration_months:input.expectedDurationMonths}).returning("version");
+    if(!updatedCase)return null;
+    const current=await this.connection("orthodontic_case_proposals").where({clinic_id:input.clinicId,case_id:input.caseId,status:"CURRENT"}).forUpdate().first();
+    if(current)await this.connection("orthodontic_case_proposals").where({clinic_id:input.clinicId,id:current.id}).update({status:"SUPERSEDED",superseded_at:input.now});
+    const version=current?Number(current.version)+1:1;
+    const [proposal]=await this.connection("orthodontic_case_proposals").insert({clinic_id:input.clinicId,case_id:input.caseId,version,status:"CURRENT",proposed_treatment:input.proposedTreatment,expected_duration_months:input.expectedDurationMonths,follow_up_interval_days:input.followUpIntervalDays,follow_up_duration_minutes:input.followUpDurationMinutes,created_by_doctor_id:input.doctorId,created_at:input.now}).returning("*");
+    await this.audit(input.clinicId,input.actorUserId,"ORTHODONTIC_TREATMENT_PROPOSED","ORTHODONTIC_CASE_PROPOSAL",proposal.id,{caseId:input.caseId,proposalVersion:version,caseVersion:updatedCase.version});
+    return {proposal,caseVersion:Number(updatedCase.version)};
+  }
+  async transitionOrthodonticCase(input:{clinicId:string;caseId:string;expectedCaseVersion:number;clinicalProgressStatus:string;lifecycleStatus:string;actorUserId:string;reason:string;now:Date}){
+    const [row]=await this.connection("orthodontic_cases")
+      .where({clinic_id:input.clinicId,id:input.caseId,status:"ACTIVE",version:input.expectedCaseVersion})
+      .update({clinical_progress_status:input.clinicalProgressStatus,status:input.lifecycleStatus,version:input.expectedCaseVersion+1,updated_at:input.now})
+      .returning("*");
+    if(!row)return null;
+    await this.audit(input.clinicId,input.actorUserId,"ORTHODONTIC_CASE_PROGRESS_CHANGED","ORTHODONTIC_CASE",input.caseId,{fromVersion:input.expectedCaseVersion,toVersion:Number(row.version),clinicalProgressStatus:input.clinicalProgressStatus,lifecycleStatus:input.lifecycleStatus,reason:input.reason});
+    return row;
+  }
+  currentOrthodonticProposal(clinicId:string,caseId:string,lock=false){const query=this.connection("orthodontic_case_proposals").where({clinic_id:clinicId,case_id:caseId,status:"CURRENT"});if(lock)query.forUpdate();return query.first();}
+  async orthodonticWorkspace(clinicId: string, appointmentId: string, limit: number, offset: number, includeDiagnosticDocuments = false) {
     const appointment = await this.orthodonticAppointment(clinicId, appointmentId);
     if (!appointment) return null;
     const orthodonticCase = await this.connection("orthodontic_cases as cases")
       .select("cases.*", "employees.full_name as responsible_doctor_name")
       .join("doctor_profiles", function joinDoctor() { this.on("doctor_profiles.id", "=", "cases.responsible_doctor_id").andOn("doctor_profiles.clinic_id", "=", "cases.clinic_id"); })
       .join("employees", function joinEmployee() { this.on("employees.id", "=", "doctor_profiles.employee_id").andOn("employees.clinic_id", "=", "cases.clinic_id"); })
-      .where({ "cases.clinic_id": clinicId, "cases.patient_id": appointment.patient_id, "cases.status": "ACTIVE" }).first();
-    if (!orthodonticCase) return { appointment, orthodonticCase: null, notes: [], total: 0 };
+      .where({ "cases.clinic_id": clinicId, "cases.patient_id": appointment.patient_id })
+      .orderByRaw("CASE WHEN cases.status = 'ACTIVE' THEN 0 ELSE 1 END")
+      .orderBy("cases.created_at", "desc").first();
+    if (!orthodonticCase) return { appointment, orthodonticCase: null, notes: [], diagnostics: [], diagnosticAttachments: [], currentProposal: null, total: 0 };
     const notes = await this.connection("orthodontic_follow_up_notes as notes")
       .select("notes.*", "employees.full_name as author_doctor_name", "visits.outcome", "visits.ended_at")
       .join("doctor_profiles", function joinDoctor() { this.on("doctor_profiles.id", "=", "notes.author_doctor_id").andOn("doctor_profiles.clinic_id", "=", "notes.clinic_id"); })
@@ -426,7 +515,15 @@ export class KnexJourneyRepository {
       .orderBy("notes.finalized_at", "desc").limit(limit).offset(offset);
     const totalRow = await this.connection("orthodontic_follow_up_notes").where({ clinic_id: clinicId, case_id: orthodonticCase.id, status: "FINALIZED" }).count<{ count: string }>("id as count").first();
     const hydrated = await Promise.all(notes.map(async (note) => ({ ...note, addenda: await this.connection("orthodontic_note_addenda as addenda").select("addenda.*", "employees.full_name as author_doctor_name").join("doctor_profiles", function joinDoctor() { this.on("doctor_profiles.id", "=", "addenda.author_doctor_id").andOn("doctor_profiles.clinic_id", "=", "addenda.clinic_id"); }).join("employees", function joinEmployee() { this.on("employees.id", "=", "doctor_profiles.employee_id").andOn("employees.clinic_id", "=", "addenda.clinic_id"); }).where({ "addenda.clinic_id": clinicId, "addenda.note_id": note.id }).orderBy("addenda.created_at") })));
-    return { appointment, orthodonticCase, notes: hydrated, total: Number(totalRow?.count ?? 0) };
+    const diagnostics=await this.connection("orthodontic_diagnostic_requests").where({clinic_id:clinicId,case_id:orthodonticCase.id}).orderBy(["created_at","id"]);
+    const diagnosticsWithResults=await Promise.all(diagnostics.map(async(request)=>{
+      const availableResult=await this.availableDiagnosticResultForRequest(clinicId,orthodonticCase.id,request.id,appointment.patient_id,appointment.branch_id);
+      const results=includeDiagnosticDocuments?await this.connection("orthodontic_diagnostic_results as result").select("result.*","attachment.title","attachment.category","attachment.document_date","attachment.available_at").join("patient_attachments as attachment",function(){this.on("attachment.id","=","result.attachment_id").andOn("attachment.clinic_id","=","result.clinic_id")}).where({"result.clinic_id":clinicId,"result.request_id":request.id,"attachment.patient_id":appointment.patient_id,"attachment.orthodontic_case_id":orthodonticCase.id,"attachment.branch_id":appointment.branch_id,"attachment.availability_status":"AVAILABLE"}).whereIn("attachment.category",["RADIOGRAPH","DIAGNOSTIC_IMAGE"]).orderBy(["result.linked_at","result.id"]):[];
+      return {...request,has_available_result:Boolean(availableResult),results};
+    }));
+    const diagnosticAttachments=includeDiagnosticDocuments?await this.connection("patient_attachments").select("id","title","category","document_date","available_at").where({clinic_id:clinicId,patient_id:appointment.patient_id,orthodontic_case_id:orthodonticCase.id,branch_id:appointment.branch_id,availability_status:"AVAILABLE"}).whereIn("category",["RADIOGRAPH","DIAGNOSTIC_IMAGE"]).orderBy("available_at","desc"):[];
+    const currentProposal=await this.connection("orthodontic_case_proposals").where({clinic_id:clinicId,case_id:orthodonticCase.id,status:"CURRENT"}).first();
+    return { appointment, orthodonticCase, notes: hydrated, diagnostics:diagnosticsWithResults, diagnosticAttachments, currentProposal, total: Number(totalRow?.count ?? 0) };
   }
   async addOrthodonticAddendum(clinicId: string, noteId: string, doctorId: string, userId: string, clarification: string, reason: string) {
     const note = await this.connection("orthodontic_follow_up_notes as notes").select("notes.id", "cases.responsible_doctor_id").join("orthodontic_cases as cases", function joinCase() { this.on("cases.id", "=", "notes.case_id").andOn("cases.clinic_id", "=", "notes.clinic_id"); }).where({ "notes.clinic_id": clinicId, "notes.id": noteId, "notes.status": "FINALIZED" }).first();
@@ -1169,7 +1266,14 @@ export class KnexJourneyRepository {
   async isEligibleAssignee(clinicId:string,branchId:string,_specialization:string,employeeId:string){return Boolean(await this.connection("employees as employee").join("users as account",function(){this.on("account.id","=","employee.user_id").andOn("account.clinic_id","=","employee.clinic_id");}).join("employee_branches as work_branch",function(){this.on("work_branch.employee_id","=","employee.id").andOn("work_branch.clinic_id","=","employee.clinic_id");}).join("user_branches as access_branch",function(){this.on("access_branch.user_id","=","account.id").andOn("access_branch.clinic_id","=","account.clinic_id");}).join("user_roles as user_role",function(){this.on("user_role.user_id","=","account.id").andOn("user_role.clinic_id","=","account.clinic_id");}).join("roles as role",function(){this.on("role.id","=","user_role.role_id").andOn("role.clinic_id","=","user_role.clinic_id");}).join("role_permissions as role_permission",function(){this.on("role_permission.role_id","=","role.id").andOn("role_permission.clinic_id","=","role.clinic_id");}).join("permissions as permission","permission.id","role_permission.permission_id").where({"employee.clinic_id":clinicId,"employee.id":employeeId,"employee.employment_status":"ACTIVE","account.status":"ACTIVE","work_branch.branch_id":branchId,"access_branch.branch_id":branchId,"role.code":"CALL_CENTER","permission.code":"followups.manage","permission.is_active":true}).first());}
   async createReceptionFollowUp(input: Row) { const [row]=await this.connection("follow_up_tasks").insert(input).returning("*");await this.audit(input.clinic_id,input.created_by,"FOLLOW_UP_REQUESTED","FOLLOW_UP_TASK",row.id,{branchId:input.branch_id,specialization:input.specialization,assignedEmployeeId:input.assigned_employee_id});return row; }
   async reassignFollowUp(clinicId:string,id:string,employeeId:string|null,actor:string){const [row]=await this.connection("follow_up_tasks").where({clinic_id:clinicId,id}).update({assigned_employee_id:employeeId}).returning("*");if(row)await this.audit(clinicId,actor,"FOLLOW_UP_REASSIGNED","FOLLOW_UP_TASK",id,{assignedEmployeeId:employeeId});return row??null;}
-  async reopenFollowUp(clinicId:string,id:string,actor:string,reason:string){const [row]=await this.connection("follow_up_tasks").where({clinic_id:clinicId,id,status:"COMPLETED"}).update({status:"OPEN",completed_by:null,completed_at:null}).returning("*");if(row)await this.audit(clinicId,actor,"FOLLOW_UP_REOPENED","FOLLOW_UP_TASK",id,{reason,linkedAppointmentId:row.linked_appointment_id});return row??null;}
+  async reopenFollowUp(clinicId:string,id:string,actor:string,reason:string){
+    const [row]=await this.connection("follow_up_tasks").where({clinic_id:clinicId,id,status:"COMPLETED"}).update({status:"OPEN",completed_by:null,completed_at:null}).returning("*");
+    if(row){
+      await this.audit(clinicId,actor,"FOLLOW_UP_REOPENED","FOLLOW_UP_TASK",id,{reason,linkedAppointmentId:row.linked_appointment_id});
+      if(row.orthodontic_case_id&&reason==="NO_SHOW")await this.recordOperationalOrthodonticProgress(clinicId,row.orthodontic_case_id,"FOLLOW_UP_MISSED",actor,"FOLLOW_UP_REOPENED_NO_SHOW");
+    }
+    return row??null;
+  }
   async createNoShowFollowUp(input: Row) {
     let row: Row | undefined;
     try {
@@ -1182,6 +1286,7 @@ export class KnexJourneyRepository {
         sourceAppointmentId: input.source_appointment_id,
         reasonType: "NO_SHOW",
       });
+      if(input.orthodontic_case_id)await this.recordOperationalOrthodonticProgress(input.clinic_id,input.orthodontic_case_id,"FOLLOW_UP_MISSED",input.created_by,"APPOINTMENT_NO_SHOW");
       return row;
     }
     return this.connection("follow_up_tasks")
@@ -1208,8 +1313,20 @@ export class KnexJourneyRepository {
   }
   async completeFollowUp(clinicId: string, id: string, actor: string, linkedAppointmentId: string | null, now: Date) {
     const [row] = await this.connection("follow_up_tasks").where({ clinic_id: clinicId, id }).whereIn("status", ["OPEN", "IN_PROGRESS"]).update({ status: "COMPLETED", linked_appointment_id: linkedAppointmentId, completed_by: actor, completed_at: now }).returning("*");
-    if (row) await this.audit(clinicId, actor, "FOLLOW_UP_COMPLETED", "FOLLOW_UP_TASK", id, { linkedAppointmentId });
+    if (row) {
+      await this.audit(clinicId, actor, "FOLLOW_UP_COMPLETED", "FOLLOW_UP_TASK", id, { linkedAppointmentId });
+      if(row.orthodontic_case_id&&linkedAppointmentId)await this.recordOperationalOrthodonticProgress(clinicId,row.orthodontic_case_id,"FOLLOW_UP_SCHEDULED",actor,"FOLLOW_UP_BOOKED");
+    }
     return row ?? null;
+  }
+
+  private async recordOperationalOrthodonticProgress(clinicId:string,caseId:string,clinicalProgressStatus:"FOLLOW_UP_SCHEDULED"|"FOLLOW_UP_MISSED",actor:string,reason:string){
+    const [row]=await this.connection("orthodontic_cases")
+      .where({clinic_id:clinicId,id:caseId,status:"ACTIVE"})
+      .whereNot({clinical_progress_status:clinicalProgressStatus})
+      .update({clinical_progress_status:clinicalProgressStatus,version:this.connection.raw("version + 1"),updated_at:this.connection.fn.now()})
+      .returning(["id","version"]);
+    if(row)await this.audit(clinicId,actor,"ORTHODONTIC_CASE_PROGRESS_CHANGED","ORTHODONTIC_CASE",caseId,{toVersion:Number(row.version),clinicalProgressStatus,lifecycleStatus:"ACTIVE",reason});
   }
 
   async expenseCategories(clinicId: string) { return this.connection("expense_categories").select("id", "name", "status").where({ clinic_id: clinicId, status: "ACTIVE" }).orderBy("name"); }
@@ -1225,10 +1342,10 @@ export class KnexJourneyRepository {
   nextFinanceReference(clinicId: string, type: Extract<FinanceReferenceType, "EXP" | "CSH">) { return nextFinanceReference(this.connection, clinicId, type); }
   async createCashMovement(input: Row) { const [row] = await this.connection("cash_movements").insert(input).returning("*"); await this.audit(input.clinic_id, input.created_by, "CASH_MOVEMENT_POSTED", "CASH_MOVEMENT", row.id, { amount: money(row.amount), direction: row.direction, branchId: row.branch_id }); return row; }
   async financeRecord(clinicId: string, table: "payments" | "expenses" | "cash_movements", id: string) { return this.connection(table).where({ clinic_id: clinicId, id }).first(); }
-  async reverseFinance(input: { clinicId: string; actor: string; table: "payments" | "expenses" | "cash_movements"; reversalTable: "payment_reversals" | "expense_reversals" | "cash_movement_reversals"; foreignKey: string; id: string; reason: string; action: string }) {
+  async reverseFinance(input: { clinicId: string; actor: string; table: "payments" | "expenses" | "cash_movements"; reversalTable: "payment_reversals" | "expense_reversals" | "cash_movement_reversals"; foreignKey: string; id: string; reason: string; action: string; reversedAt: Date }) {
     const [row] = await this.connection(input.table).where({ clinic_id: input.clinicId, id: input.id, status: "POSTED" }).update({ status: "REVERSED" }).returning("*");
     if (!row) return null;
-    await this.connection(input.reversalTable).insert({ clinic_id: input.clinicId, [input.foreignKey]: input.id, reason: input.reason, reversed_by: input.actor });
+    await this.connection(input.reversalTable).insert({ clinic_id: input.clinicId, [input.foreignKey]: input.id, reason: input.reason, reversed_by: input.actor, reversed_at: input.reversedAt });
     await this.audit(input.clinicId, input.actor, input.action, input.table.slice(0, -1).toUpperCase(), input.id, { amount: money(row.amount), branchId: row.branch_id });
     return row;
   }
@@ -1346,7 +1463,21 @@ export class KnexJourneyRepository {
     const cashRefunds = BigInt(by(refunds, "method", "CASH").replace(".", "")) + BigInt(by(creditRefunds, "method", "CASH").replace(".", ""));
     const cashSupplierPayments = moneyToCents(by(supplierPayments, "method", "CASH"));
     const cashSupplierRefunds = moneyToCents(by(supplierRefunds, "method", "CASH"));
-    const expected = opening + BigInt(by(payments, "method", "CASH").replace(".", "")) + BigInt(by(credits, "method", "CASH").replace(".", "")) + BigInt(by(movements, "direction", "IN").replace(".", "")) + BigInt(by(expenseReversals, "method", "CASH").replace(".", "")) + BigInt(by(movementReversals, "direction", "OUT").replace(".", "")) + cashSupplierRefunds - BigInt(by(expenses, "method", "CASH").replace(".", "")) - cashRefunds - BigInt(by(paymentReversals, "method", "CASH").replace(".", "")) - BigInt(by(movements, "direction", "OUT").replace(".", "")) - BigInt(by(movementReversals, "direction", "IN").replace(".", "")) - cashSupplierPayments;
+    const expected = calculateExpectedCashCents({
+      opening,
+      cashPayments: moneyToCents(by(payments, "method", "CASH")),
+      cashCredits: moneyToCents(by(credits, "method", "CASH")),
+      cashMovementIn: moneyToCents(by(movements, "direction", "IN")),
+      cashExpenseReversals: moneyToCents(by(expenseReversals, "method", "CASH")),
+      cashMovementOutReversals: moneyToCents(by(movementReversals, "direction", "OUT")),
+      cashSupplierRefunds,
+      cashExpenses: moneyToCents(by(expenses, "method", "CASH")),
+      cashRefunds,
+      cashPaymentReversals: moneyToCents(by(paymentReversals, "method", "CASH")),
+      cashMovementOut: moneyToCents(by(movements, "direction", "OUT")),
+      cashMovementInReversals: moneyToCents(by(movementReversals, "direction", "IN")),
+      cashSupplierPayments,
+    });
     const fmt = (cents: bigint) => `${cents < 0n ? "-" : ""}${String(cents < 0n ? -cents : cents).padStart(3, "0").slice(0, -2)}.${String(cents < 0n ? -cents : cents).padStart(2, "0").slice(-2)}`;
     const refundTotal = refunds.reduce((sum: bigint, row: Row) => sum + BigInt(money(row.total).replace(".", "")), 0n);
     const creditRefundTotal = creditRefunds.reduce((sum: bigint, row: Row) => sum + BigInt(money(row.total).replace(".", "")), 0n);

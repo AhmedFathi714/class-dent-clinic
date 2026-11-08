@@ -34,13 +34,13 @@
 | Connected work center | Follow-ups, Reception handoffs and notifications exist separately | No role-scoped combined queue or snooze | Aggregate sources without duplicating task state | Tenant/role/dedup/snooze integration |
 | Delivery lifecycle | Human contact attempts only | No durable outbound intent/provider status | Outbox + append-only events; disabled provider outside guarded tests | Restart/dedup/failure/opt-out tests |
 | Appointment waitlist | Missing | Suitable-slot queue absent | Explicit waitlist request, match and booking handoff | Concurrent booking test |
-| Laboratory workflow | Supplier exists | No clinical lab work order | Independent work-order lifecycle | No finance/stock/acceptance side-effect test |
+| Laboratory workflow | Historical work-order records and Backend audit remain preserved | Standalone Lab Center is removed from the active V1 product | Supplier payments and external laboratory expenses continue through Finance/Suppliers; no active Lab Center UI or route | Navigation/build plus Supplier Finance regression |
 | Patient action links | Payment gateway disabled; no public link model | Scoped link capability absent | Hashed expiring/revocable purpose links; preview GET is read-only | GET-no-mutation and stale-version tests |
 
 ## Explicit boundaries
 
 - Reading a notification never completes a source task.
 - A message status never confirms an Appointment.
-- A laboratory receipt never posts money, stock or clinical acceptance.
+- Historical laboratory records are retained read-only at the data/API boundary; the standalone Lab Center is not an active V1 workflow. Supplier payments and external laboratory expenses remain in Finance/Suppliers.
 - Waitlist matching never moves/cancels an existing Appointment before explicit agreement and successful replacement booking.
 - Public-link distribution, real messaging, hosted payment activation, malware scanning, legal agreement wording and MFA are independent launch prerequisites.

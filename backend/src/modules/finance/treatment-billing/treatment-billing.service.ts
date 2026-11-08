@@ -1,6 +1,6 @@
 import { AppError } from "../../../shared/errors/appError";
 import { financialCommandFingerprint } from "../../../shared/financial-command-identity";
-import { centsToMoney, moneyToCents } from "../../../shared/money";
+import { MONEY_NUMERIC_12_2_MAX_CENTS, assertMoneyCentsWithin, centsToMoney, moneyToCents, normalizeMoneyWithin } from "../../../shared/money";
 import type { AuthContext } from "../../auth/auth.types";
 import { TreatmentBillingRepository } from "./treatment-billing.repository";
 
@@ -78,7 +78,7 @@ export class TreatmentBillingService {
       if (restorationCatalog && restoration && (restoration.mode !== restorationCatalog.restoration_mode || restoration.materialCode !== restorationCatalog.material_code || restoration.priceVersionId !== restorationCatalog.price_version_id || !(restorationCatalog.supported_modes as string[]).includes(restoration.mode))) throw this.invalid("restoration");
       const legacyAmount = item.estimated_cost != null && moneyToCents(item.estimated_cost) > 0n ? centsToMoney(moneyToCents(item.estimated_cost)) : null;
       const approvedCatalogAmount = restorationCatalog && restoration
-        ? centsToMoney(moneyToCents(restorationCatalog.unit_price) * BigInt(restoration.prostheticUnitCount))
+        ? this.calculatedMoney(moneyToCents(restorationCatalog.unit_price) * BigInt(restoration.prostheticUnitCount), "agreedTotal")
         : item.service_status === "ACTIVE" && item.service_pricing_mode === "APPROVED_DEFAULT" && item.service_reference_price != null && moneyToCents(item.service_reference_price) > 0n
           ? centsToMoney(moneyToCents(item.service_reference_price))
           : null;
@@ -204,7 +204,7 @@ export class TreatmentBillingService {
       const rate = await repository.latestRestorationRate(clinicId, line.material_code, line.restoration_mode);
       if (!rate) return null;
       return {
-        amount: centsToMoney(moneyToCents(rate.unit_price) * quantity),
+        amount: this.calculatedMoney(moneyToCents(rate.unit_price) * quantity, "catalogAmount"),
         priceSource: "APPROVED_DEFAULT",
         restoration: {
           mode: line.restoration_mode,
@@ -217,7 +217,7 @@ export class TreatmentBillingService {
     }
     if (line.pricing_mode !== "APPROVED_DEFAULT" || line.reference_price == null || moneyToCents(line.reference_price) <= 0n) return null;
     const multiplier = ["PER_UNIT", "PER_TOOTH"].includes(line.pricing_unit) ? quantity : 1n;
-    return { amount: centsToMoney(moneyToCents(line.reference_price) * multiplier), priceSource: "APPROVED_DEFAULT", restoration: null };
+    return { amount: this.calculatedMoney(moneyToCents(line.reference_price) * multiplier, "catalogAmount"), priceSource: "APPROVED_DEFAULT", restoration: null };
   }
 
   private projectClinicalCharge(charge: Record<string, any>) {
@@ -238,7 +238,8 @@ export class TreatmentBillingService {
   private invalid(field: string) { return new AppError(`Invalid ${field}`, 400, "TREATMENT_BILLING_INVALID_INPUT", { field }); }
   private uuid(value: unknown, field: string) { if (typeof value !== "string" || !UUID.test(value)) throw this.invalid(field); return value.toLowerCase(); }
   private text(value: unknown, field: string, max: number) { if (typeof value !== "string" || !value.trim() || value.trim().length > max) throw this.invalid(field); return value.trim(); }
-  private money(value: unknown, field: string) { try { const normalized = centsToMoney(moneyToCents(value)); if (moneyToCents(normalized) <= 0n) throw new Error(); return normalized; } catch { throw this.invalid(field); } }
+  private money(value: unknown, field: string) { try { const normalized = normalizeMoneyWithin(value, MONEY_NUMERIC_12_2_MAX_CENTS); if (moneyToCents(normalized) <= 0n) throw new Error(); return normalized; } catch { throw this.invalid(field); } }
+  private calculatedMoney(value: bigint, field: string) { try { return centsToMoney(assertMoneyCentsWithin(value, MONEY_NUMERIC_12_2_MAX_CENTS)); } catch { throw this.invalid(field); } }
   private date(value: unknown, field: string) { if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value) || Number.isNaN(Date.parse(`${value}T00:00:00Z`))) throw this.invalid(field); return value; }
   private positiveInteger(value: unknown, field: string) { const result = Number(value); if (!Number.isInteger(result) || result < 1) throw this.invalid(field); return result; }
   private restoration(value: unknown) {

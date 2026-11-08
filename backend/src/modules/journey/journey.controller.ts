@@ -31,6 +31,11 @@ export class JourneyController {
   orthodonticFiles = this.handle((req) => this.service.orthodonticFiles(this.context(req), req.query as Record<string, unknown>));
   orthodonticWorkspace = this.handle((req) => this.service.orthodonticWorkspace(this.context(req), String(req.params.id), req.query as Record<string, unknown>));
   createOrthodonticCase = this.handle((req) => this.service.createOrthodonticCase(this.context(req), String(req.params.id), this.body(req)), 201);
+  requestOrthodonticDiagnostic = this.handle((req) => this.service.requestOrthodonticDiagnostic(this.context(req), String(req.params.id), this.body(req)), 201);
+  linkOrthodonticDiagnosticResult = this.handle((req) => this.service.linkOrthodonticDiagnosticResult(this.context(req), String(req.params.id), String(req.params.requestId), this.body(req)), 201);
+  reviewOrthodonticDiagnostic = this.handle((req) => this.service.reviewOrthodonticDiagnostic(this.context(req), String(req.params.id), String(req.params.requestId), this.body(req)));
+  proposeOrthodonticTreatment = this.handle((req) => this.service.proposeOrthodonticTreatment(this.context(req), String(req.params.id), this.body(req)), 201);
+  transitionOrthodonticCase = this.handle((req) => this.service.transitionOrthodonticCase(this.context(req), String(req.params.id), this.body(req)));
   addOrthodonticAddendum = this.handle((req) => this.service.addOrthodonticAddendum(this.context(req), String(req.params.id), this.body(req)), 201);
   addVisitAddendum = this.handle((req) => this.service.addVisitAddendum(this.context(req), String(req.params.id), this.body(req)), 201);
   receptionHandoffs = this.handle((req) => this.service.receptionHandoffs(this.context(req), req.query as Record<string, unknown>));

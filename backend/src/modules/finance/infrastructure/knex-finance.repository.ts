@@ -4,6 +4,7 @@ import { centsToMoney, moneyToCents, normalizeMoney } from "../../../shared/mone
 import { nextFinanceReference, type FinanceReferenceType } from "../../../shared/finance-reference";
 import { calendarDate } from "../../../shared/time/calendar-date";
 import { patientHasBranchRelationship } from "../../../shared/authorization/patient-branch-access";
+import { lockCashDay, readCashDrawerExpectedCents } from "../../../shared/cash-drawer";
 
 type Connection = Knex | Knex.Transaction;
 type Row = Record<string, any>;
@@ -81,8 +82,11 @@ export class KnexFinanceRepository {
   }
 
   async lockCashDay(clinicId: string, branchId: string, businessDate: string) {
-    await this.connection.raw("SELECT pg_advisory_xact_lock(hashtextextended(?, 0))", [`cash-day:${clinicId}:${branchId}:${businessDate}`]);
-    return this.connection("cash_days").where({ clinic_id: clinicId, branch_id: branchId, business_date: businessDate }).forUpdate().first();
+    return lockCashDay(this.connection, clinicId, branchId, businessDate);
+  }
+
+  cashDrawerExpectedCents(input: { clinicId: string; branchId: string; businessDate: string; start: Date; end: Date }) {
+    return readCashDrawerExpectedCents(this.connection, input);
   }
 
   async outstandingCharges(clinicId: string, patientId: string, lock = false) {

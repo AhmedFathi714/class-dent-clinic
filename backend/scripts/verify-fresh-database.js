@@ -80,6 +80,10 @@ const requiredTables = [
   "finance_approval_requests",
   "employee_compensation_adjustments",
   "orthodontic_cases",
+  "orthodontic_diagnostic_requests",
+  "orthodontic_diagnostic_results",
+  "orthodontic_diagnostic_reviews",
+  "orthodontic_case_proposals",
   "orthodontic_follow_up_notes",
   "orthodontic_note_addenda",
   "patient_credit_applications",
@@ -201,7 +205,7 @@ function assertEquivalentRelevantSchema(current, fresh) {
   }
 }
 
-function runDatabaseTests(databaseName) {
+function runDatabaseTests(databaseName, seedCredentials) {
   const path = require("node:path");
   const vitestCli = path.join(path.dirname(require.resolve("vitest/package.json")), "vitest.mjs");
   return new Promise((resolve, reject) => {
@@ -228,7 +232,7 @@ function runDatabaseTests(databaseName) {
       ],
       {
         cwd: path.resolve(__dirname, ".."),
-        env: { ...process.env, NODE_ENV: "test", DB_NAME: databaseName, TEST_DATABASE_NAME: databaseName, RUN_DB_INTEGRATION: "true", ALLOW_TEST_DB_RESET: "true" },
+        env: { ...process.env, ...seedCredentials, NODE_ENV: "test", DB_NAME: databaseName, TEST_DATABASE_NAME: databaseName, RUN_DB_INTEGRATION: "true", ALLOW_TEST_DB_RESET: "true" },
         stdio: "inherit",
       },
     );
@@ -449,7 +453,11 @@ async function verifyFreshDatabase() {
     }
 
     if (process.env.RUN_DATABASE_TESTS === "true") {
-      await runDatabaseTests(databaseName);
+      await runDatabaseTests(databaseName, {
+        DEV_OWNER_PASSWORD: ephemeralPassword,
+        DEV_RECEPTION_PASSWORD: ephemeralPassword,
+        DEV_TEAM_PASSWORD: ephemeralPassword,
+      });
     }
 
     console.log(`Fresh database verification passed: ${requiredTables.length} required tables, ${migrationRows.length} migrations through ${migrationRows.at(-1).name}, Employee backfill, repeatable seed, and complete role/permission grants.`);

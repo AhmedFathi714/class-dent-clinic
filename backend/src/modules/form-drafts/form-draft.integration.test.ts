@@ -12,7 +12,8 @@ if (enabled) assertSafeTestDatabase()
 describe.skipIf(!enabled)('Secure form drafts PostgreSQL integration', () => {
   let clinicId = '', branchId = '', receptionId = '', ownerId = ''
   const scopeKey = `appointment:test:${randomUUID()}`
-  const service = new FormDraftService(new FormDraftRepository(db), () => new Date('2026-11-06T10:00:00.000Z'))
+  let databaseNow = new Date(0)
+  const service = new FormDraftService(new FormDraftRepository(db), () => databaseNow)
   const context = (userId: string, branches = [branchId]): AuthContext => ({
     user: { id: userId, username: 'fixture', email: 'fixture@example.invalid', name: 'Fixture', initials: 'F', status: 'ACTIVE' },
     clinic: { id: clinicId, name: 'Class Dent' },
@@ -22,6 +23,7 @@ describe.skipIf(!enabled)('Secure form drafts PostgreSQL integration', () => {
   })
 
   beforeAll(async () => {
+    databaseNow = new Date((await db.raw('select now() as value')).rows[0].value)
     const reception = await db('users').where({ email: 'reception@classdent.local' }).first()
     const owner = await db('users').where({ email: 'owner@classdent.local' }).first()
     if (!reception || !owner) throw new Error('Synthetic auth seed is required')
@@ -44,7 +46,7 @@ describe.skipIf(!enabled)('Secure form drafts PostgreSQL integration', () => {
     await expect(service.get(context(ownerId), 'APPOINTMENT_CREATE', scopeKey)).resolves.toBeNull()
     await expect(service.get(context(receptionId, []), 'APPOINTMENT_CREATE', scopeKey)).resolves.toBeNull()
 
-    await db('secure_form_drafts').where({ clinic_id: clinicId, user_id: receptionId, scope_key: scopeKey }).update({ expires_at: new Date('2026-11-05T10:00:00.000Z') })
+    await db('secure_form_drafts').where({ clinic_id: clinicId, user_id: receptionId, scope_key: scopeKey }).update({ expires_at: db.raw("now() - interval '1 second'") })
     await expect(service.get(context(receptionId), 'APPOINTMENT_CREATE', scopeKey)).resolves.toBeNull()
     expect(await db('secure_form_drafts').where({ clinic_id: clinicId, user_id: receptionId, scope_key: scopeKey }).first()).toBeUndefined()
   })

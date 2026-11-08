@@ -41,6 +41,22 @@ async function seedFixture(db,databaseName){
     {id:caseId,clinic_id:clinic.id,patient_id:patientId,origin_branch_id:branch.id,responsible_doctor_id:doctor.id,diagnosis_summary:'حالة تقويم تجريبية لاختبار الطباعة',actual_start_date:'2025-01-15',clinical_stage:'مرحلة المحاذاة',estimated_duration_months:24,status:'ACTIVE',created_by:owner.id},
     {id:draftCaseId,clinic_id:clinic.id,patient_id:draftPatientId,origin_branch_id:branch.id,responsible_doctor_id:doctor.id,diagnosis_summary:'حالة تجريبية لمسودة مالية',estimated_duration_months:12,status:'ACTIVE',created_by:owner.id},
   ])
+  const agreementId=randomUUID(),agreementVersionOneId=randomUUID(),agreementVersionTwoId=randomUUID(),draftAgreementId=randomUUID(),draftAgreementVersionId=randomUUID()
+  await db('orthodontic_financial_agreements').insert([
+    {id:agreementId,clinic_id:clinic.id,branch_id:branch.id,patient_id:patientId,orthodontic_case_id:caseId,responsible_doctor_id:doctor.id,agreement_number:`LEGACY-DOC-${randomBytes(4).toString('hex')}`,status:'REVIEW',current_version:2,created_by:reception.id},
+    {id:draftAgreementId,clinic_id:clinic.id,branch_id:branch.id,patient_id:draftPatientId,orthodontic_case_id:draftCaseId,responsible_doctor_id:doctor.id,agreement_number:`LEGACY-DRF-${randomBytes(4).toString('hex')}`,status:'DRAFT',current_version:1,created_by:reception.id},
+  ])
+  const versionBase={clinic_id:clinic.id,currency:'EGP',estimated_duration_months:24,pricing_method:'FIXED_MONTHLY',payment_mode:'DOWN_PAYMENT_INSTALLMENTS',due_basis:'CALENDAR_DATE',agreed_total:'15000.00',down_payment_amount:'3000.00',down_payment_due_date:'2026-10-15',first_installment_date:'2026-11-15',monthly_installment_count:24,monthly_installment_amount:'500.00',final_payment_amount:'0.00',final_due_type:'NONE',acceptance_policy_status:'LEGACY_WORKFLOW',created_by:reception.id}
+  await db('orthodontic_agreement_versions').insert([
+    {...versionBase,id:agreementVersionOneId,agreement_id:agreementId,version:1,status:'SUPERSEDED',administrative_notes:'Synthetic document gate version one'},
+    {...versionBase,id:agreementVersionTwoId,agreement_id:agreementId,version:2,status:'REVIEW',administrative_notes:'Synthetic document gate revised version two',submitted_for_review_by:reception.id,submitted_for_review_at:'2026-10-15T08:30:00Z',acceptance_method:'IN_PERSON_ADMINISTRATIVE_RECORD',acceptance_reference:'SYNTHETIC-DOC-GATE',acceptance_recorded_by:reception.id,accepted_at:'2026-10-15T08:45:00Z'},
+    {id:draftAgreementVersionId,clinic_id:clinic.id,agreement_id:draftAgreementId,version:1,status:'DRAFT',currency:'EGP',estimated_duration_months:12,pricing_method:'AGREED_TOTAL',payment_mode:'DOWN_PAYMENT_INSTALLMENTS',due_basis:'CALENDAR_DATE',agreed_total:'12000.00',down_payment_amount:'2000.00',down_payment_due_date:'2026-10-15',first_installment_date:'2026-11-15',monthly_installment_count:10,monthly_installment_amount:'1000.00',final_payment_amount:'0.00',final_due_type:'NONE',administrative_notes:'Synthetic unapproved legacy draft',acceptance_policy_status:'LEGACY_WORKFLOW',created_by:reception.id},
+  ])
+  await db('orthodontic_agreement_scope_items').insert([
+    {clinic_id:clinic.id,agreement_version_id:agreementVersionOneId,service_id:services[0].id,description:'تقويم شامل تجريبي',billing_relationship:'INCLUDED_IN_AGREEMENT'},
+    {clinic_id:clinic.id,agreement_version_id:agreementVersionTwoId,service_id:services[0].id,description:'تقويم شامل تجريبي',billing_relationship:'INCLUDED_IN_AGREEMENT'},
+    {clinic_id:clinic.id,agreement_version_id:draftAgreementVersionId,service_id:services[0].id,description:'خطة تقويم تجريبية غير معتمدة',billing_relationship:'INCLUDED_IN_AGREEMENT'},
+  ])
   const visits=[]
   for(let index=0;index<21;index+=1){
     const appointmentId=randomUUID(),visitId=randomUUID(),started=new Date(Date.UTC(2025,0,15+index*12,9,0,0)),ended=new Date(started.getTime()+45*60000)
@@ -56,7 +72,7 @@ async function seedFixture(db,databaseName){
   const lineId=randomUUID();await db('visit_service_lines').insert({id:lineId,clinic_id:clinic.id,visit_id:visits[0].visitId,service_id:services[0].id,service_name_snapshot:'خدمة تجريبية موثقة',reference_price:'2000.00',actual_charge:'2000.00',tooth_numbers:[32],surfaces:[]})
   await db('charges').insert({clinic_id:clinic.id,patient_id:patientId,visit_id:visits[0].visitId,service_line_id:lineId,doctor_id:doctor.id,service_id:services[0].id,service_name_snapshot:'خدمة تجريبية موثقة',amount:'2000.00',finalized_at:'2026-10-15T09:00:00Z',source:'PERFORMED_SERVICE'})
   await db('cash_days').insert({clinic_id:clinic.id,branch_id:branch.id,business_date:'2026-10-15',opening_cash:'0.00',status:'OPEN',version:1,opened_by:owner.id,opened_at:'2026-10-15T08:00:00Z'})
-  return{databaseName,clinicId:clinic.id,branchId:branch.id,safeBranchId,ownerUserId:owner.id,receptionUserId:reception.id,patientId,draftPatientId,caseId,draftCaseId,planNote,serviceIds:services.map((row)=>row.id)}
+  return{databaseName,clinicId:clinic.id,branchId:branch.id,safeBranchId,ownerUserId:owner.id,receptionUserId:reception.id,patientId,draftPatientId,caseId,draftCaseId,agreementId,agreementVersionOneId,draftAgreementId,planNote,serviceIds:services.map((row)=>row.id)}
 }
 
 async function financialCounts(db,patientId){const tables=['charges','payments','payment_reversals','refunds','patient_credits','patient_credit_applications','orthodontic_agreement_obligations','orthodontic_due_date_amendments'];const result={};for(const table of tables){let query=db(table);if(['payment_reversals'].includes(table))query=query.whereIn('payment_id',db('payments').select('id').where({patient_id:patientId}));else if(table==='patient_credit_applications')query=query.where({patient_id:patientId});else if(table==='orthodontic_agreement_obligations')query=query.whereIn('agreement_id',db('orthodontic_financial_agreements').select('id').where({patient_id:patientId}));else if(table==='orthodontic_due_date_amendments')query=query.whereIn('obligation_id',db('orthodontic_agreement_obligations').select('id').whereIn('agreement_id',db('orthodontic_financial_agreements').select('id').where({patient_id:patientId})));else query=query.where({patient_id:patientId});result[table]=Number((await query.count({count:'*'}).first()).count)}return result}

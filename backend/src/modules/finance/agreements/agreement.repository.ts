@@ -17,6 +17,7 @@ export class AgreementRepository {
   patient(clinicId: string, patientId: string) { return this.connection('patients').where({ clinic_id: clinicId, id: patientId }).first() }
   patientHasBranchRelationship(clinicId: string, patientId: string, branchIds: string[]) { return patientHasBranchRelationship(this.connection, clinicId, patientId, branchIds) }
   orthodonticCase(clinicId: string, caseId: string, lock = false) { const query = this.connection('orthodontic_cases').where({ clinic_id: clinicId, id: caseId }); if (lock) query.forUpdate(); return query.first() }
+  currentProposalForCase(clinicId: string, caseId: string, lock = false) { const query = this.connection('orthodontic_case_proposals').where({ clinic_id: clinicId, case_id: caseId, status: 'CURRENT' }); if (lock) query.forUpdate(); return query.first() }
   currentForCase(clinicId: string, caseId: string) { return this.connection('orthodontic_financial_agreements').where({ clinic_id: clinicId, orthodontic_case_id: caseId }).whereIn('status', ['DRAFT', 'REVIEW', 'ACTIVE']).first() }
   agreementByKey(clinicId: string, key: string) { return this.connection('orthodontic_financial_agreements').where({ clinic_id: clinicId, activation_idempotency_key: key }).first() }
   lockAgreement(clinicId: string, id: string) { return this.connection('orthodontic_financial_agreements').where({ clinic_id: clinicId, id }).forUpdate().first() }
@@ -87,8 +88,9 @@ export class AgreementRepository {
 
   async patientAgreements(clinicId: string, patientId: string) {
     const agreements = await this.connection('orthodontic_financial_agreements as agreement')
-      .select('agreement.*', 'version.id as version_id', 'version.status as version_status', 'version.currency', 'version.estimated_duration_months', 'version.pricing_method', 'version.payment_mode', 'version.due_basis', 'version.agreed_total', 'version.down_payment_amount', 'version.down_payment_percentage', 'version.down_payment_due_date', 'version.first_installment_date', 'version.monthly_installment_count', 'version.monthly_installment_amount', 'version.monthly_anchor_day', 'version.final_payment_amount', 'version.final_due_type', 'version.final_due_date', 'version.acceptance_method', 'version.acceptance_reference', 'version.accepted_at', 'version.approved_at', 'version.activated_at', 'employee.full_name as responsible_doctor_name')
+      .select('agreement.*', 'version.id as version_id', 'version.status as version_status', 'version.currency', 'version.estimated_duration_months', 'version.pricing_method', 'version.payment_mode', 'version.due_basis', 'version.agreed_total', 'version.down_payment_amount', 'version.down_payment_percentage', 'version.down_payment_due_date', 'version.first_installment_date', 'version.monthly_installment_count', 'version.monthly_installment_amount', 'version.monthly_anchor_day', 'version.final_payment_amount', 'version.final_due_type', 'version.final_due_date', 'version.acceptance_method', 'version.acceptance_reference', 'version.accepted_at', 'version.approved_at', 'version.activated_at', 'version.acceptance_policy_status', 'version.clinical_proposal_id', 'version.clinical_proposal_version', 'proposal.status as clinical_proposal_status', 'proposal.proposed_treatment', 'proposal.expected_duration_months as proposal_expected_duration_months', 'proposal.follow_up_interval_days', 'proposal.follow_up_duration_minutes', 'employee.full_name as responsible_doctor_name')
       .join('orthodontic_agreement_versions as version', function () { this.on('version.agreement_id', '=', 'agreement.id').andOn('version.version', '=', 'agreement.current_version') })
+      .leftJoin('orthodontic_case_proposals as proposal', function () { this.on('proposal.id', '=', 'version.clinical_proposal_id').andOn('proposal.clinic_id', '=', 'version.clinic_id').andOn('proposal.version', '=', 'version.clinical_proposal_version') })
       .join('doctor_profiles as doctor', function () { this.on('doctor.id', '=', 'agreement.responsible_doctor_id').andOn('doctor.clinic_id', '=', 'agreement.clinic_id') })
       .join('employees as employee', function () { this.on('employee.id', '=', 'doctor.employee_id').andOn('employee.clinic_id', '=', 'doctor.clinic_id') })
       .where({ 'agreement.clinic_id': clinicId, 'agreement.patient_id': patientId }).orderBy('agreement.created_at', 'desc')
@@ -105,7 +107,12 @@ export class AgreementRepository {
   }
 
   activeCaseForPatient(clinicId: string, patientId: string) {
-    return this.connection('orthodontic_cases as cases').select('cases.*', 'employee.full_name as responsible_doctor_name').join('doctor_profiles as doctor', function () { this.on('doctor.id', '=', 'cases.responsible_doctor_id').andOn('doctor.clinic_id', '=', 'cases.clinic_id') }).join('employees as employee', function () { this.on('employee.id', '=', 'doctor.employee_id').andOn('employee.clinic_id', '=', 'doctor.clinic_id') }).where({ 'cases.clinic_id': clinicId, 'cases.patient_id': patientId, 'cases.status': 'ACTIVE' }).first()
+    return this.connection('orthodontic_cases as cases')
+      .select('cases.*', 'employee.full_name as responsible_doctor_name', 'proposal.id as proposal_id', 'proposal.version as proposal_version', 'proposal.proposed_treatment', 'proposal.expected_duration_months as proposal_expected_duration_months', 'proposal.follow_up_interval_days', 'proposal.follow_up_duration_minutes')
+      .join('doctor_profiles as doctor', function () { this.on('doctor.id', '=', 'cases.responsible_doctor_id').andOn('doctor.clinic_id', '=', 'cases.clinic_id') })
+      .join('employees as employee', function () { this.on('employee.id', '=', 'doctor.employee_id').andOn('employee.clinic_id', '=', 'doctor.clinic_id') })
+      .leftJoin('orthodontic_case_proposals as proposal', function () { this.on('proposal.case_id', '=', 'cases.id').andOn('proposal.clinic_id', '=', 'cases.clinic_id').andOnVal('proposal.status', '=', 'CURRENT') })
+      .where({ 'cases.clinic_id': clinicId, 'cases.patient_id': patientId, 'cases.status': 'ACTIVE' }).first()
   }
 
   amendmentByKey(clinicId: string, key: string) { return this.connection('orthodontic_due_date_amendments').where({ clinic_id: clinicId, idempotency_key: key }).first() }

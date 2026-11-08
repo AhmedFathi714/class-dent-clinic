@@ -10,6 +10,7 @@ import { KnexPatientUnitOfWork } from '../src/modules/patients/infrastructure/kn
 import { PostgresPatientHistoryReader } from '../src/modules/patients/infrastructure/postgres-patient-history-reader'
 import { db } from '../src/shared/database/knex'
 import { addLocalDays, localDateAt } from '../src/modules/schedules/domain/clinic-time'
+import { calculateAgreementSchedule } from '../src/modules/finance/agreements/agreement-schedule'
 
 const { assertSafeTestDatabase } = require('./test-database-guard') as { assertSafeTestDatabase: (environment: NodeJS.ProcessEnv) => void }
 
@@ -132,6 +133,20 @@ async function main() {
     const input = paymentMode === 'FULL_PAYMENT'
       ? { paymentMode, dueBasis: 'CALENDAR_DATE', pricingMethod: 'AGREED_TOTAL', agreedTotal: '11700.00', downPaymentDueDate: today }
       : { paymentMode, dueBasis: 'QUALIFYING_ATTENDANCE', pricingMethod: 'FIXED_MONTHLY', downPaymentAmount: '900.00', downPaymentDueDate: today, monthlyInstallmentCount: 12, monthlyInstallmentAmount: '900.00', finalPaymentAmount: '0.00' }
+    if (ISOLATED) {
+      const calculation = calculateAgreementSchedule(input)
+      const agreementId = randomUUID(), versionId = randomUUID()
+      await db.transaction(async (trx) => {
+        await trx('orthodontic_financial_agreements').insert({ id: agreementId, clinic_id: clinic.id, branch_id: branch.id, patient_id: patientId, orthodontic_case_id: caseId, responsible_doctor_id: doctor.id, agreement_number: `LEGACY-PROOF-${agreementId.slice(0, 8)}`, status: 'ACTIVE', current_version: 1, activation_idempotency_key: `confirmed-billing-activate-${patientId}`, created_by: owner.id })
+        await trx('orthodontic_agreement_versions').insert({ id: versionId, clinic_id: clinic.id, agreement_id: agreementId, version: 1, status: 'ACTIVE', currency: 'EGP', pricing_method: calculation.pricingMethod, payment_mode: calculation.paymentMode, due_basis: calculation.dueBasis, agreed_total: calculation.agreedTotal, down_payment_amount: calculation.downPaymentAmount, down_payment_due_date: calculation.downPaymentDueDate, down_payment_percentage: calculation.downPaymentPercentage, first_installment_date: calculation.firstInstallmentDate, monthly_installment_count: calculation.monthlyInstallmentCount, monthly_installment_amount: calculation.monthlyInstallmentAmount, monthly_anchor_day: calculation.monthlyAnchorDay, final_payment_amount: calculation.finalPaymentAmount, final_due_type: calculation.finalDueType, final_due_date: calculation.finalDueDate, final_milestone_code: calculation.finalMilestoneCode, submitted_for_review_by: owner.id, submitted_for_review_at: new Date(), acceptance_method: 'UAT_ADMINISTRATIVE_RECORD_ONLY', acceptance_reference: 'SYNTHETIC-CONFIRMED-BILLING-UAT', acceptance_recorded_by: owner.id, accepted_at: new Date(), approved_by: owner.id, approved_at: new Date(), activated_at: new Date(), acceptance_policy_status: 'LEGACY_WORKFLOW', created_by: owner.id })
+        await trx('orthodontic_agreement_scope_items').insert({ clinic_id: clinic.id, agreement_version_id: versionId, service_id: service.id, description: 'نطاق تقويم تاريخي تجريبي للمراجعة', billing_relationship: 'INCLUDED_IN_AGREEMENT' })
+        for (const row of calculation.rows) {
+          const [obligation] = await trx('orthodontic_agreement_obligations').insert({ clinic_id: clinic.id, branch_id: branch.id, patient_id: patientId, agreement_id: agreementId, agreement_version_id: versionId, obligation_type: row.type, sequence: row.sequence, label: row.label, amount: row.amount, due_type: row.dueType, due_date: row.dueDate, milestone_code: row.milestoneCode }).returning('*')
+          if (row.dueType !== 'ATTENDANCE') await trx('charges').insert({ clinic_id: clinic.id, patient_id: patientId, visit_id: null, service_line_id: null, doctor_id: null, service_id: null, service_name_snapshot: row.label, tooth_numbers: [], surfaces: [], source: 'AGREEMENT_OBLIGATION', agreement_obligation_id: obligation.id, amount: row.amount, finalized_at: new Date(), status: 'ACTIVE' })
+        }
+      })
+      return (await agreements.patientAgreements(ownerContext, patientId)).agreements[0]
+    }
     const draft: any = await agreements.createDraft(receptionContext, {
       patientId, orthodonticCaseId: caseId, branchId: branch.id, ...input,
       scopeItems: [{ serviceId: service.id, description: 'نطاق تقويم تجريبي معتمد للمراجعة', billingRelationship: 'INCLUDED_IN_AGREEMENT' }],

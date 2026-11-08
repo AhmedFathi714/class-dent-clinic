@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
 import { AppError } from "../../../shared/errors/appError";
 import { financialCommandFingerprint } from "../../../shared/financial-command-identity";
-import { centsToMoney, moneyToCents, normalizeMoney } from "../../../shared/money";
-import { localDateAt } from "../../schedules/domain/clinic-time";
+import { MONEY_NUMERIC_12_2_MAX_CENTS, MONEY_NUMERIC_14_2_MAX_CENTS, centsToMoney, moneyToCents, normalizeMoney, normalizeMoneyWithin } from "../../../shared/money";
+import { applyCashDrawerAdjustment } from "../../../shared/cash-drawer";
+import { localDateAt, localDayUtcRange } from "../../schedules/domain/clinic-time";
 import { calendarDate } from "../../../shared/time/calendar-date";
 import type { AuthContext } from "../../auth/auth.types";
 import { KnexSupplierRepository } from "../infrastructure/knex-supplier.repository";
@@ -81,7 +82,8 @@ export class SupplierService {
 
   async payment(context: AuthContext, supplierId: string, input: Record<string, unknown>) {
     this.requireOwner(context, "supplier_payments.create");
-    const command = await this.paymentCommand(context, supplierId, input);
+    const operationAt = this.now();
+    const command = await this.paymentCommand(context, supplierId, input, operationAt);
     try {
       return await this.repository.transaction(async (repo) => {
         await this.assertLiveOwner(repo, context, command.branchId, "supplier_payments.create");
@@ -118,9 +120,13 @@ export class SupplierService {
         if (duplicateRisk && !command.duplicateRiskAcknowledged)
           throw this.conflict("SUPPLIER_PAYMENT_DUPLICATE_REVIEW_REQUIRED");
         if (command.method === "CASH") {
-          const day = await repo.lockCashDay(context.clinic.id, command.branchId, command.businessDate);
-          if (!day) throw this.conflict("CASH_DAY_NOT_OPEN");
-          if (day.status !== "OPEN") throw this.conflict("CASH_DAY_CLOSED");
+          await this.assertCashDrawerAdjustment(
+            repo,
+            context.clinic.id,
+            command.branchId,
+            command.businessDate,
+            -moneyToCents(command.amount),
+          );
         }
         await this.assertSupplier(repo, context, command.supplierId);
         const invoices = await repo.lockInvoices(
@@ -153,7 +159,7 @@ export class SupplierService {
           reference: command.externalReference,
           idempotency_key: command.key,
           created_by: context.user.id,
-          occurred_at: this.now(),
+          occurred_at: operationAt,
           record_origin: "ERP_V1",
         });
         const allocationRows = await repo.createAllocations(command.allocations.map((allocation) => ({
@@ -319,6 +325,7 @@ export class SupplierService {
 
   async correctPayment(context: AuthContext, supplierId: string, paymentId: string, input: Record<string, unknown>) {
     this.requireOwner(context, "supplier_payments.create");
+    const operationAt = this.now();
     const normalizedSupplierId = this.uuid(supplierId, "supplierId");
     const normalizedPaymentId = this.uuid(paymentId, "paymentId");
     const original = await this.repository.paymentById(context.clinic.id, normalizedSupplierId, normalizedPaymentId);
@@ -335,7 +342,7 @@ export class SupplierService {
     const replacement = await this.paymentCommand(context, replacementSupplierId, {
       ...replacementInput,
       idempotencyKey: replacementKey,
-    });
+    }, operationAt);
     const fingerprint = financialCommandFingerprint("SUPPLIER_PAYMENT_CORRECTION", {
       clinicId: context.clinic.id,
       actorUserId: context.user.id,
@@ -349,7 +356,7 @@ export class SupplierService {
         amount: replacement.amount,
         method: replacement.method,
         paymentDate: replacement.paymentDate,
-        businessDate: replacement.businessDate,
+        businessDate: replacement.paymentDate,
         externalReference: replacement.externalReference,
         allocations: replacement.allocations,
       },
@@ -371,15 +378,6 @@ export class SupplierService {
           this.assertReplayBinding(replay, { supplierId: replacement.supplierId, branchId: replacement.branchId });
           return replay;
         }
-        const lockedOriginal = await repo.lockPayment(context.clinic.id, normalizedSupplierId, originalBranchId, normalizedPaymentId);
-        if (!lockedOriginal) throw this.notFound("SUPPLIER_PAYMENT_NOT_FOUND");
-        const materialChange = replacement.supplierId !== normalizedSupplierId
-          || replacement.branchId !== originalBranchId
-          || replacement.amount !== normalizeMoney(lockedOriginal.amount)
-          || replacement.method !== lockedOriginal.method
-          || replacement.paymentDate !== calendarDate(lockedOriginal.payment_date)
-          || normalizePaymentEvidence(replacement.externalReference) !== normalizePaymentEvidence(lockedOriginal.external_reference ?? lockedOriginal.reference);
-        if (!materialChange) throw this.conflict("SUPPLIER_PAYMENT_CORRECTION_NO_CHANGE");
         const similarity = {
           clinicId: context.clinic.id,
           supplierId: replacement.supplierId,
@@ -401,12 +399,32 @@ export class SupplierService {
         const cashDays = [
           ...(original.method === "CASH" ? [{ branchId: originalBranchId, date: calendarDate(original.business_date) }] : []),
           ...(replacement.method === "CASH" ? [{ branchId: replacement.branchId, date: replacement.businessDate }] : []),
-        ].sort((left, right) => `${left.branchId}:${left.date}`.localeCompare(`${right.branchId}:${right.date}`));
+        ].filter((candidate, index, rows) => rows.findIndex((row) => row.branchId === candidate.branchId && row.date === candidate.date) === index)
+          .sort((left, right) => `${left.branchId}:${left.date}`.localeCompare(`${right.branchId}:${right.date}`));
         for (const cashDay of cashDays) {
-          const day = await repo.lockCashDay(context.clinic.id, cashDay.branchId, cashDay.date);
-          if (!day) throw this.conflict("CASH_DAY_NOT_OPEN");
-          if (day.status !== "OPEN") throw this.conflict("CASH_DAY_CLOSED");
+          await this.lockOpenCashDay(repo, context.clinic.id, cashDay.branchId, cashDay.date);
         }
+        const lockedOriginal = await repo.lockPayment(context.clinic.id, normalizedSupplierId, originalBranchId, normalizedPaymentId);
+        if (!lockedOriginal) throw this.notFound("SUPPLIER_PAYMENT_NOT_FOUND");
+        const materialChange = replacement.supplierId !== normalizedSupplierId
+          || replacement.branchId !== originalBranchId
+          || replacement.amount !== normalizeMoney(lockedOriginal.amount)
+          || replacement.method !== lockedOriginal.method
+          || replacement.paymentDate !== calendarDate(lockedOriginal.payment_date)
+          || normalizePaymentEvidence(replacement.externalReference) !== normalizePaymentEvidence(lockedOriginal.external_reference ?? lockedOriginal.reference);
+        if (!materialChange) throw this.conflict("SUPPLIER_PAYMENT_CORRECTION_NO_CHANGE");
+        const cashAdjustments = new Map<string, { branchId: string; date: string; delta: bigint }>();
+        const addCashAdjustment = (branchId: string, date: string, delta: bigint) => {
+          const key = `${branchId}:${date}`;
+          const current = cashAdjustments.get(key);
+          cashAdjustments.set(key, { branchId, date, delta: (current?.delta ?? 0n) + delta });
+        };
+        if (lockedOriginal.method === "CASH")
+          addCashAdjustment(originalBranchId, calendarDate(lockedOriginal.business_date), moneyToCents(lockedOriginal.amount));
+        if (replacement.method === "CASH")
+          addCashAdjustment(replacement.branchId, replacement.businessDate, -moneyToCents(replacement.amount));
+        for (const adjustment of cashAdjustments.values())
+          await this.assertLockedCashDrawerAdjustment(repo, context.clinic.id, adjustment.branchId, adjustment.date, adjustment.delta);
         await this.assertSupplier(repo, context, normalizedSupplierId);
         if (replacement.supplierId !== normalizedSupplierId)
           await this.assertSupplier(repo, context, replacement.supplierId);
@@ -425,6 +443,7 @@ export class SupplierService {
             idempotency_key: `${key}:allocation:${index}`,
             reason,
             reversed_by: context.user.id,
+            reversed_at: operationAt,
           });
         }
         const invoices = await repo.lockInvoices(
@@ -449,7 +468,7 @@ export class SupplierService {
           reference: replacement.externalReference,
           idempotency_key: replacementKey,
           created_by: context.user.id,
-          occurred_at: this.now(),
+          occurred_at: operationAt,
           record_origin: "ERP_V1",
         });
         const allocationRows = await repo.createAllocations(replacement.allocations.map((allocation) => ({
@@ -475,6 +494,7 @@ export class SupplierService {
           idempotency_key: key,
           reason,
           reversed_by: context.user.id,
+          reversed_at: operationAt,
         });
         return (await repo.paymentResultById(context.clinic.id, replacementRow.id))!;
       });
@@ -485,6 +505,7 @@ export class SupplierService {
 
   async refundPayment(context: AuthContext, supplierId: string, paymentId: string, input: Record<string, unknown>) {
     this.requireOwner(context, "supplier_payments.create");
+    const operationAt = this.now();
     const normalizedSupplierId = this.uuid(supplierId, "supplierId");
     const normalizedPaymentId = this.uuid(paymentId, "paymentId");
     const payment = await this.repository.paymentById(context.clinic.id, normalizedSupplierId, normalizedPaymentId);
@@ -494,8 +515,8 @@ export class SupplierService {
     const method = this.one(input.method, METHODS, "method") as PaymentMethod;
     const refundDate = this.date(input.refundDate, "refundDate");
     const timezone = await this.repository.clinicTimezone(context.clinic.id) ?? "Africa/Cairo";
-    if (refundDate > localDateAt(this.now(), timezone)) throw this.invalid("refundDate");
-    const businessDate = refundDate;
+    const businessDate = localDateAt(operationAt, timezone);
+    if (refundDate > businessDate) throw this.invalid("refundDate");
     const externalReference = this.optional(input.externalReference, "externalReference", 180);
     const key = this.idempotency(input.idempotencyKey);
     const fingerprint = financialCommandFingerprint("SUPPLIER_REFUND", {
@@ -507,7 +528,7 @@ export class SupplierService {
       amount,
       method,
       refundDate,
-      businessDate,
+      businessDate: refundDate,
       externalReference,
     });
     try {
@@ -526,9 +547,13 @@ export class SupplierService {
           return replay;
         }
         if (method === "CASH") {
-          const day = await repo.lockCashDay(context.clinic.id, branchId, businessDate);
-          if (!day) throw this.conflict("CASH_DAY_NOT_OPEN");
-          if (day.status !== "OPEN") throw this.conflict("CASH_DAY_CLOSED");
+          await this.assertCashDrawerAdjustment(
+            repo,
+            context.clinic.id,
+            branchId,
+            businessDate,
+            moneyToCents(amount),
+          );
         }
         await this.assertSupplier(repo, context, normalizedSupplierId);
         const lockedPayment = await repo.lockPayment(context.clinic.id, normalizedSupplierId, branchId, normalizedPaymentId);
@@ -551,7 +576,7 @@ export class SupplierService {
           external_reference: externalReference,
           idempotency_key: key,
           created_by: context.user.id,
-          occurred_at: this.now(),
+          occurred_at: operationAt,
         });
       });
     } catch (error) {
@@ -623,6 +648,7 @@ export class SupplierService {
 
   async prepareRecoveryCommand(context: AuthContext, input: Record<string, unknown>) {
     this.requireOwner(context, "supplier_payments.create");
+    const operationAt = this.now();
     if (input.resourceType !== "SUPPLIER") throw this.invalid("resourceType");
     const supplierId = this.uuid(input.resourceId, "resourceId");
     if (!input.command || typeof input.command !== "object" || Array.isArray(input.command)) throw this.invalid("command");
@@ -639,7 +665,7 @@ export class SupplierService {
       : {};
 
     if (operationType === "SUPPLIER_PAYMENT") {
-      const normalized = await this.paymentCommand(context, supplierId, command);
+      const normalized = await this.paymentCommand(context, supplierId, command, operationAt);
       await this.repository.transaction(async (repo) => {
         await this.assertLiveOwner(repo, context, normalized.branchId, "supplier_payments.create");
         await this.assertSupplier(repo, context, normalized.supplierId, false);
@@ -698,7 +724,12 @@ export class SupplierService {
         ? supplierId
         : this.uuid(replacementInput.supplierId, "replacement.supplierId");
       const replacementKey = `replacement:${createHash("sha256").update(key).digest("hex")}`;
-      const replacement = await this.paymentCommand(context, replacementSupplierId, { ...replacementInput, idempotencyKey: replacementKey });
+      const replacement = await this.paymentCommand(
+        context,
+        replacementSupplierId,
+        { ...replacementInput, idempotencyKey: replacementKey },
+        operationAt,
+      );
       fingerprint = financialCommandFingerprint(operationType, {
         clinicId: context.clinic.id,
         actorUserId: context.user.id,
@@ -712,7 +743,7 @@ export class SupplierService {
           amount: replacement.amount,
           method: replacement.method,
           paymentDate: replacement.paymentDate,
-          businessDate: replacement.businessDate,
+          businessDate: replacement.paymentDate,
           externalReference: replacement.externalReference,
           allocations: replacement.allocations,
         },
@@ -741,7 +772,8 @@ export class SupplierService {
       const method = this.one(command.method, METHODS, "method") as PaymentMethod;
       const refundDate = this.date(command.refundDate, "refundDate");
       const timezone = await this.repository.clinicTimezone(context.clinic.id) ?? "Africa/Cairo";
-      if (refundDate > localDateAt(this.now(), timezone)) throw this.invalid("refundDate");
+      const businessDate = localDateAt(operationAt, timezone);
+      if (refundDate > businessDate) throw this.invalid("refundDate");
       const externalReference = this.optional(command.externalReference, "externalReference", 180);
       fingerprint = financialCommandFingerprint(operationType, {
         clinicId: context.clinic.id,
@@ -829,15 +861,20 @@ export class SupplierService {
     };
   }
 
-  private async paymentCommand(context: AuthContext, supplierId: string, input: Record<string, unknown>) {
+  private async paymentCommand(
+    context: AuthContext,
+    supplierId: string,
+    input: Record<string, unknown>,
+    operationAt: Date,
+  ) {
     const normalizedSupplierId = this.uuid(supplierId, "supplierId");
     const branchId = this.branch(context, input.branchId);
     const amount = this.positiveMoney(input.amount);
     const method = this.one(input.method, METHODS, "method") as PaymentMethod;
     const paymentDate = this.date(input.paymentDate, "paymentDate");
-    const businessDate = paymentDate;
     const timezone = await this.repository.clinicTimezone(context.clinic.id) ?? "Africa/Cairo";
-    if (paymentDate > localDateAt(this.now(), timezone)) throw this.invalid("paymentDate");
+    const businessDate = localDateAt(operationAt, timezone);
+    if (paymentDate > businessDate) throw this.invalid("paymentDate");
     const key = this.idempotency(input.idempotencyKey);
     const externalReference = this.text(input.externalReference ?? input.reference, "externalReference", 180);
     const allocations = this.allocations(input.allocations);
@@ -864,7 +901,7 @@ export class SupplierService {
         amount,
         method,
         paymentDate,
-        businessDate,
+        businessDate: paymentDate,
         externalReference,
         allocations,
       }),
@@ -920,6 +957,45 @@ export class SupplierService {
       permission,
     );
     if (!authorized) throw new AppError("Forbidden", 403, "AUTH_FORBIDDEN");
+  }
+
+  private async lockOpenCashDay(
+    repository: KnexSupplierRepository,
+    clinicId: string,
+    branchId: string,
+    businessDate: string,
+  ) {
+    const day = await repository.lockCashDay(clinicId, branchId, businessDate);
+    if (!day) throw this.conflict("CASH_DAY_NOT_OPEN");
+    if (day.status !== "OPEN") throw this.conflict("CASH_DAY_CLOSED");
+    return day;
+  }
+
+  private async assertCashDrawerAdjustment(
+    repository: KnexSupplierRepository,
+    clinicId: string,
+    branchId: string,
+    businessDate: string,
+    adjustment: bigint,
+  ) {
+    await this.lockOpenCashDay(repository, clinicId, branchId, businessDate);
+    return this.assertLockedCashDrawerAdjustment(repository, clinicId, branchId, businessDate, adjustment);
+  }
+
+  private async assertLockedCashDrawerAdjustment(
+    repository: KnexSupplierRepository,
+    clinicId: string,
+    branchId: string,
+    businessDate: string,
+    adjustment: bigint,
+  ) {
+    const timezone = await repository.clinicTimezone(clinicId) ?? "Africa/Cairo";
+    const range = localDayUtcRange(businessDate, timezone);
+    const current = await repository.cashDrawerExpectedCents({ clinicId, branchId, businessDate, ...range });
+    const resulting = applyCashDrawerAdjustment(current, adjustment);
+    if (resulting < 0n) throw this.conflict("CASH_DRAWER_INSUFFICIENT_FUNDS");
+    if (resulting > MONEY_NUMERIC_12_2_MAX_CENTS) throw this.conflict("CASH_DRAWER_BALANCE_OUT_OF_RANGE");
+    return resulting;
   }
 
   private async resolveIdempotent<T extends Record<string, any>>(
@@ -994,7 +1070,7 @@ export class SupplierService {
 
   private positiveMoney(value: unknown) {
     try {
-      const normalized = normalizeMoney(value);
+      const normalized = normalizeMoneyWithin(value, MONEY_NUMERIC_14_2_MAX_CENTS);
       if (moneyToCents(normalized) <= 0n) throw new Error();
       return normalized;
     } catch {

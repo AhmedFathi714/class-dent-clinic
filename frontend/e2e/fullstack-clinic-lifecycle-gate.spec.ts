@@ -133,7 +133,7 @@ test('General Dentistry stays connected from Call Center booking through reports
   })
 
   await browserLogin(page, 'confirmation', teamPassword)
-  await expect(page).toHaveURL(/\/call-center\/confirmations/)
+  await expect(page).toHaveURL(/\/call-center\?section=confirmations/)
   const confirmationRow = page.locator('article').filter({ hasText: patient.fullName })
   await expect(confirmationRow).toBeVisible()
   await expect(confirmationRow.getByRole('link', { name: patient.fullName })).toHaveCount(0)

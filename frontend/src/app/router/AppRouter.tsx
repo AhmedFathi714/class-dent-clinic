@@ -80,10 +80,10 @@ export function AppRouter() {
         <Route path="finance/payments" element={<Navigate to="/reception/accounts" replace />} />
         <Route path="finance/expenses" element={<Navigate to="/reception/accounts" replace />} />
         <Route path="finance/daily" element={<Navigate to="/reception/accounts" replace />} />
-        <Route path="call-center" element={<RequirePermission permissions={['followups.manage', 'appointments.create']} requireAll><CallCenterWorkspacePage /></RequirePermission>} />
+        <Route path="call-center" element={<RequirePermission permissions={['followups.manage', 'appointments.communication.manage']}><CallCenterWorkspacePage /></RequirePermission>} />
         <Route path="call-center/appointments" element={<RequirePermission permissions={['appointments.view']}><CallCenterAppointmentsPage /></RequirePermission>} />
         <Route path="call-center/followups" element={<RequirePermission permissions={['followups.manage']}><CallCenterWorkspacePage view="followups" /></RequirePermission>} />
-        <Route path="call-center/confirmations" element={<RequirePermission permissions={['appointments.communication.manage']}><CallCenterWorkspacePage view="confirmations" /></RequirePermission>} />
+        <Route path="call-center/confirmations" element={<RequirePermission permissions={['appointments.communication.manage']}><Navigate to="/call-center?section=confirmations" replace /></RequirePermission>} />
         <Route path="call-center/patients" element={<RequirePermission permissions={['patients.view', 'patients.search']} requireAll><CallCenterPatientsPage /></RequirePermission>} />
         <Route path="call-center/leads" element={<RequirePermission permissions={['leads.view']}><CallCenterLeadsPage /></RequirePermission>} />
         <Route path="call-center/booking" element={<RequirePermission permissions={['appointments.create']}><BookingWorkspacePage /></RequirePermission>} />

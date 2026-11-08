@@ -47,28 +47,6 @@ test('connected operations routes are live, role aware, and retain idempotent sy
   const waitlistResponse = await request.post('/api/waitlist', { headers: { Authorization: `Bearer ${callCenterToken}` }, data: { branchId: appointment.branchId, patientId: fixture.patients.orthodontic, purpose: 'ORTHODONTIC_FOLLOW_UP', durationMinutes: 10, requiredDoctorId: appointment.doctorId, desiredFrom: '2026-10-17', desiredTo: '2026-10-31', eligibleWeekdays: [], eligibleTimePeriods: [], administrativeNote: 'طلب UAT تجريبي محفوظ للمراجعة البشرية', idempotencyKey: 'persistent-uat-connected-waitlist-v1' } })
   expect(waitlistResponse.ok(), await waitlistResponse.text()).toBeTruthy()
 
-  const ownerToken = await apiLogin(request, 'owner@classdent.local', credentials.DEV_OWNER_PASSWORD)
-  const ownerHeaders = { Authorization: `Bearer ${ownerToken}` }
-  const [doctorsResponse, suppliersResponse] = await Promise.all([
-    request.get('/api/doctors?activeOnly=true', { headers: ownerHeaders }),
-    request.get('/api/suppliers', { headers: ownerHeaders }),
-  ])
-  expect(doctorsResponse.ok()).toBeTruthy()
-  expect(suppliersResponse.ok()).toBeTruthy()
-  const doctors = (await doctorsResponse.json()).data
-  const doctor = doctors.find((item: { id: string }) => item.id === appointment.doctorId) ?? doctors[0]
-  const suppliers = (await suppliersResponse.json()).data
-  let supplier = suppliers[0]
-  if (!supplier) {
-    const createSupplierResponse = await request.post('/api/suppliers', { headers: ownerHeaders, data: { name: 'معمل UAT التجريبي', notes: 'بيانات تجريبية محلية فقط' } })
-    expect(createSupplierResponse.ok(), await createSupplierResponse.text()).toBeTruthy()
-    supplier = (await createSupplierResponse.json()).data
-  }
-  expect(doctor).toBeTruthy()
-  expect(supplier).toBeTruthy()
-  const laboratoryResponse = await request.post('/api/laboratory', { headers: ownerHeaders, data: { branchId: appointment.branchId, patientId: fixture.patients.orthodontic, doctorId: doctor.id, laboratoryId: supplier.id, workDescription: 'تركيبة UAT تجريبية محفوظة للمراجعة البشرية', expectedDate: '2026-10-24', idempotencyKey: 'persistent-uat-connected-laboratory-v1' } })
-  expect(laboratoryResponse.ok(), await laboratoryResponse.text()).toBeTruthy()
-
   await login(page, 'callcenter@classdent.local', credentials.DEV_TEAM_PASSWORD)
   await page.goto('/operations/work-center')
   await expect(page.getByRole('heading', { name: 'المطلوب منك' })).toBeVisible()
@@ -77,14 +55,6 @@ test('connected operations routes are live, role aware, and retain idempotent sy
   await expect(page.getByRole('heading', { name: 'في انتظار موعد مناسب' })).toBeVisible()
   await page.screenshot({ path: path.join(evidenceRoot, 'uat-connected-waitlist.png'), fullPage: true })
   await expect(page.getByRole('link', { name: 'المعمل' })).toHaveCount(0)
-
-  await page.context().clearCookies()
-  await page.evaluate(() => localStorage.clear())
-  await login(page, 'dr.safi@classdent.local', credentials.DEV_TEAM_PASSWORD)
-  await page.goto('/laboratory')
-  await expect(page.getByRole('heading', { name: 'طلبات المعمل' })).toBeVisible()
-  await page.screenshot({ path: path.join(evidenceRoot, 'uat-connected-laboratory-doctor.png'), fullPage: true })
-  await expect(page.getByRole('link', { name: 'انتظار موعد' })).toHaveCount(0)
 
   await page.context().clearCookies()
   await page.evaluate(() => localStorage.clear())

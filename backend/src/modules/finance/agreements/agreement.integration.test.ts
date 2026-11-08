@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto'
+import express from 'express'
+import request from 'supertest'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { db } from '../../../shared/database/knex'
 import type { AuthContext } from '../../auth/auth.types'
@@ -13,6 +15,8 @@ import { KnexScheduleRepository } from '../../schedules/infrastructure/knex-sche
 import { centsToMoney, moneyToCents } from '../../../shared/money'
 import { TreatmentBillingRepository } from '../treatment-billing/treatment-billing.repository'
 import { TreatmentBillingService } from '../treatment-billing/treatment-billing.service'
+import { errorMiddleware } from '../../../shared/middleware/error.middleware'
+import { createAgreementRouter } from './agreement.routes'
 
 const enabled = process.env.RUN_DB_INTEGRATION === 'true'
 const { assertSafeTestDatabase } = require('../../../../scripts/test-database-guard') as { assertSafeTestDatabase: () => string }
@@ -26,6 +30,41 @@ describe.skipIf(!enabled)('Orthodontic agreements PostgreSQL integration', () =>
   const agreementService = new AgreementService(new AgreementRepository(db), () => now)
   const financeService = new FinanceService(new KnexFinanceRepository(db), () => now)
   const treatmentBillingService = new TreatmentBillingService(new TreatmentBillingRepository(db), () => now)
+
+  async function seedLegacyDraft(input: {
+    patientId: string
+    caseId: string
+    paymentMode: 'DOWN_PAYMENT_INSTALLMENTS' | 'FULL_PAYMENT'
+    dueBasis: 'CALENDAR_DATE' | 'QUALIFYING_ATTENDANCE'
+    pricingMethod: 'FIXED_MONTHLY' | 'AGREED_TOTAL'
+    agreedTotal: string
+    downPaymentAmount: string
+    downPaymentDueDate: string
+    firstInstallmentDate?: string
+    monthlyInstallmentCount: number
+    monthlyInstallmentAmount: string
+    scopes: Array<{ serviceId: string; description: string; billingRelationship: 'INCLUDED_IN_AGREEMENT' | 'SEPARATE_BILLABLE_SERVICE' }>
+  }) {
+    const agreementId = randomUUID(), versionId = randomUUID()
+    await db('orthodontic_financial_agreements').insert({
+      id: agreementId, clinic_id: clinicId, branch_id: branchId, patient_id: input.patientId,
+      orthodontic_case_id: input.caseId, responsible_doctor_id: doctorId,
+      agreement_number: `LEGACY-${randomUUID().slice(0, 8)}`, status: 'DRAFT', current_version: 1, created_by: receptionId,
+    })
+    await db('orthodontic_agreement_versions').insert({
+      id: versionId, clinic_id: clinicId, agreement_id: agreementId, version: 1, status: 'DRAFT', currency: 'EGP',
+      pricing_method: input.pricingMethod, payment_mode: input.paymentMode, due_basis: input.dueBasis,
+      agreed_total: input.agreedTotal, down_payment_amount: input.downPaymentAmount,
+      down_payment_due_date: input.downPaymentDueDate, first_installment_date: input.firstInstallmentDate ?? null,
+      monthly_installment_count: input.monthlyInstallmentCount, monthly_installment_amount: input.monthlyInstallmentAmount,
+      final_payment_amount: '0.00', final_due_type: 'NONE', acceptance_policy_status: 'LEGACY_WORKFLOW', created_by: receptionId,
+    })
+    await db('orthodontic_agreement_scope_items').insert(input.scopes.map((scope) => ({
+      clinic_id: clinicId, agreement_version_id: versionId, service_id: scope.serviceId,
+      description: scope.description, billing_relationship: scope.billingRelationship,
+    })))
+    return (await agreementService.patientAgreements(context(receptionId, ['RECEPTION']), input.patientId)).agreements.find((agreement: any) => agreement.id === agreementId)
+  }
 
   beforeAll(async () => {
     const clinic = await db('clinics').where({ code: 'CLASS_DENT' }).first(); clinicId = clinic.id
@@ -53,6 +92,157 @@ describe.skipIf(!enabled)('Orthodontic agreements PostgreSQL integration', () =>
 
   afterAll(async () => { await db.destroy() })
 
+  it('binds a new agreement draft to the current clinical proposal and keeps unresolved acceptance free of debt', async () => {
+    const modernPatientId = randomUUID(), modernCaseId = randomUUID(), proposalId = randomUUID()
+    await db('patients').insert({ id: modernPatientId, clinic_id: clinicId, file_number: `MOD-${randomUUID().slice(0, 8)}`, full_name: 'Synthetic Proposal Bound Patient', phone: '01000000779', normalized_phone: '201000000779', status: 'ACTIVE', created_by: ownerId, updated_by: ownerId })
+    await db('orthodontic_cases').insert({ id: modernCaseId, clinic_id: clinicId, patient_id: modernPatientId, origin_branch_id: branchId, responsible_doctor_id: doctorId, diagnosis_summary: 'Synthetic proposal-bound clinical summary', estimated_duration_months: 18, status: 'ACTIVE', created_by: doctorUserId })
+    const financialTerms = {
+      patientId: modernPatientId,
+      orthodonticCaseId: modernCaseId,
+      branchId,
+      paymentMode: 'DOWN_PAYMENT_INSTALLMENTS',
+      dueBasis: 'QUALIFYING_ATTENDANCE',
+      pricingMethod: 'FIXED_MONTHLY',
+      agreedTotal: '11700.00',
+      downPaymentAmount: '900.00',
+      downPaymentDueDate: '2026-10-15',
+      monthlyInstallmentCount: 12,
+      monthlyInstallmentAmount: '900.00',
+      finalPaymentAmount: '0.00',
+      finalDueType: 'NONE',
+      scopeItems: [{ serviceId: serviceIds[0], description: 'Synthetic covered orthodontic treatment', billingRelationship: 'INCLUDED_IN_AGREEMENT' }],
+    }
+    await expect(agreementService.createDraft(context(receptionId, ['RECEPTION']), financialTerms)).rejects.toMatchObject({ statusCode: 409, code: 'ORTHODONTIC_PROPOSAL_REQUIRED' })
+    expect(await db('orthodontic_financial_agreements').where({ patient_id: modernPatientId })).toHaveLength(0)
+    await db('orthodontic_case_proposals').insert({ id: proposalId, clinic_id: clinicId, case_id: modernCaseId, version: 1, status: 'CURRENT', proposed_treatment: 'Synthetic proposal-bound fixed appliance treatment', expected_duration_months: 18, follow_up_interval_days: 28, follow_up_duration_minutes: 15, created_by_doctor_id: doctorId })
+
+    const draftAuditCountBefore = Number((await db('audit_logs').where({ action: 'ORTHODONTIC_AGREEMENT_DRAFTED' }).count({ count: '*' }).first())?.count ?? 0)
+    const financialWriteSnapshot = async () => ({
+      agreements: Number((await db('orthodontic_financial_agreements').where({ patient_id: modernPatientId }).count({ count: '*' }).first())?.count ?? 0),
+      versions: Number((await db('orthodontic_agreement_versions as version').join('orthodontic_financial_agreements as agreement', 'agreement.id', 'version.agreement_id').where('agreement.patient_id', modernPatientId).count({ count: '*' }).first())?.count ?? 0),
+      obligations: Number((await db('orthodontic_agreement_obligations as obligation').join('orthodontic_financial_agreements as agreement', 'agreement.id', 'obligation.agreement_id').where('agreement.patient_id', modernPatientId).count({ count: '*' }).first())?.count ?? 0),
+      charges: Number((await db('charges').where({ patient_id: modernPatientId }).count({ count: '*' }).first())?.count ?? 0),
+      draftAudits: Number((await db('audit_logs').where({ action: 'ORTHODONTIC_AGREEMENT_DRAFTED' }).count({ count: '*' }).first())?.count ?? 0),
+      activationAudits: Number((await db('audit_logs').where({ action: 'ORTHODONTIC_AGREEMENT_ACTIVATED' }).count({ count: '*' }).first())?.count ?? 0),
+    })
+    const beforeMaliciousDraft = await financialWriteSnapshot()
+    await expect(agreementService.createDraft(context(receptionId, ['RECEPTION']), {
+      ...financialTerms,
+      agreedTotal: [11700],
+      downPaymentAmount: [900],
+      monthlyInstallmentAmount: [900],
+      finalPaymentAmount: [0],
+      clinicalProposalId: proposalId,
+      clinicalProposalVersion: 1,
+    })).rejects.toMatchObject({ statusCode: 400, code: 'ORTHODONTIC_AGREEMENT_INVALID_INPUT', details: { field: 'finalPaymentAmount' } })
+    expect(await financialWriteSnapshot()).toEqual(beforeMaliciousDraft)
+
+    await expect(agreementService.createDraft(context(receptionId, ['RECEPTION']), {
+      ...financialTerms,
+      agreedTotal: '10000000000.00',
+      downPaymentAmount: '0.00',
+      monthlyInstallmentCount: 1,
+      monthlyInstallmentAmount: '10000000000.00',
+      finalPaymentAmount: '0.00',
+      clinicalProposalId: proposalId,
+      clinicalProposalVersion: 1,
+    })).rejects.toMatchObject({ statusCode: 400, code: 'ORTHODONTIC_AGREEMENT_INVALID_INPUT', details: { field: 'agreedTotal' } })
+    expect(await financialWriteSnapshot()).toEqual(beforeMaliciousDraft)
+
+    const app = express()
+    app.use(express.json())
+    app.use('/api/orthodontic-agreements', createAgreementRouter({ authenticateRequest: async () => ({ context: context(receptionId, ['RECEPTION']), sessionId: randomUUID() }) }, agreementService))
+    app.use(errorMiddleware)
+    const overflowResponse = await request(app)
+      .post('/api/orthodontic-agreements')
+      .set('Authorization', 'Bearer synthetic-agreement-token')
+      .send({
+        ...financialTerms,
+        agreedTotal: '10000000000.00',
+        downPaymentAmount: '0.00',
+        monthlyInstallmentCount: 1,
+        monthlyInstallmentAmount: '10000000000.00',
+        finalPaymentAmount: '0.00',
+        clinicalProposalId: proposalId,
+        clinicalProposalVersion: 1,
+      })
+      .expect(400)
+    expect(overflowResponse.body.error).toMatchObject({ code: 'ORTHODONTIC_AGREEMENT_INVALID_INPUT', details: { field: 'agreedTotal' } })
+    expect(await financialWriteSnapshot()).toEqual(beforeMaliciousDraft)
+
+    const { agreedTotal: _missingTotal, ...incompleteTerms } = financialTerms
+    await expect(agreementService.createDraft(context(receptionId, ['RECEPTION']), {
+      ...incompleteTerms,
+      clinicalProposalId: proposalId,
+      clinicalProposalVersion: 1,
+    })).rejects.toMatchObject({ statusCode: 400, code: 'ORTHODONTIC_AGREEMENT_INVALID_INPUT', details: { field: 'agreedTotal' } })
+    expect(await db('orthodontic_financial_agreements').where({ patient_id: modernPatientId })).toHaveLength(0)
+
+    await expect(agreementService.createDraft(context(receptionId, ['RECEPTION']), {
+      ...financialTerms,
+      pricingMethod: 'AGREED_TOTAL',
+      agreedTotal: '1500.00',
+      downPaymentAmount: '1500.00',
+      monthlyInstallmentCount: false,
+      clinicalProposalId: proposalId,
+      clinicalProposalVersion: 1,
+    })).rejects.toMatchObject({ statusCode: 400, code: 'ORTHODONTIC_AGREEMENT_INVALID_INPUT', details: { field: 'monthlyInstallmentCount' } })
+    expect(await db('orthodontic_financial_agreements').where({ patient_id: modernPatientId })).toHaveLength(0)
+    expect(Number((await db('audit_logs').where({ action: 'ORTHODONTIC_AGREEMENT_DRAFTED' }).count({ count: '*' }).first())?.count ?? 0)).toBe(draftAuditCountBefore)
+
+    const draft: any = await agreementService.createDraft(context(receptionId, ['RECEPTION']), {
+      ...financialTerms,
+      clinicalProposalId: proposalId,
+      clinicalProposalVersion: 1,
+    })
+
+    expect(draft).toMatchObject({
+      patientId: modernPatientId,
+      orthodonticCaseId: modernCaseId,
+      status: 'DRAFT',
+      acceptancePolicyStatus: 'UNRESOLVED',
+      clinicalProposal: {
+        id: proposalId,
+        version: 1,
+        proposedTreatment: 'Synthetic proposal-bound fixed appliance treatment',
+        expectedDurationMonths: 18,
+        followUpIntervalDays: 28,
+        followUpDurationMinutes: 15,
+      },
+    })
+    const persistedVersion = await db('orthodontic_agreement_versions').where({ agreement_id: draft.id, version: 1 }).first()
+    expect(persistedVersion).toMatchObject({ clinical_proposal_id: proposalId, clinical_proposal_version: 1, acceptance_policy_status: 'UNRESOLVED', agreed_total: '11700.00', down_payment_amount: '900.00', monthly_installment_count: 12, monthly_installment_amount: '900.00', final_payment_amount: '0.00' })
+    expect(await db('orthodontic_agreement_obligations').where({ agreement_id: draft.id })).toHaveLength(0)
+    expect(await db('charges').where({ patient_id: modernPatientId })).toHaveLength(0)
+
+    await agreementService.submitReview(context(receptionId, ['RECEPTION']), draft.id, { expectedVersion: 1 })
+    const blockedCommands = await Promise.allSettled([
+      agreementService.recordAcceptance(context(receptionId, ['RECEPTION']), draft.id, { expectedVersion: 1, method: 'UNVERIFIED_UI_VALUE', reference: null }),
+      agreementService.recordAcceptance(context(receptionId, ['RECEPTION']), draft.id, { expectedVersion: 1, method: 'FORGED_RETRY', reference: 'synthetic-forged-reference' }),
+      agreementService.activate(context(), draft.id, { expectedVersion: 1, idempotencyKey: `blocked-activation-${modernCaseId}` }),
+      agreementService.activate(context(), draft.id, { expectedVersion: 1, idempotencyKey: `blocked-activation-retry-${modernCaseId}` }),
+    ])
+    expect(blockedCommands).toHaveLength(4)
+    for (const result of blockedCommands) {
+      expect(result.status).toBe('rejected')
+      if (result.status === 'rejected') expect(result.reason).toMatchObject({ statusCode: 409, code: 'ORTHODONTIC_ACCEPTANCE_POLICY_PENDING' })
+    }
+    expect(await db('orthodontic_agreement_obligations').where({ agreement_id: draft.id })).toHaveLength(0)
+    expect(await db('charges').where({ patient_id: modernPatientId })).toHaveLength(0)
+    expect(await db('audit_logs').where({ entity_id: draft.id }).whereIn('action', ['ORTHODONTIC_AGREEMENT_ACCEPTANCE_RECORDED', 'ORTHODONTIC_AGREEMENT_ACTIVATED'])).toHaveLength(0)
+
+    await db('orthodontic_case_proposals').where({ id: proposalId }).update({ status: 'SUPERSEDED', superseded_at: now })
+    const [replacement] = await db('orthodontic_case_proposals').insert({ clinic_id: clinicId, case_id: modernCaseId, version: 2, status: 'CURRENT', proposed_treatment: 'Synthetic revised clinical proposal', expected_duration_months: 20, follow_up_interval_days: 28, follow_up_duration_minutes: 15, created_by_doctor_id: doctorId }).returning('*')
+    await expect(agreementService.updateDraft(context(receptionId, ['RECEPTION']), draft.id, {
+      ...financialTerms,
+      expectedVersion: 1,
+      clinicalProposalId: proposalId,
+      clinicalProposalVersion: 1,
+    })).rejects.toMatchObject({ statusCode: 409, code: 'ORTHODONTIC_PROPOSAL_VERSION_CONFLICT' })
+    expect(replacement.version).toBe(2)
+    expect(await db('orthodontic_agreement_versions').where({ agreement_id: draft.id })).toHaveLength(1)
+  })
+
   it('keeps draft/review free of debt then activates one exact canonical schedule', async () => {
     const planId = randomUUID(), includedItemId = randomUUID(), separateItemId = randomUUID(), unrelatedPlanId = randomUUID(), unrelatedItemId = randomUUID()
     await db('treatment_plans').insert({ id: planId, clinic_id: clinicId, patient_id: patientId, doctor_id: doctorId, status: 'IN_PROGRESS', version: 1, created_by: doctorUserId })
@@ -63,7 +253,7 @@ describe.skipIf(!enabled)('Orthodontic agreements PostgreSQL integration', () =>
       { id: separateItemId, clinic_id: clinicId, treatment_plan_id: planId, service_id: serviceIds[1], description: 'Synthetic separate pending treatment', sequence: 2, approval_status: 'PENDING', execution_status: 'PLANNED' },
       { id: unrelatedItemId, clinic_id: clinicId, treatment_plan_id: unrelatedPlanId, service_id: serviceIds[0], description: 'Synthetic unrelated pending treatment', sequence: 1, approval_status: 'PENDING', execution_status: 'PLANNED' },
     ])
-    const draft = await agreementService.createDraft(context(receptionId, ['RECEPTION']), { patientId, orthodonticCaseId: caseId, branchId, paymentMode: 'DOWN_PAYMENT_INSTALLMENTS', dueBasis: 'CALENDAR_DATE', pricingMethod: 'FIXED_MONTHLY', downPaymentAmount: '5000', downPaymentDueDate: '2026-10-15', firstInstallmentDate: '2026-11-30', monthlyInstallmentCount: 12, monthlyInstallmentAmount: '1000', finalPaymentAmount: '0', scopeItems: [{ serviceId:serviceIds[0], description: 'Synthetic covered orthodontic follow-up', billingRelationship: 'INCLUDED_IN_AGREEMENT' },{serviceId:serviceIds[1],description:'Synthetic separate service',billingRelationship:'SEPARATE_BILLABLE_SERVICE'}] }) as any
+    const draft = await seedLegacyDraft({ patientId, caseId, paymentMode: 'DOWN_PAYMENT_INSTALLMENTS', dueBasis: 'CALENDAR_DATE', pricingMethod: 'FIXED_MONTHLY', agreedTotal: '17000.00', downPaymentAmount: '5000.00', downPaymentDueDate: '2026-10-15', firstInstallmentDate: '2026-11-30', monthlyInstallmentCount: 12, monthlyInstallmentAmount: '1000.00', scopes: [{ serviceId:serviceIds[0], description: 'Synthetic covered orthodontic follow-up', billingRelationship: 'INCLUDED_IN_AGREEMENT' },{serviceId:serviceIds[1],description:'Synthetic separate service',billingRelationship:'SEPARATE_BILLABLE_SERVICE'}] }) as any
     expect(draft.agreedTotal).toBe('17000.00')
     expect(await db('charges').where({ patient_id: patientId }).count({ count: '*' }).first()).toMatchObject({ count: '0' })
     await agreementService.submitReview(context(receptionId, ['RECEPTION']), draft.id, { expectedVersion: 1 })
@@ -83,6 +273,7 @@ describe.skipIf(!enabled)('Orthodontic agreements PostgreSQL integration', () =>
     expect(account.agreements[0]).toMatchObject({ agreedTotal: '17000.00', netSettled: '0.00', remaining: '17000.00', dueNow: '5000.00', futureRemaining: '12000.00' })
     const collections = await financeService.collectionOverview(context())
     expect(collections.dueToday.find((row: any) => row.patientId === patientId)).toMatchObject({ remaining: '5000.00', dueState: 'DUE_TODAY', source: 'AGREEMENT_OBLIGATION' })
+
   })
 
   it('keeps patient agreements private after branch authorization is revoked', async () => {
@@ -100,7 +291,7 @@ describe.skipIf(!enabled)('Orthodontic agreements PostgreSQL integration', () =>
     await db('patient_medical_safety').insert({ patient_id: attendancePatientId, clinic_id: clinicId, allergies: 'No known allergies', version: 1, updated_by: doctorUserId, reviewed_by: doctorUserId, reviewed_at: now })
     await db('orthodontic_cases').insert({ id: attendanceCaseId, clinic_id: clinicId, patient_id: attendancePatientId, origin_branch_id: branchId, responsible_doctor_id: doctorId, diagnosis_summary: 'Synthetic attendance policy case', estimated_duration_months: 3, status: 'ACTIVE', created_by: ownerId })
 
-    const draft: any = await agreementService.createDraft(context(receptionId, ['RECEPTION']), { patientId: attendancePatientId, orthodonticCaseId: attendanceCaseId, branchId, paymentMode: 'DOWN_PAYMENT_INSTALLMENTS', dueBasis: 'QUALIFYING_ATTENDANCE', pricingMethod: 'FIXED_MONTHLY', downPaymentAmount: '900.00', downPaymentDueDate: '2026-10-15', monthlyInstallmentCount: 12, monthlyInstallmentAmount: '900.00', finalPaymentAmount: '0.00', scopeItems: [{ serviceId: serviceIds[0], description: 'Synthetic attendance-covered orthodontics', billingRelationship: 'INCLUDED_IN_AGREEMENT' }] })
+    const draft: any = await seedLegacyDraft({ patientId: attendancePatientId, caseId: attendanceCaseId, paymentMode: 'DOWN_PAYMENT_INSTALLMENTS', dueBasis: 'QUALIFYING_ATTENDANCE', pricingMethod: 'FIXED_MONTHLY', agreedTotal: '11700.00', downPaymentAmount: '900.00', downPaymentDueDate: '2026-10-15', monthlyInstallmentCount: 12, monthlyInstallmentAmount: '900.00', scopes: [{ serviceId: serviceIds[0], description: 'Synthetic attendance-covered orthodontics', billingRelationship: 'INCLUDED_IN_AGREEMENT' }] })
     await agreementService.submitReview(context(receptionId, ['RECEPTION']), draft.id, { expectedVersion: 1 })
     await agreementService.recordAcceptance(context(receptionId, ['RECEPTION']), draft.id, { expectedVersion: 1, method: 'IN_PERSON_ADMINISTRATIVE_RECORD', reference: 'Synthetic attendance acceptance' })
     await agreementService.activate(context(), draft.id, { expectedVersion: 1, idempotencyKey: `attendance-activation-${attendancePatientId}` })
@@ -268,5 +459,22 @@ describe.skipIf(!enabled)('Orthodontic agreements PostgreSQL integration', () =>
 
   it('keeps Call Center outside financial agreement APIs', async () => {
     await expect(agreementService.patientAgreements(context(receptionId, ['CALL_CENTER'], ['patients.view']), patientId)).rejects.toMatchObject({ statusCode: 403 })
+  })
+
+  it('preserves every settled and outstanding financial row when the clinical case completes', async () => {
+    const agreement = (await agreementService.patientAgreements(context(), patientId)).agreements[0]
+    const financialBeforeCompletion = {
+      obligations: await db('orthodontic_agreement_obligations').where({ agreement_id: agreement.id }).select('id', 'amount', 'due_date').orderBy('sequence'),
+      charges: await db('charges').where({ patient_id: patientId, source: 'AGREEMENT_OBLIGATION' }).select('id', 'amount', 'status').orderBy('id'),
+      payments: await db('payments').where({ patient_id: patientId }).select('id', 'amount', 'status').orderBy('id'),
+    }
+    const [caseBeforeCompletion] = await db('orthodontic_cases').where({ id: caseId }).update({ clinical_progress_status: 'ACTIVE_TREATMENT' }).returning('*')
+    const completed = await new KnexJourneyRepository(db).transitionOrthodonticCase({ clinicId, caseId, expectedCaseVersion: Number(caseBeforeCompletion.version), clinicalProgressStatus: 'COMPLETED', lifecycleStatus: 'COMPLETED', actorUserId: doctorUserId, reason: 'Synthetic financially independent clinical completion', now })
+    expect(completed).toMatchObject({ status: 'COMPLETED', clinical_progress_status: 'COMPLETED' })
+    expect({
+      obligations: await db('orthodontic_agreement_obligations').where({ agreement_id: agreement.id }).select('id', 'amount', 'due_date').orderBy('sequence'),
+      charges: await db('charges').where({ patient_id: patientId, source: 'AGREEMENT_OBLIGATION' }).select('id', 'amount', 'status').orderBy('id'),
+      payments: await db('payments').where({ patient_id: patientId }).select('id', 'amount', 'status').orderBy('id'),
+    }).toEqual(financialBeforeCompletion)
   })
 })

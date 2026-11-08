@@ -14,6 +14,40 @@ describe("FinanceService validation", () => {
     expect(repository.transaction).not.toHaveBeenCalled();
   });
 
+  it("rejects patient-finance amounts beyond numeric(12,2) before repository access", async () => {
+    const repository = { transaction: vi.fn() };
+    const service = new FinanceService(repository as never);
+    const actor = context(["payments.create"]);
+    await expect(service.postPayment(actor, {
+      patientId: randomUUID(),
+      branchId: actor.branches[0].id,
+      amount: "10000000000.00",
+      method: "CARD",
+      idempotencyKey: "overflow-payment-fixture",
+    })).rejects.toMatchObject({ statusCode: 400, code: "FINANCE_INVALID_INPUT" });
+    expect(repository.transaction).not.toHaveBeenCalled();
+  });
+
+  it("rejects overflow while preparing financial recovery before patient lookup or envelope creation", async () => {
+    const repository = { patientHasBranchRelationship: vi.fn() };
+    const service = new FinanceService(repository as never);
+    const actor = context(["payments.create"]);
+    const patientId = randomUUID();
+    await expect(service.prepareRecoveryCommand(actor, {
+      resourceType: "PATIENT",
+      resourceId: patientId,
+      operationType: "PAYMENT",
+      command: {
+        patientId,
+        branchId: actor.branches[0].id,
+        amount: "10000000000.00",
+        method: "CARD",
+        idempotencyKey: "overflow-recovery-fixture",
+      },
+    })).rejects.toMatchObject({ statusCode: 400, code: "FINANCE_INVALID_INPUT" });
+    expect(repository.patientHasBranchRelationship).not.toHaveBeenCalled();
+  });
+
   it("keeps adjustments Owner-authorized through backend permission", async () => {
     const repository = { transaction: vi.fn() };
     const service = new FinanceService(repository as never);

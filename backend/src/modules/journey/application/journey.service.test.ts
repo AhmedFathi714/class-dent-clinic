@@ -432,6 +432,209 @@ describe("JourneyService clinic operations rules", () => {
     await expect(service.createOrthodonticCase(context, appointmentId, { diagnosisSummary: "Synthetic case" })).rejects.toMatchObject({ code: "ORTHODONTIC_CASE_DOCTOR_MISMATCH", statusCode: 403 });
   });
 
+  it("records a diagnostic request through the authorized orthodontic appointment and case version", async () => {
+    const context = contextWith(["visits.edit", "patients.view_clinical"], ["DOCTOR"]);
+    const appointmentId = randomUUID();
+    const caseId = randomUUID();
+    const patientId = randomUUID();
+    const doctorId = randomUUID();
+    const created = { id: randomUUID(), case_id: caseId, requested_study: "Panoramic radiograph", clinical_reason: "Assess impacted teeth", status: "REQUESTED" };
+    const repository: any = {
+      transaction: async (work: (repo: typeof repository) => Promise<unknown>) => work(repository),
+      lockAuthorizedDoctorAppointmentMutation: vi.fn().mockResolvedValue({ id: appointmentId, patient_id: patientId, doctor_id: doctorId, branch_id: context.branches[0].id, purpose: "ORTHODONTIC_EXAM" }),
+      lockActiveOrthodonticCase: vi.fn().mockResolvedValue({ id: caseId, patient_id: patientId, responsible_doctor_id: doctorId, origin_branch_id: context.branches[0].id, version: 2 }),
+      createOrthodonticDiagnosticRequest: vi.fn().mockResolvedValue({ request: created, caseVersion: 3 }),
+    };
+    const service = new JourneyService(repository as never, {} as never);
+
+    await expect(service.requestOrthodonticDiagnostic(context, appointmentId, {
+      expectedCaseVersion: 2,
+      requestedStudy: "Panoramic radiograph",
+      clinicalReason: "Assess impacted teeth",
+    })).resolves.toMatchObject({ id: created.id, status: "REQUESTED", caseVersion: 3 });
+    expect(repository.createOrthodonticDiagnosticRequest).toHaveBeenCalledWith(expect.objectContaining({ clinicId: context.clinic.id, caseId, expectedCaseVersion: 2, actorUserId: context.user.id, doctorId }));
+  });
+
+  it("requires clinical document permission and exact case attachment identity before linking a result", async () => {
+    const appointmentId = randomUUID();
+    const requestId = randomUUID();
+    const attachmentId = randomUUID();
+    const context = contextWith(["visits.edit", "patients.view_clinical"], ["DOCTOR"]);
+    const repository: any = { transaction: vi.fn() };
+    const service = new JourneyService(repository as never, {} as never);
+
+    await expect(service.linkOrthodonticDiagnosticResult(context, appointmentId, requestId, {
+      expectedCaseVersion: 3,
+      attachmentId,
+    })).rejects.toMatchObject({ code: "AUTH_FORBIDDEN", statusCode: 403 });
+    expect(repository.transaction).not.toHaveBeenCalled();
+  });
+
+  it("rejects a same-branch document permission holder without the responsible Doctor live relationship", async () => {
+    const context = contextWith(["patients.view_clinical", "patient_documents.list", "patient_documents.upload_clinical", "patient_documents.download_clinical"], ["OWNER"]);
+    const appointmentId = randomUUID();
+    const requestId = randomUUID();
+    const attachmentId = randomUUID();
+    const patientId = randomUUID();
+    const doctorId = randomUUID();
+    const caseId = randomUUID();
+    const repository: any = {
+      transaction: async (work: (repo: typeof repository) => Promise<unknown>) => work(repository),
+      lockAppointment: vi.fn().mockResolvedValue({ id: appointmentId, patient_id: patientId, doctor_id: doctorId, branch_id: context.branches[0].id, purpose: "ORTHODONTIC_EXAM" }),
+      lockAuthorizedDoctorAppointmentMutation: vi.fn().mockResolvedValue(undefined),
+      lockActiveOrthodonticCase: vi.fn().mockResolvedValue({ id: caseId, patient_id: patientId, responsible_doctor_id: doctorId, origin_branch_id: context.branches[0].id, version: 4 }),
+      diagnosticRequestForCase: vi.fn().mockResolvedValue({ id: requestId, status: "RESULT_ATTACHED" }),
+      diagnosticAttachmentForCase: vi.fn().mockResolvedValue({ id: attachmentId }),
+      linkOrthodonticDiagnosticResult: vi.fn().mockResolvedValue({ result: { id: randomUUID() }, caseVersion: 5 }),
+    };
+    const service = new JourneyService(repository as never, {} as never);
+
+    await expect(service.linkOrthodonticDiagnosticResult(context, appointmentId, requestId, {
+      expectedCaseVersion: 4,
+      attachmentId,
+    })).rejects.toMatchObject({ code: "ORTHODONTIC_WORKSPACE_NOT_FOUND", statusCode: 404 });
+    expect(repository.lockAuthorizedDoctorAppointmentMutation).toHaveBeenCalledWith(
+      context.clinic.id,
+      appointmentId,
+      context.user.id,
+      [
+        ["patients.view_clinical"],
+        ["patient_documents.list"],
+        ["patient_documents.upload_clinical"],
+        ["patient_documents.download_clinical"],
+      ],
+    );
+    expect(repository.linkOrthodonticDiagnosticResult).not.toHaveBeenCalled();
+  });
+
+  it("requires clinical document read permission before recording findings from a linked result", async () => {
+    const context = contextWith(["visits.edit", "patients.view_clinical"], ["DOCTOR"]);
+    const repository: any = { transaction: vi.fn() };
+    const service = new JourneyService(repository as never, {} as never);
+
+    await expect(service.reviewOrthodonticDiagnostic(context, randomUUID(), randomUUID(), {
+      expectedCaseVersion: 4,
+      findings: "Synthetic findings",
+    })).rejects.toMatchObject({ code: "AUTH_FORBIDDEN", statusCode: 403 });
+    expect(repository.transaction).not.toHaveBeenCalled();
+  });
+
+  it("fails closed when a linked diagnostic result is no longer available", async () => {
+    const context = contextWith(["visits.edit", "patients.view_clinical", "patient_documents.list", "patient_documents.download_clinical"], ["DOCTOR"]);
+    const appointmentId = randomUUID();
+    const requestId = randomUUID();
+    const patientId = randomUUID();
+    const doctorId = randomUUID();
+    const caseId = randomUUID();
+    const repository: any = {
+      transaction: async (work: (repo: typeof repository) => Promise<unknown>) => work(repository),
+      lockAuthorizedDoctorAppointmentMutation: vi.fn().mockResolvedValue({ id: appointmentId, patient_id: patientId, doctor_id: doctorId, branch_id: context.branches[0].id, purpose: "ORTHODONTIC_EXAM" }),
+      lockActiveOrthodonticCase: vi.fn().mockResolvedValue({ id: caseId, patient_id: patientId, responsible_doctor_id: doctorId, origin_branch_id: context.branches[0].id, version: 4 }),
+      diagnosticRequestForCase: vi.fn().mockResolvedValue({ id: requestId, status: "RESULT_ATTACHED" }),
+      availableDiagnosticResultForRequest: vi.fn().mockResolvedValue(undefined),
+      reviewOrthodonticDiagnostic: vi.fn(),
+    };
+    const service = new JourneyService(repository as never, {} as never);
+
+    await expect(service.reviewOrthodonticDiagnostic(context, appointmentId, requestId, {
+      expectedCaseVersion: 4,
+      findings: "Synthetic findings",
+    })).rejects.toMatchObject({ code: "ORTHODONTIC_DIAGNOSTIC_RESULT_REQUIRED", statusCode: 409 });
+    expect(repository.reviewOrthodonticDiagnostic).not.toHaveBeenCalled();
+  });
+
+  it("blocks a treatment proposal until every diagnostic request has Doctor findings", async () => {
+    const context = contextWith(["visits.edit", "patients.view_clinical"], ["DOCTOR"]);
+    const appointmentId = randomUUID();
+    const patientId = randomUUID();
+    const doctorId = randomUUID();
+    const caseId = randomUUID();
+    const repository: any = {
+      transaction: async (work: (repo: typeof repository) => Promise<unknown>) => work(repository),
+      lockAuthorizedDoctorAppointmentMutation: vi.fn().mockResolvedValue({ id: appointmentId, patient_id: patientId, doctor_id: doctorId, branch_id: context.branches[0].id, purpose: "ORTHODONTIC_EXAM" }),
+      lockActiveOrthodonticCase: vi.fn().mockResolvedValue({ id: caseId, patient_id: patientId, responsible_doctor_id: doctorId, origin_branch_id: context.branches[0].id, version: 4 }),
+      lockDiagnosticEvidenceForCase: vi.fn().mockResolvedValue([]),
+      orthodonticDiagnosticSummary: vi.fn().mockResolvedValue({ total: 2, reviewed: 1 }),
+      createOrthodonticProposal: vi.fn(),
+    };
+    const service = new JourneyService(repository as never, {} as never);
+
+    await expect(service.proposeOrthodonticTreatment(context, appointmentId, {
+      expectedCaseVersion: 4,
+      proposedTreatment: "Fixed appliance treatment",
+      expectedDurationMonths: 18,
+      followUpIntervalDays: 28,
+      followUpDurationMinutes: 15,
+    })).rejects.toMatchObject({ code: "ORTHODONTIC_DIAGNOSTICS_REVIEW_REQUIRED", statusCode: 409 });
+    expect(repository.createOrthodonticProposal).not.toHaveBeenCalled();
+  });
+
+  it("creates a clinical-only proposal after reviewed diagnostics without accepting financial fields", async () => {
+    const context = contextWith(["visits.edit", "patients.view_clinical"], ["DOCTOR"]);
+    const appointmentId = randomUUID();
+    const patientId = randomUUID();
+    const doctorId = randomUUID();
+    const caseId = randomUUID();
+    const repository: any = {
+      transaction: async (work: (repo: typeof repository) => Promise<unknown>) => work(repository),
+      lockAuthorizedDoctorAppointmentMutation: vi.fn().mockResolvedValue({ id: appointmentId, patient_id: patientId, doctor_id: doctorId, branch_id: context.branches[0].id, purpose: "ORTHODONTIC_EXAM" }),
+      lockActiveOrthodonticCase: vi.fn().mockResolvedValue({ id: caseId, patient_id: patientId, responsible_doctor_id: doctorId, origin_branch_id: context.branches[0].id, version: 5 }),
+      lockDiagnosticEvidenceForCase: vi.fn().mockResolvedValue([]),
+      orthodonticDiagnosticSummary: vi.fn().mockResolvedValue({ total: 1, reviewed: 1 }),
+      createOrthodonticProposal: vi.fn().mockResolvedValue({ proposal: { id: randomUUID(), case_id: caseId, version: 1, proposed_treatment: "Fixed appliance treatment", expected_duration_months: 18, follow_up_interval_days: 28, follow_up_duration_minutes: 15, status: "CURRENT" }, caseVersion: 6 }),
+    };
+    const service = new JourneyService(repository as never, {} as never);
+
+    await expect(service.proposeOrthodonticTreatment(context, appointmentId, {
+      expectedCaseVersion: 5,
+      proposedTreatment: "Fixed appliance treatment",
+      expectedDurationMonths: 18,
+      followUpIntervalDays: 28,
+      followUpDurationMinutes: 15,
+      agreedTotal: "10000.00",
+    })).rejects.toMatchObject({ code: "JOURNEY_INVALID_INPUT", details: { fields: ["agreedTotal"] } });
+    expect(repository.createOrthodonticProposal).not.toHaveBeenCalled();
+
+    await expect(service.proposeOrthodonticTreatment(context, appointmentId, {
+      expectedCaseVersion: 5,
+      proposedTreatment: "Fixed appliance treatment",
+      expectedDurationMonths: 18,
+      followUpIntervalDays: 28,
+      followUpDurationMinutes: 15,
+    })).resolves.toBeTruthy();
+    expect(repository.lockDiagnosticEvidenceForCase).toHaveBeenCalledWith(context.clinic.id, caseId, patientId, context.branches[0].id);
+  });
+
+  it("does not expose diagnostic attachment metadata through the workspace without document permissions", async () => {
+    const context = contextWith(["visits.view", "patients.view_clinical"], ["DOCTOR"]);
+    const appointmentId = randomUUID();
+    const patientId = randomUUID();
+    const doctorId = randomUUID();
+    const caseId = randomUUID();
+    const repository: any = {
+      doctorIdForUser: vi.fn().mockResolvedValue(doctorId),
+      visitByAppointment: vi.fn().mockResolvedValue(null),
+      orthodonticWorkspace: vi.fn().mockResolvedValue({
+        appointment: { id: appointmentId, patient_id: patientId, patient_name: "Synthetic Patient", file_number: "CD-100001", doctor_id: doctorId, doctor_name: "Synthetic Doctor", branch_id: context.branches[0].id, planned_start_at: new Date(), journey_state: "WAITING", outcome: null, purpose: "ORTHODONTIC_EXAM", version: 1 },
+        orthodonticCase: { id: caseId, patient_id: patientId, responsible_doctor_id: doctorId, responsible_doctor_name: "Synthetic Doctor", treatment_plan_id: null, diagnosis_summary: "Synthetic case", actual_start_date: null, clinical_stage: "ASSESSMENT", estimated_duration_months: null, status: "ACTIVE", version: 4, created_at: new Date() },
+        diagnostics: [{ id: randomUUID(), case_id: caseId, requested_study: "Panoramic radiograph", clinical_reason: "Assess anatomy", status: "RESULT_ATTACHED", reviewed_findings: null, reviewed_at: null, created_at: new Date(), results: [{ id: randomUUID(), attachment_id: randomUUID(), title: "Private diagnostic title", category: "RADIOGRAPH", linked_at: new Date() }] }],
+        diagnosticAttachments: [{ id: randomUUID(), title: "Private available title", category: "RADIOGRAPH", available_at: new Date() }],
+        currentProposal: null,
+        notes: [],
+        total: 0,
+      }),
+    };
+    const service = new JourneyService(repository as never, {} as never);
+
+    const workspace: any = await service.orthodonticWorkspace(context, appointmentId, {});
+
+    expect(workspace.diagnostics[0].results).toEqual([]);
+    expect(workspace.diagnosticAttachments).toEqual([]);
+    expect(JSON.stringify(workspace)).not.toContain("Private diagnostic title");
+    expect(JSON.stringify(workspace)).not.toContain("Private available title");
+    expect(repository.orthodonticWorkspace).toHaveBeenCalledWith(context.clinic.id, appointmentId, 10, 0, false);
+  });
+
   it("completes an established orthodontic follow-up from reviewed case context without fabricated general diagnosis or outcome", async () => {
     const context = contextWith(["visits.complete"], ["DOCTOR"]); const visitId = randomUUID(); const appointmentId = randomUUID(); const doctorId = randomUUID(); const caseId = randomUUID();
     const completed = { id: visitId, status: "COMPLETED", serviceLines: [], needsFollowUp: false };

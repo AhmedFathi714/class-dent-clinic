@@ -14,7 +14,7 @@ const callCenterMobileNavigation: Array<{ path: string; label: string; icon: Luc
   { path: '/call-center/schedule', label: 'الجدول', icon: CalendarRange },
 ]
 const confirmationMobileNavigation: Array<{ path: string; label: string; icon: LucideIcon }> = [
-  { path: '/call-center/confirmations', label: 'التأكيدات', icon: CalendarCheck2 },
+  { path: '/call-center?section=confirmations', label: 'التأكيدات', icon: CalendarCheck2 },
 ]
 
 export function AppShell() {

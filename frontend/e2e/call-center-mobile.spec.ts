@@ -6,16 +6,30 @@ const fulfill = (route: Route, data: unknown) => route.fulfill({ status: 200, co
 const tomorrow = () => { const value = new Date(); value.setDate(value.getDate() + 1); return value.toLocaleDateString('en-CA', { timeZone: 'Africa/Cairo' }) }
 const weekdayIso = (date: string) => { const day = new Date(`${date}T12:00:00Z`).getUTCDay(); return day === 0 ? 7 : day }
 
-async function mock(page: Page) {
+async function mock(page: Page, authSession = session, appointments: Record<string, unknown>[] = []) {
   await page.route('**/api/treatment-slot-exceptions', route => fulfill(route, []))
-  await page.route('**/api/auth/refresh', (route) => fulfill(route, session)); await page.route('**/api/auth/{me,status}', (route) => fulfill(route, session))
-  await page.route('**/api/appointments?*', (route) => fulfill(route, { date: '2026-10-12', items: [], counts: {}, doctors: [] }))
+  await page.route('**/api/auth/refresh', (route) => fulfill(route, authSession)); await page.route('**/api/auth/{me,status}', (route) => fulfill(route, authSession))
+  await page.route('**/api/appointments?*', (route) => fulfill(route, { date: '2026-10-12', items: appointments, counts: {}, doctors: [] }))
   await page.route('**/api/follow-ups?*', (route) => fulfill(route, [])); await page.route('**/api/doctors?*', (route) => fulfill(route, [doctor]))
   await page.route('**/api/services?*', (route) => fulfill(route, [{ id: 'service-1', name: 'استشارة', defaultDurationMinutes: 10, status: 'ACTIVE' }]))
   await page.route('**/api/appointments/nearest-availability?*', (route) => { const date = tomorrow(); return fulfill(route, { fromDate: date, lookahead: 14, durationMinutes: 10, slots: [{ doctorId: 'doctor-1', doctorName: 'د. بلال سيد', date, start: `${date}T09:00:00.000Z`, end: `${date}T09:30:00.000Z` }] }) })
   await page.route('**/api/doctors/doctor-1/schedule?*', (route) => { const date = new URL(route.request().url()).searchParams.get('date') ?? tomorrow(); return fulfill(route, { doctor: { id: 'doctor-1', fullName: 'د. بلال سيد', specialty: 'علاج جذور' }, date, effectiveRevision: 1, latestRevision: 1, effectiveFrom: '2026-10-01', intervals: [{ id: 'interval-1', branchId: 'branch-1', weekdayIso: weekdayIso(date), startMinute: 720, endMinute: 1320 }], exceptions: [] }) })
   await page.route('**/api/appointments/availability?*', (route) => { const date = new URL(route.request().url()).searchParams.get('date') ?? tomorrow(); return fulfill(route, { date, timezone: 'Africa/Cairo', intervals: [{ start: `${date}T09:00:00.000Z`, end: `${date}T15:00:00.000Z` }] }) })
 }
+
+test('Confirmation Agent uses the canonical Call Center confirmation section and legacy bookmark redirects', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  const confirmationSession = { ...session, user: { ...session.user, id: 'confirmation-1', name: 'مسؤول التأكيد' }, roles: ['CONFIRMATION_AGENT'], permissions: ['appointments.view', 'appointments.communication.manage', 'contact_attempts.create'] }
+  const start = new Date(); start.setDate(start.getDate() + 1); start.setHours(12, 0, 0, 0)
+  const appointment = { id:'appointment-confirm-1',branchId:'branch-1',branchName:'فيصل',patientId:'patient-1',patientName:'مريض تأكيد صناعي',fileNumber:'CD-100001',phone:'01000000000',doctorId:'doctor-1',doctorName:'د. بلال سيد',doctorSpecialty:'علاج جذور',plannedStartAt:start.toISOString(),plannedEndAt:new Date(start.getTime()+30*60_000).toISOString(),durationMinutes:30,source:'CALL_CENTER',purpose:'DENTAL_EXAM',journeyState:'NOT_STARTED',outcome:null,version:1,cancelledAt:null,cancellationReason:null,visitStartedAt:null,visitEndedAt:null,noShowAt:null,noShowByName:null,noShowFollowUpStatus:null,lastContactResult:'NO_ANSWER',lastContactAt:new Date().toISOString(),noShowReason:null,rebookResult:null,communicationStatus:'NOT_CONTACTED',communicationNote:null,quotedServiceId:null,quotedServiceName:null,quotedAmount:null,quotedAt:null,quoteSource:null,leftAt:null,leftReason:null,leftNote:null,waitingDurationMinutes:null,confirmationLeadHours:24,confirmationDueAt:new Date().toISOString(),confirmationQueueBucket:'ACTIONABLE',contactAttemptCount:1,failedContactAttemptCount:1,lastContactActor:'مسؤول التأكيد',lastContactNote:'لم يرد',nextRetryAt:null }
+  await mock(page, confirmationSession, [appointment])
+  await page.goto('/call-center/confirmations')
+  await expect(page).toHaveURL(/\/call-center\?section=confirmations$/)
+  await expect(page.getByRole('heading', { name: 'التأكيدات' })).toBeVisible()
+  await expect(page.getByText('مريض تأكيد صناعي').first()).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'آخر نشاط' })).toBeVisible()
+  await expect(page.getByRole('navigation', { name: 'تنقل مسؤول تأكيد المواعيد على الموبايل' })).toBeVisible()
+})
 
 for (const width of [360, 390, 430]) test(`Call Center is usable without horizontal overflow at ${width}px`, async ({ page }) => {
   await page.setViewportSize({ width, height: 844 }); await mock(page); await page.goto('/call-center')

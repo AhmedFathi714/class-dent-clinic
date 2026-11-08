@@ -12,6 +12,14 @@ import { GoodsReceiptService } from "./goods-receipt.service";
 import { KnexSupplierRepository } from "./infrastructure/knex-supplier.repository";
 import { createSupplierRouter } from "./supplier.routes";
 import { localDateAt } from "../schedules/domain/clinic-time";
+import { JourneyService } from "../journey/application/journey.service";
+import { KnexJourneyRepository } from "../journey/infrastructure/knex-journey.repository";
+import { ScheduleService } from "../schedules/application/schedule.service";
+import { KnexScheduleRepository } from "../schedules/infrastructure/knex-schedule.repository";
+import { moneyToCents } from "../../shared/money";
+import { calendarDate } from "../../shared/time/calendar-date";
+import { FinanceService } from "../finance/application/finance.service";
+import { KnexFinanceRepository } from "../finance/infrastructure/knex-finance.repository";
 
 if (process.env.RUN_DB_INTEGRATION === "true") {
   const { assertSafeTestDatabase } = require("../../../scripts/test-database-guard") as {
@@ -32,21 +40,34 @@ describe.skipIf(!enabled)("Supplier finance PostgreSQL integration", () => {
   const branchIds: string[] = [];
   const commandKeys: string[] = [];
   const cashDayIds: string[] = [];
-  const baseService = new SupplierService(new KnexSupplierRepository(db));
+  const expenseIds: string[] = [];
+  let operationAt = new Date("2026-10-29T10:00:00.000Z");
+  const setOperationDate = (value: unknown) => {
+    if (typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value))
+      operationAt = new Date(`${value}T12:00:00+02:00`);
+  };
+  const baseService = new SupplierService(new KnexSupplierRepository(db), () => new Date(operationAt));
   const service = new Proxy(baseService, {
     get(target, property) {
-      if (property === "payment") return (actor: AuthContext, supplierId: string, input: Record<string, unknown>) =>
-        target.payment(actor, supplierId, Object.hasOwn(input, "externalReference")
+      if (property === "payment") return (actor: AuthContext, supplierId: string, input: Record<string, unknown>) => {
+        setOperationDate(input.paymentDate);
+        return target.payment(actor, supplierId, Object.hasOwn(input, "externalReference")
           ? input
           : { ...input, externalReference: `TEST-EVIDENCE-${randomUUID()}` });
+      };
       if (property === "correctPayment") return (actor: AuthContext, supplierId: string, paymentId: string, input: Record<string, unknown>) => {
         const replacement = input.replacement as Record<string, unknown>;
+        setOperationDate(replacement.paymentDate);
         return target.correctPayment(actor, supplierId, paymentId, {
           ...input,
           replacement: Object.hasOwn(replacement, "externalReference")
             ? replacement
             : { ...replacement, externalReference: `TEST-CORRECTION-${randomUUID()}` },
         });
+      };
+      if (property === "refundPayment") return (actor: AuthContext, supplierId: string, paymentId: string, input: Record<string, unknown>) => {
+        setOperationDate(input.refundDate);
+        return target.refundPayment(actor, supplierId, paymentId, input);
       };
       const value = Reflect.get(target, property, target);
       return typeof value === "function" ? value.bind(target) : value;
@@ -59,7 +80,7 @@ describe.skipIf(!enabled)("Supplier finance PostgreSQL integration", () => {
     clinic: { id: clinicId, name: "Class Dent" },
     branches: [{ id: branchId, name: "الشيخ زايد" }],
     roles: ["OWNER"],
-    permissions: ["suppliers.view", "suppliers.manage", "supplier_invoices.create", "supplier_payments.create", "goods_receipts.view", "goods_receipts.create"],
+    permissions: ["suppliers.view", "suppliers.manage", "supplier_invoices.create", "supplier_payments.create", "goods_receipts.view", "goods_receipts.create", "cash_day.view", "cash_day.close", "expenses.create", "cash_movements.create"],
   });
 
   const secondOwnerContext = (): AuthContext => ({
@@ -75,10 +96,18 @@ describe.skipIf(!enabled)("Supplier finance PostgreSQL integration", () => {
     return supplier;
   };
 
-  const ensureCashDay = async (date: string) => {
+  const ensureCashDay = async (date: string, openingCash = "5000.00") => {
     const existing = await db("cash_days").where({ clinic_id: clinicId, branch_id: branchId, business_date: date }).first();
     if (existing) {
-      await db("cash_days").where({ id: existing.id }).update({ status: "OPEN", closed_by: null, closed_at: null });
+      await db("cash_days").where({ id: existing.id }).update({
+        opening_cash: openingCash,
+        expected_closing_cash: null,
+        actual_counted_cash: null,
+        variance: null,
+        status: "OPEN",
+        closed_by: null,
+        closed_at: null,
+      });
       return existing.id as string;
     }
     const id = randomUUID();
@@ -88,7 +117,7 @@ describe.skipIf(!enabled)("Supplier finance PostgreSQL integration", () => {
       clinic_id: clinicId,
       branch_id: branchId,
       business_date: date,
-      opening_cash: "5000.00",
+      opening_cash: openingCash,
       status: "OPEN",
       version: 1,
       opened_by: ownerId,
@@ -96,6 +125,12 @@ describe.skipIf(!enabled)("Supplier finance PostgreSQL integration", () => {
     });
     return id;
   };
+
+  const journeyAt = (date: string) => new JourneyService(
+    new KnexJourneyRepository(db),
+    new ScheduleService(new KnexScheduleRepository(db)),
+    () => new Date(`${date}T12:00:00+02:00`),
+  );
 
   const createInvoice = async (supplierId: string, amount: string) => {
     const key = randomUUID();
@@ -155,6 +190,8 @@ describe.skipIf(!enabled)("Supplier finance PostgreSQL integration", () => {
     }
     if (cashDayIds.length) await db("cash_day_events").whereIn("cash_day_id", cashDayIds).delete();
     if (cashDayIds.length) await db("cash_days").whereIn("id", cashDayIds).delete();
+    if (expenseIds.length) await db("audit_logs").whereIn("entity_id", expenseIds).delete();
+    if (expenseIds.length) await db("expenses").whereIn("id", expenseIds).delete();
     if (commandKeys.length) await db("finance_idempotency_commands").whereIn("idempotency_key", commandKeys).delete();
     if (branchIds.length) await db("audit_logs").whereIn("branch_id", branchIds).delete();
     await db("user_branches").whereIn("user_id", [ownerId, secondOwnerId]).where({ branch_id: branchId }).delete();
@@ -182,6 +219,507 @@ describe.skipIf(!enabled)("Supplier finance PostgreSQL integration", () => {
       items: [{ itemId: item.id, expectedQuantity: "10", receivedQuantity: "6" }],
     });
     expect(Number((await db("inventory_balances").where({ item_id: item.id, branch_id: branchId }).first()).quantity)).toBe(6);
+  });
+
+  it("accepts numeric(14,2) maximum invoices and rejects overflow with zero writes", async () => {
+    const supplier = await createSupplier("مورد حدود مالية");
+    const validKey = randomUUID(), overflowKey = randomUUID();
+    commandKeys.push(validKey, overflowKey);
+    await expect(service.invoice(context(), supplier.id, {
+      branchId,
+      invoiceNumber: `MAX-${randomUUID()}`,
+      invoiceDate: "2026-10-29",
+      amount: "999999999999.99",
+      idempotencyKey: validKey,
+    })).resolves.toMatchObject({ amount: "999999999999.99" });
+    const before = {
+      invoices: Number((await db("supplier_invoices").where({ supplier_id: supplier.id }).count({ count: "*" }).first())!.count),
+      commands: Number((await db("finance_idempotency_commands").where({ idempotency_key: overflowKey }).count({ count: "*" }).first())!.count),
+      audits: Number((await db("audit_logs").where({ entity_type: "SUPPLIER_INVOICE" }).count({ count: "*" }).first())!.count),
+    };
+    await expect(service.invoice(context(), supplier.id, {
+      branchId,
+      invoiceNumber: `OVER-${randomUUID()}`,
+      invoiceDate: "2026-10-29",
+      amount: "1000000000000.00",
+      idempotencyKey: overflowKey,
+    })).rejects.toMatchObject({ statusCode: 400, code: "SUPPLIER_INVALID_INPUT" });
+    expect({
+      invoices: Number((await db("supplier_invoices").where({ supplier_id: supplier.id }).count({ count: "*" }).first())!.count),
+      commands: Number((await db("finance_idempotency_commands").where({ idempotency_key: overflowKey }).count({ count: "*" }).first())!.count),
+      audits: Number((await db("audit_logs").where({ entity_type: "SUPPLIER_INVOICE" }).count({ count: "*" }).first())!.count),
+    }).toEqual(before);
+  });
+
+  it("rejects a supplier cash payment above the reception drawer balance with zero writes", async () => {
+    const date = "2026-10-20";
+    await ensureCashDay(date, "0.00");
+    const supplier = await createSupplier("مورد رفض رصيد الدرج");
+    const key = randomUUID();
+    commandKeys.push(key);
+    const before = {
+      payments: Number((await db("supplier_payments").where({ supplier_id: supplier.id }).count({ count: "*" }).first())!.count),
+      allocations: Number((await db("supplier_payment_allocations").where({ supplier_id: supplier.id }).count({ count: "*" }).first())!.count),
+      commands: Number((await db("finance_idempotency_commands").where({ operation_type: "SUPPLIER_PAYMENT", idempotency_key: key }).count({ count: "*" }).first())!.count),
+      audits: Number((await db("audit_logs").where({ action: "SUPPLIER_PAYMENT_POSTED" }).count({ count: "*" }).first())!.count),
+    };
+
+    const api = express();
+    api.use(express.json());
+    api.use("/api/suppliers", createSupplierRouter({ authenticateRequest: async () => ({ context: context(), sessionId: randomUUID() }) }, service));
+    api.use(notFoundMiddleware);
+    api.use(errorMiddleware);
+    await request(api)
+      .post(`/api/suppliers/${supplier.id}/payments`)
+      .set("Authorization", "Bearer synthetic-owner")
+      .send({
+        branchId,
+        amount: "100.00",
+        method: "CASH",
+        paymentDate: date,
+        externalReference: evidence("NO-CASH"),
+        idempotencyKey: key,
+        allocations: [],
+      })
+      .expect(409)
+      .expect((response) => expect(response.body.error.code).toBe("CASH_DRAWER_INSUFFICIENT_FUNDS"));
+
+    expect({
+      payments: Number((await db("supplier_payments").where({ supplier_id: supplier.id }).count({ count: "*" }).first())!.count),
+      allocations: Number((await db("supplier_payment_allocations").where({ supplier_id: supplier.id }).count({ count: "*" }).first())!.count),
+      commands: Number((await db("finance_idempotency_commands").where({ operation_type: "SUPPLIER_PAYMENT", idempotency_key: key }).count({ count: "*" }).first())!.count),
+      audits: Number((await db("audit_logs").where({ action: "SUPPLIER_PAYMENT_POSTED" }).count({ count: "*" }).first())!.count),
+    }).toEqual(before);
+    expect((await db("cash_days").where({ clinic_id: clinicId, branch_id: branchId, business_date: date }).first()).status).toBe("OPEN");
+  });
+
+  it("keeps exact and partial supplier cash payouts closable", async () => {
+    const supplier = await createSupplier("مورد إغلاق اليومية");
+    const exactDate = "2026-10-22";
+    const partialDate = "2026-10-23";
+    await ensureCashDay(exactDate, "1000.00");
+    await ensureCashDay(partialDate, "1000.00");
+    const exactKey = randomUUID();
+    const partialKey = randomUUID();
+    commandKeys.push(exactKey, partialKey);
+
+    await service.payment(context(), supplier.id, {
+      branchId,
+      amount: "1000.00",
+      method: "CASH",
+      paymentDate: exactDate,
+      externalReference: evidence("DRAWER-EXACT"),
+      idempotencyKey: exactKey,
+      allocations: [],
+    });
+    expect((await journeyAt(exactDate).dailySummary(context(), { branchId, date: exactDate })).expectedPhysicalCash).toBe("0.00");
+    await expect(journeyAt(exactDate).closeCashDay(context(), { branchId, date: exactDate, actualCountedCash: "0.00" })).resolves.toMatchObject({ status: "CLOSED" });
+
+    await service.payment(context(), supplier.id, {
+      branchId,
+      amount: "400.00",
+      method: "CASH",
+      paymentDate: partialDate,
+      externalReference: evidence("DRAWER-PARTIAL"),
+      idempotencyKey: partialKey,
+      allocations: [],
+    });
+    expect((await journeyAt(partialDate).dailySummary(context(), { branchId, date: partialDate })).expectedPhysicalCash).toBe("600.00");
+    await expect(journeyAt(partialDate).closeCashDay(context(), { branchId, date: partialDate, actualCountedCash: "600.00" })).resolves.toMatchObject({ status: "CLOSED" });
+  });
+
+  it("rejects a supplier cash payout one cent above the available drawer", async () => {
+    const date = "2026-10-25";
+    await ensureCashDay(date, "1000.00");
+    const supplier = await createSupplier("مورد فرق قرش");
+    const key = randomUUID();
+    commandKeys.push(key);
+    await expect(service.payment(context(), supplier.id, {
+      branchId,
+      amount: "1000.01",
+      method: "CASH",
+      paymentDate: date,
+      externalReference: evidence("ONE-CENT-OVER"),
+      idempotencyKey: key,
+      allocations: [],
+    })).rejects.toMatchObject({ statusCode: 409, code: "CASH_DRAWER_INSUFFICIENT_FUNDS" });
+    expect(await db("supplier_payments").where({ idempotency_key: key })).toHaveLength(0);
+    expect(await db("finance_idempotency_commands").where({ idempotency_key: key })).toHaveLength(0);
+    expect((await journeyAt(date).dailySummary(context(), { branchId, date })).expectedPhysicalCash).toBe("1000.00");
+  });
+
+  it("keeps supplier numeric(14,2) amounts independent from the numeric(12,2) drawer", async () => {
+    const date = "2026-10-26";
+    await ensureCashDay(date, "9999999999.99");
+    const supplier = await createSupplier("مورد حدود الدرج");
+    const bankKey = randomUUID();
+    const cashKey = randomUUID();
+    const movementKey = randomUUID();
+    commandKeys.push(bankKey, cashKey, movementKey);
+
+    await expect(service.payment(context(), supplier.id, {
+      branchId,
+      amount: "999999999999.99",
+      method: "BANK_TRANSFER",
+      paymentDate: date,
+      externalReference: evidence("MAX-BANK"),
+      idempotencyKey: bankKey,
+      allocations: [],
+    })).resolves.toMatchObject({ amount: "999999999999.99", method: "BANK_TRANSFER" });
+    await expect(service.payment(context(), supplier.id, {
+      branchId,
+      amount: "999999999999.99",
+      method: "CASH",
+      paymentDate: date,
+      externalReference: evidence("MAX-CASH"),
+      idempotencyKey: cashKey,
+      allocations: [],
+    })).rejects.toMatchObject({ statusCode: 409, code: "CASH_DRAWER_INSUFFICIENT_FUNDS" });
+    await expect(journeyAt(date).postCashMovement(context(), {
+      branchId,
+      amount: "0.01",
+      direction: "IN",
+      reason: "Upper bound proof",
+      idempotencyKey: movementKey,
+    })).rejects.toMatchObject({ statusCode: 409, code: "CASH_DRAWER_BALANCE_OUT_OF_RANGE" });
+    expect(await db("supplier_payments").where({ idempotency_key: cashKey })).toHaveLength(0);
+    expect(await db("cash_movements").where({ idempotency_key: movementKey })).toHaveLength(0);
+    expect(await db("finance_idempotency_commands").whereIn("idempotency_key", [cashKey, movementKey])).toHaveLength(0);
+    await expect(journeyAt(date).closeCashDay(context(), { branchId, date, actualCountedCash: "9999999999.99" })).resolves.toMatchObject({ status: "CLOSED" });
+  });
+
+  it("serializes concurrent supplier cash payouts against one reception drawer", async () => {
+    const date = "2026-10-21";
+    await ensureCashDay(date, "1000.00");
+    const supplier = await createSupplier("مورد تزامن رصيد الدرج");
+    const keys = [randomUUID(), randomUUID()];
+    commandKeys.push(...keys);
+    const results = await Promise.allSettled(keys.map((key, index) => service.payment(
+      index === 0 ? context() : secondOwnerContext(),
+      supplier.id,
+      {
+        branchId,
+        amount: "700.00",
+        method: "CASH",
+        paymentDate: date,
+        externalReference: evidence(`DRAWER-RACE-${index}`),
+        idempotencyKey: key,
+        duplicateRiskAcknowledged: true,
+        allocations: [],
+      },
+    )));
+
+    expect(results.filter((result) => result.status === "fulfilled")).toHaveLength(1);
+    expect(results.filter((result) => result.status === "rejected")).toEqual([
+      expect.objectContaining({ reason: expect.objectContaining({ statusCode: 409, code: "CASH_DRAWER_INSUFFICIENT_FUNDS" }) }),
+    ]);
+    expect(await db("supplier_payments").where({ supplier_id: supplier.id, method: "CASH", business_date: date })).toHaveLength(1);
+    expect(await db("finance_idempotency_commands").whereIn("idempotency_key", keys)).toHaveLength(1);
+    expect((await journeyAt(date).dailySummary(context(), { branchId, date })).expectedPhysicalCash).toBe("300.00");
+  });
+
+  it("serializes a supplier payout with another reception cash outflow", async () => {
+    const date = "2026-10-24";
+    await ensureCashDay(date, "1000.00");
+    const supplier = await createSupplier("مورد تزامن مصروف");
+    const supplierKey = randomUUID();
+    const expenseKey = randomUUID();
+    commandKeys.push(supplierKey, expenseKey);
+    const category = await db("expense_categories").where({ clinic_id: clinicId }).first();
+    const journey = journeyAt(date);
+    const results = await Promise.allSettled([
+      service.payment(context(), supplier.id, {
+        branchId,
+        amount: "700.00",
+        method: "CASH",
+        paymentDate: date,
+        externalReference: evidence("DRAWER-EXPENSE-RACE"),
+        idempotencyKey: supplierKey,
+        allocations: [],
+      }),
+      journey.postExpense(context(), {
+        branchId,
+        categoryId: category.id,
+        amount: "700.00",
+        method: "CASH",
+        paidTo: "Synthetic fixture",
+        description: "Concurrent drawer outflow",
+        idempotencyKey: expenseKey,
+      }),
+    ]);
+
+    expect(results.filter((result) => result.status === "fulfilled")).toHaveLength(1);
+    expect(results.filter((result) => result.status === "rejected")).toEqual([
+      expect.objectContaining({ reason: expect.objectContaining({ statusCode: 409, code: "CASH_DRAWER_INSUFFICIENT_FUNDS" }) }),
+    ]);
+    const expense = await db("expenses").where({ idempotency_key: expenseKey }).first();
+    if (expense) expenseIds.push(expense.id);
+    expect(
+      (await db("supplier_payments").where({ idempotency_key: supplierKey })).length
+      + (await db("expenses").where({ idempotency_key: expenseKey })).length,
+    ).toBe(1);
+    expect((await journey.dailySummary(context(), { branchId, date })).expectedPhysicalCash).toBe("300.00");
+  });
+
+  it("serializes a supplier cash payout against a patient cash refund on the shared drawer", async () => {
+    const date = "2026-10-19";
+    await ensureCashDay(date, "1000.00");
+    const supplier = await createSupplier("مورد تزامن مرتجع مريض");
+    const patientId = randomUUID();
+    const appointmentId = randomUUID();
+    const visitId = randomUUID();
+    const serviceLineId = randomUUID();
+    const supplierKey = randomUUID();
+    const sourcePaymentKey = randomUUID();
+    const refundKey = randomUUID();
+    commandKeys.push(supplierKey, sourcePaymentKey, refundKey);
+    const doctor = await db("doctor_profiles").where({ clinic_id: clinicId, status: "ACTIVE" }).first();
+    const catalogService = await db("services").where({ clinic_id: clinicId, status: "ACTIVE" }).first();
+    const start = new Date(`${date}T10:00:00+02:00`);
+    const finance = new FinanceService(new KnexFinanceRepository(db), () => new Date(`${date}T12:00:00+02:00`));
+    const financeContext: AuthContext = {
+      ...context(),
+      permissions: [
+        ...context().permissions,
+        "patient_accounts.view",
+        "payments.view",
+        "payments.create",
+        "refunds.create",
+        "refunds.view",
+      ],
+    };
+
+    try {
+      await db("patients").insert({
+        id: patientId,
+        clinic_id: clinicId,
+        file_number: `SUP-RACE-${randomUUID().slice(0, 8)}`,
+        full_name: "Synthetic Supplier Refund Race",
+        phone: `010${String(Math.floor(Math.random() * 1_000_000_000)).padStart(9, "0")}`,
+        normalized_phone: `20${String(Math.floor(Math.random() * 1_000_000_000)).padStart(10, "0")}`,
+        status: "ACTIVE",
+        created_by: ownerId,
+        updated_by: ownerId,
+      });
+      await db("appointments").insert({
+        id: appointmentId,
+        clinic_id: clinicId,
+        branch_id: branchId,
+        patient_id: patientId,
+        doctor_id: doctor.id,
+        planned_start_at: start,
+        planned_end_at: new Date(start.getTime() + 30 * 60_000),
+        planned_duration_minutes: 30,
+        source: "RECEPTION",
+        purpose: "TREATMENT_SESSION",
+        journey_state: "COMPLETED",
+        idempotency_key: `supplier-refund-race-appointment-${patientId}`,
+        created_by: ownerId,
+      });
+      await db("visits").insert({
+        id: visitId,
+        clinic_id: clinicId,
+        branch_id: branchId,
+        appointment_id: appointmentId,
+        patient_id: patientId,
+        doctor_id: doctor.id,
+        status: "COMPLETED",
+        version: 1,
+        started_at: start,
+        ended_at: start,
+      });
+      await db("visit_service_lines").insert({
+        id: serviceLineId,
+        clinic_id: clinicId,
+        visit_id: visitId,
+        service_id: catalogService.id,
+        service_name_snapshot: "Synthetic Refund Source",
+        reference_price: "700.00",
+        actual_charge: "700.00",
+        tooth_numbers: [],
+        surfaces: [],
+      });
+      const [charge] = await db("charges").insert({
+        clinic_id: clinicId,
+        patient_id: patientId,
+        visit_id: visitId,
+        service_line_id: serviceLineId,
+        doctor_id: doctor.id,
+        service_id: catalogService.id,
+        service_name_snapshot: "Synthetic Refund Source",
+        amount: "700.00",
+        status: "ACTIVE",
+        source: "PERFORMED_SERVICE",
+        finalized_at: start,
+      }).returning("*");
+      const sourcePayment = await finance.postPayment(financeContext, {
+        patientId,
+        branchId,
+        amount: "700.00",
+        method: "CARD",
+        allocations: [{ chargeId: charge.id, amount: "700.00" }],
+        idempotencyKey: sourcePaymentKey,
+      });
+      const allocation = await db("payment_allocations").where({ payment_id: sourcePayment.id }).first();
+      const auditBefore = Number((await db("audit_logs")
+        .where({ clinic_id: clinicId })
+        .whereIn("action", ["SUPPLIER_PAYMENT_POSTED", "REFUND_POSTED"])
+        .count({ count: "*" })
+        .first())?.count ?? 0);
+
+      const results = await Promise.allSettled([
+        service.payment(context(), supplier.id, {
+          branchId,
+          amount: "700.00",
+          method: "CASH",
+          paymentDate: date,
+          externalReference: evidence("DRAWER-PATIENT-REFUND-RACE"),
+          idempotencyKey: supplierKey,
+          allocations: [],
+        }),
+        finance.createRefund(financeContext, {
+          paymentId: sourcePayment.id,
+          amount: "700.00",
+          method: "CASH",
+          reason: "Synthetic concurrent patient refund",
+          allocations: [{ paymentAllocationId: allocation.id, amount: "700.00" }],
+          idempotencyKey: refundKey,
+        }),
+      ]);
+
+      const outcomes = results.map((result) => result.status === "fulfilled"
+        ? "FULFILLED"
+        : `${result.reason?.statusCode ?? "UNKNOWN"}:${result.reason?.code ?? "UNKNOWN"}`);
+      expect(results.filter((result) => result.status === "fulfilled"), outcomes.join(", ")).toHaveLength(1);
+      expect(results.filter((result) => result.status === "rejected")).toEqual([
+        expect.objectContaining({ reason: expect.objectContaining({ statusCode: 409, code: "CASH_DRAWER_INSUFFICIENT_FUNDS" }) }),
+      ]);
+      const supplierRows = await db("supplier_payments").where({ idempotency_key: supplierKey });
+      const refundRows = await db("refunds").where({ idempotency_key: refundKey });
+      expect(supplierRows.length + refundRows.length).toBe(1);
+      expect(await db("finance_idempotency_commands").whereIn("idempotency_key", [supplierKey, refundKey])).toHaveLength(1);
+      expect(await db("refund_allocations").whereIn("refund_id", refundRows.map((row) => row.id))).toHaveLength(refundRows.length);
+      const auditAfter = Number((await db("audit_logs")
+        .where({ clinic_id: clinicId })
+        .whereIn("action", ["SUPPLIER_PAYMENT_POSTED", "REFUND_POSTED"])
+        .count({ count: "*" })
+        .first())?.count ?? 0);
+      expect(auditAfter - auditBefore).toBe(1);
+      expect((await journeyAt(date).dailySummary(context(), { branchId, date })).expectedPhysicalCash).toBe("300.00");
+      await expect(journeyAt(date).closeCashDay(context(), {
+        branchId,
+        date,
+        actualCountedCash: "300.00",
+      })).resolves.toMatchObject({ status: "CLOSED" });
+    } finally {
+      const refundIds = (await db("refunds").where({ patient_id: patientId }).select("id")).map((row) => row.id);
+      const paymentIds = (await db("payments").where({ patient_id: patientId }).select("id")).map((row) => row.id);
+      await db.transaction(async (cleanup) => {
+        // This suite is guarded to disposable *_test databases. Replica mode is scoped
+        // to this cleanup transaction so immutable production-ledger triggers remain tested.
+        await cleanup.raw("SET LOCAL session_replication_role = 'replica'");
+        if (refundIds.length) await cleanup("refund_allocations").whereIn("refund_id", refundIds).delete();
+        await cleanup("refunds").where({ patient_id: patientId }).delete();
+        if (paymentIds.length) await cleanup("payment_allocations").whereIn("payment_id", paymentIds).delete();
+        await cleanup("payments").where({ patient_id: patientId }).delete();
+        await cleanup("charges").where({ patient_id: patientId }).delete();
+        await cleanup("visit_service_lines").where({ id: serviceLineId }).delete();
+        await cleanup("visits").where({ id: visitId }).delete();
+        await cleanup("appointments").where({ id: appointmentId }).delete();
+        await cleanup("patient_registration_origins").where({ patient_id: patientId }).delete();
+        await cleanup("audit_logs").whereIn("entity_id", [patientId, ...paymentIds, ...refundIds]).delete();
+        await cleanup("patients").where({ id: patientId }).delete();
+      });
+    }
+  });
+
+  it("serializes supplier correction and refund without reusing a reversed payment", async () => {
+    const date = "2026-10-27";
+    await ensureCashDay(date, "1000.00");
+    const supplier = await createSupplier("مورد تزامن تصحيح ومرتجع");
+    const originalKey = randomUUID();
+    const correctionKey = randomUUID();
+    const refundKey = randomUUID();
+    commandKeys.push(originalKey, correctionKey, refundKey, `replacement:${correctionKey}`);
+    const original = await service.payment(context(), supplier.id, {
+      branchId,
+      amount: "400.00",
+      method: "CASH",
+      paymentDate: date,
+      externalReference: evidence("CORRECTION-ORIGINAL"),
+      idempotencyKey: originalKey,
+      allocations: [],
+    }) as { id: string };
+
+    const results = await Promise.allSettled([
+      service.correctPayment(context(), supplier.id, original.id, {
+        reason: "Synthetic correction race",
+        idempotencyKey: correctionKey,
+        replacement: {
+          branchId,
+          amount: "500.00",
+          method: "CASH",
+          paymentDate: date,
+          externalReference: evidence("CORRECTION-REPLACEMENT"),
+          allocations: [],
+        },
+      }),
+      service.refundPayment(secondOwnerContext(), supplier.id, original.id, {
+        amount: "100.00",
+        method: "CASH",
+        refundDate: date,
+        externalReference: evidence("CORRECTION-REFUND"),
+        idempotencyKey: refundKey,
+      }),
+    ]);
+
+    expect(results.filter((result) => result.status === "fulfilled")).toHaveLength(1);
+    expect(results.filter((result) => result.status === "rejected")).toHaveLength(1);
+    const summary = await journeyAt(date).dailySummary(context(), { branchId, date });
+    expect(["500.00", "700.00"]).toContain(summary.expectedPhysicalCash);
+    expect(moneyToCents(summary.expectedPhysicalCash)).toBeGreaterThanOrEqual(0n);
+  });
+
+  it("rejects a cash refund against a supplier payment after it was corrected", async () => {
+    const date = "2026-10-28";
+    await ensureCashDay(date, "1000.00");
+    const supplier = await createSupplier("مورد منع مرتجع بعد التصحيح");
+    const originalKey = randomUUID();
+    const correctionKey = randomUUID();
+    const refundKey = randomUUID();
+    commandKeys.push(originalKey, correctionKey, refundKey, `replacement:${correctionKey}`);
+    const original = await service.payment(context(), supplier.id, {
+      branchId,
+      amount: "400.00",
+      method: "CASH",
+      paymentDate: date,
+      externalReference: evidence("CORRECTED-REFUND-ORIGINAL"),
+      idempotencyKey: originalKey,
+      allocations: [],
+    }) as { id: string };
+    await service.correctPayment(context(), supplier.id, original.id, {
+      reason: "Synthetic correction before refund",
+      idempotencyKey: correctionKey,
+      replacement: {
+        branchId,
+        amount: "500.00",
+        method: "CASH",
+        paymentDate: date,
+        externalReference: evidence("CORRECTED-REFUND-REPLACEMENT"),
+        allocations: [],
+      },
+    });
+
+    await expect(service.refundPayment(context(), supplier.id, original.id, {
+      amount: "100.00",
+      method: "CASH",
+      refundDate: date,
+      externalReference: evidence("CORRECTED-REFUND-DENIED"),
+      idempotencyKey: refundKey,
+    })).rejects.toMatchObject({ statusCode: 404, code: "SUPPLIER_PAYMENT_NOT_FOUND" });
+    expect(await db("supplier_refunds").where({ idempotency_key: refundKey })).toHaveLength(0);
+    expect(await db("finance_idempotency_commands").where({ idempotency_key: refundKey })).toHaveLength(0);
+    expect((await journeyAt(date).dailySummary(context(), { branchId, date })).expectedPhysicalCash).toBe("500.00");
   });
 
   it("records a cash overpayment once and preserves the unallocated remainder", async () => {
@@ -1037,6 +1575,195 @@ describe.skipIf(!enabled)("Supplier finance PostgreSQL integration", () => {
       idempotencyKey: randomUUID(),
       allocations: [],
     })).rejects.toMatchObject({ statusCode: 400 });
+  });
+
+  it("uses one authoritative operationAt for Supplier CASH across Cairo midnight", async () => {
+    const beforeDate = "2026-10-13";
+    const afterDate = "2026-10-14";
+    await ensureCashDay(beforeDate, "1000.00");
+    await ensureCashDay(afterDate, "1000.00");
+    const supplier = await createSupplier("مورد توقيت عملية موحد");
+    const invoiceKey = randomUUID();
+    const beforeKey = randomUUID();
+    const afterKey = randomUUID();
+    commandKeys.push(invoiceKey, beforeKey, afterKey);
+    const invoice = await service.invoice(context(), supplier.id, {
+      branchId,
+      invoiceNumber: `MIDNIGHT-${randomUUID()}`,
+      invoiceDate: beforeDate,
+      amount: "100.00",
+      idempotencyKey: invoiceKey,
+    }) as { id: string };
+    const beforeInstants = [
+      new Date("2026-10-13T20:59:59.900Z"),
+      new Date("2026-10-13T21:00:00.100Z"),
+      new Date("2026-10-13T21:00:00.100Z"),
+    ];
+    const beforeService = new SupplierService(
+      new KnexSupplierRepository(db),
+      () => beforeInstants.shift() ?? new Date("2026-10-13T21:00:00.100Z"),
+    );
+    const api = express();
+    api.use(express.json());
+    api.use("/api/suppliers", createSupplierRouter({ authenticateRequest: async () => ({ context: context(), sessionId: randomUUID() }) }, beforeService));
+    api.use(notFoundMiddleware);
+    api.use(errorMiddleware);
+
+    const beforePayload = {
+      branchId,
+      amount: "100.00",
+      method: "CASH",
+      paymentDate: beforeDate,
+      externalReference: evidence("CAIRO-BEFORE-MIDNIGHT"),
+      idempotencyKey: beforeKey,
+      allocations: [{ invoiceId: invoice.id, amount: "100.00" }],
+    };
+    const beforeResponse = await request(api)
+      .post(`/api/suppliers/${supplier.id}/payments`)
+      .set("Authorization", "Bearer synthetic-owner")
+      .send(beforePayload)
+      .expect(201);
+    expect(beforeResponse.body.data).toMatchObject({ businessDate: beforeDate });
+    const replayResponse = await request(api)
+      .post(`/api/suppliers/${supplier.id}/payments`)
+      .set("Authorization", "Bearer synthetic-owner")
+      .send(beforePayload)
+      .expect(201);
+    expect(replayResponse.body.data.id).toBe(beforeResponse.body.data.id);
+    const beforePayment = await db("supplier_payments").where({ idempotency_key: beforeKey }).first();
+    expect(new Date(beforePayment.occurred_at).toISOString()).toBe("2026-10-13T20:59:59.900Z");
+    expect(calendarDate(beforePayment.business_date)).toBe(beforeDate);
+    expect(await db("supplier_payment_allocations").where({ supplier_payment_id: beforePayment.id })).toHaveLength(1);
+    expect(await db("supplier_payments").where({ idempotency_key: beforeKey })).toHaveLength(1);
+    const beforeCommands = await db("finance_idempotency_commands").where({ operation_type: "SUPPLIER_PAYMENT", idempotency_key: beforeKey });
+    expect(beforeCommands).toHaveLength(1);
+    const preparedPayment = await beforeService.prepareRecoveryCommand(context(), {
+      resourceType: "SUPPLIER",
+      resourceId: supplier.id,
+      operationType: "SUPPLIER_PAYMENT",
+      command: beforePayload,
+    });
+    expect(preparedPayment.commandFingerprint).toBe(beforeCommands[0].request_fingerprint);
+    const beforeAudit = await db("audit_logs").where({ action: "SUPPLIER_PAYMENT_POSTED", entity_id: beforePayment.id }).first();
+    expect(new Date(beforeAudit.created_at).toISOString()).toBe("2026-10-13T20:59:59.900Z");
+    expect((await journeyAt(beforeDate).dailySummary(context(), { branchId, date: beforeDate })).expectedPhysicalCash).toBe("900.00");
+    expect((await journeyAt(afterDate).dailySummary(context(), { branchId, date: afterDate })).expectedPhysicalCash).toBe("1000.00");
+    await expect(journeyAt(beforeDate).closeCashDay(context(), { branchId, date: beforeDate, actualCountedCash: "900.00" })).resolves.toMatchObject({ status: "CLOSED" });
+
+    const afterService = new SupplierService(
+      new KnexSupplierRepository(db),
+      () => new Date("2026-10-13T21:00:00.100Z"),
+    );
+    const afterPayment = await afterService.payment(context(), supplier.id, {
+      branchId,
+      amount: "100.00",
+      method: "CASH",
+      paymentDate: afterDate,
+      externalReference: evidence("CAIRO-AFTER-MIDNIGHT"),
+      idempotencyKey: afterKey,
+      allocations: [],
+    });
+    expect(afterPayment).toMatchObject({ businessDate: afterDate });
+    expect(new Date(afterPayment.occurredAt).toISOString()).toBe("2026-10-13T21:00:00.100Z");
+    expect((await journeyAt(afterDate).dailySummary(context(), { branchId, date: afterDate })).expectedPhysicalCash).toBe("900.00");
+    await expect(journeyAt(afterDate).closeCashDay(context(), { branchId, date: afterDate, actualCountedCash: "900.00" })).resolves.toMatchObject({ status: "CLOSED" });
+  });
+
+  it("keeps legacy payment, correction, refund, and recovery fingerprints stable across Cairo midnight", async () => {
+    const beforeDate = "2026-10-15";
+    const wrongSupplier = await createSupplier("مورد بصمة تصحيح قديمة");
+    const targetSupplier = await createSupplier("مورد بصمة تصحيح بديل");
+    const refundSupplier = await createSupplier("مورد بصمة مرتجع قديمة");
+    const beforeService = new SupplierService(
+      new KnexSupplierRepository(db),
+      () => new Date("2026-10-15T20:59:59.900Z"),
+    );
+    const afterService = new SupplierService(
+      new KnexSupplierRepository(db),
+      () => new Date("2026-10-15T21:00:00.100Z"),
+    );
+    const originalKey = randomUUID();
+    const correctionKey = randomUUID();
+    const refundSourceKey = randomUUID();
+    const refundKey = randomUUID();
+    commandKeys.push(originalKey, correctionKey, refundSourceKey, refundKey);
+    const original = await beforeService.payment(context(), wrongSupplier.id, {
+      branchId,
+      amount: "125.00",
+      method: "BANK_TRANSFER",
+      paymentDate: beforeDate,
+      externalReference: evidence("LEGACY-CORRECTION-SOURCE"),
+      idempotencyKey: originalKey,
+      allocations: [],
+    }) as { id: string };
+    const correctionInput = {
+      reason: "Synthetic legacy fingerprint correction",
+      idempotencyKey: correctionKey,
+      replacement: {
+        supplierId: targetSupplier.id,
+        branchId,
+        amount: "125.00",
+        method: "BANK_TRANSFER",
+        paymentDate: beforeDate,
+        externalReference: evidence("LEGACY-CORRECTION-REPLACEMENT"),
+        allocations: [],
+      },
+    };
+    const corrected = await beforeService.correctPayment(context(), wrongSupplier.id, original.id, correctionInput);
+    expect((await afterService.correctPayment(context(), wrongSupplier.id, original.id, correctionInput)).id).toBe(corrected.id);
+    const correctionAudits = await db("audit_logs")
+      .whereIn("action", ["SUPPLIER_PAYMENT_POSTED", "SUPPLIER_PAYMENT_REVERSED"])
+      .whereIn("entity_id", [corrected.id, original.id]);
+    expect(correctionAudits).toHaveLength(3);
+    expect(correctionAudits.map((row) => new Date(row.created_at).toISOString())).toEqual([
+      "2026-10-15T20:59:59.900Z",
+      "2026-10-15T20:59:59.900Z",
+      "2026-10-15T20:59:59.900Z",
+    ]);
+    const correctionCommand = await db("finance_idempotency_commands")
+      .where({ clinic_id: clinicId, operation_type: "SUPPLIER_PAYMENT_CORRECTION", idempotency_key: correctionKey })
+      .first();
+    const preparedCorrection = await afterService.prepareRecoveryCommand(context(), {
+      resourceType: "SUPPLIER",
+      resourceId: wrongSupplier.id,
+      operationType: "SUPPLIER_PAYMENT_CORRECTION",
+      context: { paymentId: original.id },
+      command: correctionInput,
+    });
+    expect(preparedCorrection.commandFingerprint).toBe(correctionCommand.request_fingerprint);
+
+    const refundSource = await beforeService.payment(context(), refundSupplier.id, {
+      branchId,
+      amount: "80.00",
+      method: "BANK_TRANSFER",
+      paymentDate: beforeDate,
+      externalReference: evidence("LEGACY-REFUND-SOURCE"),
+      idempotencyKey: refundSourceKey,
+      allocations: [],
+    }) as { id: string };
+    const refundInput = {
+      amount: "80.00",
+      method: "BANK_TRANSFER",
+      refundDate: beforeDate,
+      externalReference: evidence("LEGACY-REFUND"),
+      idempotencyKey: refundKey,
+    };
+    const refund = await beforeService.refundPayment(context(), refundSupplier.id, refundSource.id, refundInput);
+    expect((await afterService.refundPayment(context(), refundSupplier.id, refundSource.id, refundInput)).id).toBe(refund.id);
+    expect(new Date(refund.occurredAt).toISOString()).toBe("2026-10-15T20:59:59.900Z");
+    const refundAudit = await db("audit_logs").where({ action: "SUPPLIER_REFUND_POSTED", entity_id: refund.id }).first();
+    expect(new Date(refundAudit.created_at).toISOString()).toBe("2026-10-15T20:59:59.900Z");
+    const refundCommand = await db("finance_idempotency_commands")
+      .where({ clinic_id: clinicId, operation_type: "SUPPLIER_REFUND", idempotency_key: refundKey })
+      .first();
+    const preparedRefund = await afterService.prepareRecoveryCommand(context(), {
+      resourceType: "SUPPLIER",
+      resourceId: refundSupplier.id,
+      operationType: "SUPPLIER_REFUND",
+      context: { paymentId: refundSource.id },
+      command: refundInput,
+    });
+    expect(preparedRefund.commandFingerprint).toBe(refundCommand.request_fingerprint);
   });
 
   it("enforces Owner-only HTTP mutations, branch scope, and read-only outcome recovery", async () => {

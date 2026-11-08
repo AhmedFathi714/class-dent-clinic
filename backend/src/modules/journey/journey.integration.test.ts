@@ -33,6 +33,8 @@ describe.skipIf(!enabled)("Patient Journey V1 PostgreSQL integration", () => {
   let patientId = "";
   let clinicId = ""; let branchId = ""; let ownerId = ""; let receptionUserId = ""; let callCenterUserId = ""; let callCenterEmployeeId = ""; let doctorUserId = ""; let doctorId = ""; let serviceId = ""; let expenseCategoryId = "";
   let appointment: any; let visit: any;
+  const journeySupplierIds: string[] = [];
+  const journeySupplierCommandKeys: string[] = [];
   const now = new Date("2026-10-12T10:00:00.000Z");
   let journey: JourneyService;
   let finance: FinanceService;
@@ -343,6 +345,33 @@ describe.skipIf(!enabled)("Patient Journey V1 PostgreSQL integration", () => {
   });
 
   afterAll(async () => {
+    for (const supplierId of journeySupplierIds) {
+      const invoiceIds = (await db("supplier_invoices").where({ supplier_id: supplierId }).select("id")).map((row) => row.id);
+      const paymentIds = (await db("supplier_payments").where({ supplier_id: supplierId }).select("id")).map((row) => row.id);
+      const allocationIds = (await db("supplier_payment_allocations").where({ supplier_id: supplierId }).select("id")).map((row) => row.id);
+      const refundIds = (await db("supplier_refunds").where({ supplier_id: supplierId }).select("id")).map((row) => row.id);
+      const paymentReversalIds = (await db("supplier_payment_reversals").where({ supplier_id: supplierId }).select("id")).map((row) => row.id);
+      const allocationReversalIds = (await db("supplier_payment_allocation_reversals").where({ supplier_id: supplierId }).select("id")).map((row) => row.id);
+      await db("supplier_payment_evidence_claims").where({ supplier_id: supplierId }).delete();
+      await db("supplier_refunds").where({ supplier_id: supplierId }).delete();
+      await db("supplier_payment_allocation_reversals").where({ supplier_id: supplierId }).delete();
+      await db("supplier_payment_allocations").where({ supplier_id: supplierId }).delete();
+      await db("supplier_payment_reversals").where({ supplier_id: supplierId }).delete();
+      await db("supplier_payments").where({ supplier_id: supplierId }).delete();
+      await db("supplier_invoices").where({ supplier_id: supplierId }).delete();
+      await db("audit_logs").whereIn("entity_id", [
+        supplierId,
+        ...invoiceIds,
+        ...paymentIds,
+        ...allocationIds,
+        ...refundIds,
+        ...paymentReversalIds,
+        ...allocationReversalIds,
+      ]).delete();
+      await db("suppliers").where({ id: supplierId }).delete();
+    }
+    if (journeySupplierCommandKeys.length)
+      await db("finance_idempotency_commands").whereIn("idempotency_key", journeySupplierCommandKeys).delete();
     await db.destroy();
   });
 
@@ -1530,6 +1559,316 @@ describe.skipIf(!enabled)("Patient Journey V1 PostgreSQL integration", () => {
     expect(JSON.stringify(await journey.getVisit(ctx(receptionUserId, ["visits.view"], ["RECEPTION"]), orthodonticAppointment.id))).not.toContain("Changed arch wire");
   });
 
+  it("keeps orthodontic diagnostics clinical-only from request through reviewed proposal", async () => {
+    const patient = (await patientService.create(
+      ctx(ownerId, ownerPermissions, ["OWNER"]),
+      { fullName: "Diagnostic Workflow Synthetic", phone: "01077000997" },
+    )).patient;
+    const [exam] = await db("appointments").insert({
+      clinic_id: clinicId,
+      branch_id: branchId,
+      patient_id: patient.id,
+      doctor_id: doctorId,
+      planned_start_at: "2026-11-07T14:00:00.000Z",
+      planned_end_at: "2026-11-07T14:30:00.000Z",
+      planned_duration_minutes: 30,
+      source: "RECEPTION",
+      purpose: "ORTHODONTIC_EXAM",
+      journey_state: "WAITING",
+      idempotency_key: randomUUID(),
+      created_by: receptionUserId,
+    }).returning("*");
+    const doctor = ctx(doctorUserId, [...doctorPermissions, "patient_documents.list", "patient_documents.upload_clinical", "patient_documents.download_clinical"], ["DOCTOR"]);
+    const orthodonticCase: any = await journey.createOrthodonticCase(doctor, exam.id, {
+      diagnosisSummary: "Possible orthodontic case requiring records",
+      clinicalStage: "ASSESSMENT",
+    });
+    await expect(journey.transitionOrthodonticCase(doctor, exam.id, {
+      expectedCaseVersion: orthodonticCase.version,
+      clinicalProgressStatus: "ACTIVE_TREATMENT",
+      reason: "Must not start before a current proposal exists",
+    })).rejects.toMatchObject({ code: "ORTHODONTIC_PROPOSAL_REQUIRED" });
+
+    const diagnostic: any = await journey.requestOrthodonticDiagnostic(doctor, exam.id, {
+      expectedCaseVersion: orthodonticCase.version,
+      requestedStudy: "Panoramic radiograph",
+      clinicalReason: "Assess impacted teeth and supporting structures",
+    });
+    expect(diagnostic).toMatchObject({ status: "REQUESTED", caseVersion: orthodonticCase.version + 1 });
+    await expect(journey.requestOrthodonticDiagnostic(doctor, exam.id, {
+      expectedCaseVersion: orthodonticCase.version,
+      requestedStudy: "Stale duplicate request",
+      clinicalReason: "Must not persist",
+    })).rejects.toMatchObject({ code: "ORTHODONTIC_CASE_VERSION_CONFLICT" });
+
+    const [attachment] = await db("patient_attachments").insert({
+      clinic_id: clinicId,
+      branch_id: branchId,
+      patient_id: patient.id,
+      orthodontic_case_id: orthodonticCase.id,
+      category: "RADIOGRAPH",
+      title: "Synthetic panoramic result",
+      original_filename: "synthetic-panorama.png",
+      detected_mime_type: "image/png",
+      byte_size: 64,
+      sha256_checksum: "a".repeat(64),
+      storage_key: `synthetic/${randomUUID()}`,
+      availability_status: "AVAILABLE",
+      malware_scan_status: "NOT_CONFIGURED",
+      idempotency_key: randomUUID(),
+      uploaded_by: doctorUserId,
+      available_at: now,
+    }).returning("*");
+    const [otherPatient] = await db("patients").insert({ clinic_id: clinicId, full_name: "Other Diagnostic Synthetic", phone: "01077000998", normalized_phone: "01077000998", created_by: ownerId }).returning("*");
+    const [otherAttachment] = await db("patient_attachments").insert({
+      clinic_id: clinicId,
+      branch_id: branchId,
+      patient_id: otherPatient.id,
+      category: "RADIOGRAPH",
+      title: "Other patient radiograph",
+      original_filename: "other.png",
+      detected_mime_type: "image/png",
+      byte_size: 64,
+      sha256_checksum: "b".repeat(64),
+      storage_key: `synthetic/${randomUUID()}`,
+      availability_status: "AVAILABLE",
+      malware_scan_status: "NOT_CONFIGURED",
+      idempotency_key: randomUUID(),
+      uploaded_by: doctorUserId,
+      available_at: now,
+    }).returning("*");
+    const otherBranchId = randomUUID();
+    await db("branches").insert({ id: otherBranchId, clinic_id: clinicId, name: "Other Diagnostic Branch", code: `DIAG-${otherBranchId.slice(0, 6)}` });
+    const [crossBranchAttachment] = await db("patient_attachments").insert({
+      clinic_id: clinicId,
+      branch_id: otherBranchId,
+      patient_id: patient.id,
+      orthodontic_case_id: orthodonticCase.id,
+      category: "RADIOGRAPH",
+      title: "Cross-branch radiograph",
+      original_filename: "cross-branch.png",
+      detected_mime_type: "image/png",
+      byte_size: 64,
+      sha256_checksum: "c".repeat(64),
+      storage_key: `synthetic/${randomUUID()}`,
+      availability_status: "AVAILABLE",
+      malware_scan_status: "NOT_CONFIGURED",
+      idempotency_key: randomUUID(),
+      uploaded_by: doctorUserId,
+      available_at: now,
+    }).returning("*");
+
+    await expect(journey.linkOrthodonticDiagnosticResult(doctor, exam.id, diagnostic.id, {
+      expectedCaseVersion: diagnostic.caseVersion,
+      attachmentId: otherAttachment.id,
+    })).rejects.toMatchObject({ code: "ORTHODONTIC_DIAGNOSTIC_ATTACHMENT_NOT_FOUND" });
+    expect(await db("orthodontic_diagnostic_results").where({ request_id: diagnostic.id })).toHaveLength(0);
+    await expect(journey.linkOrthodonticDiagnosticResult(doctor, exam.id, diagnostic.id, {
+      expectedCaseVersion: diagnostic.caseVersion,
+      attachmentId: crossBranchAttachment.id,
+    })).rejects.toMatchObject({ code: "ORTHODONTIC_DIAGNOSTIC_ATTACHMENT_NOT_FOUND" });
+    expect(await db("orthodontic_diagnostic_results").where({ request_id: diagnostic.id })).toHaveLength(0);
+
+    const linked: any = await journey.linkOrthodonticDiagnosticResult(doctor, exam.id, diagnostic.id, {
+      expectedCaseVersion: diagnostic.caseVersion,
+      attachmentId: attachment.id,
+    });
+    const reviewQuarantine = await db.transaction();
+    await reviewQuarantine("patient_attachments").where({ id: attachment.id }).forUpdate().first();
+    await reviewQuarantine("patient_attachments").where({ id: attachment.id }).update({ availability_status: "QUARANTINED", quarantined_by: doctorUserId, quarantined_at: now, quarantine_reason: "Synthetic fail-closed verification" });
+    let concurrentReviewSettled = false;
+    const concurrentReview = journey.reviewOrthodonticDiagnostic(doctor, exam.id, diagnostic.id, {
+      expectedCaseVersion: linked.caseVersion,
+      findings: "Must not use a quarantined result",
+    });
+    void concurrentReview.then(() => { concurrentReviewSettled = true; }, () => { concurrentReviewSettled = true; });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(concurrentReviewSettled).toBe(false);
+    await reviewQuarantine.commit();
+    await expect(concurrentReview).rejects.toMatchObject({ code: "ORTHODONTIC_DIAGNOSTIC_RESULT_REQUIRED" });
+    const [replacement] = await db("patient_attachments").insert({
+      clinic_id: clinicId,
+      branch_id: branchId,
+      patient_id: patient.id,
+      orthodontic_case_id: orthodonticCase.id,
+      category: "DIAGNOSTIC_IMAGE",
+      title: "Synthetic replacement diagnostic result",
+      original_filename: "synthetic-replacement.png",
+      detected_mime_type: "image/png",
+      byte_size: 64,
+      sha256_checksum: "d".repeat(64),
+      storage_key: `synthetic/${randomUUID()}`,
+      availability_status: "AVAILABLE",
+      malware_scan_status: "NOT_CONFIGURED",
+      idempotency_key: randomUUID(),
+      uploaded_by: doctorUserId,
+      available_at: now,
+    }).returning("*");
+    const replacementLinked: any = await journey.linkOrthodonticDiagnosticResult(doctor, exam.id, diagnostic.id, {
+      expectedCaseVersion: linked.caseVersion,
+      attachmentId: replacement.id,
+    });
+    const [additionalEvidence] = await db("patient_attachments").insert({
+      clinic_id: clinicId,
+      branch_id: branchId,
+      patient_id: patient.id,
+      orthodontic_case_id: orthodonticCase.id,
+      category: "RADIOGRAPH",
+      title: "Synthetic supplemental diagnostic result",
+      original_filename: "synthetic-supplemental.png",
+      detected_mime_type: "image/png",
+      byte_size: 64,
+      sha256_checksum: "f".repeat(64),
+      storage_key: `synthetic/${randomUUID()}`,
+      availability_status: "AVAILABLE",
+      malware_scan_status: "NOT_CONFIGURED",
+      idempotency_key: randomUUID(),
+      uploaded_by: doctorUserId,
+      available_at: now,
+    }).returning("*");
+    const additionalLinked: any = await journey.linkOrthodonticDiagnosticResult(doctor, exam.id, diagnostic.id, {
+      expectedCaseVersion: replacementLinked.caseVersion,
+      attachmentId: additionalEvidence.id,
+    });
+    await expect(journey.proposeOrthodonticTreatment(doctor, exam.id, {
+      expectedCaseVersion: additionalLinked.caseVersion,
+      proposedTreatment: "Fixed appliance treatment",
+      expectedDurationMonths: 18,
+      followUpIntervalDays: 28,
+      followUpDurationMinutes: 15,
+    })).rejects.toMatchObject({ code: "ORTHODONTIC_DIAGNOSTICS_REVIEW_REQUIRED" });
+
+    const reviewed: any = await journey.reviewOrthodonticDiagnostic(doctor, exam.id, diagnostic.id, {
+      expectedCaseVersion: additionalLinked.caseVersion,
+      findings: "Diagnostic records support a fixed appliance treatment proposal.",
+    });
+    expect(reviewed.reviewValid).toBe(true);
+    const proposal: any = await journey.proposeOrthodonticTreatment(doctor, exam.id, {
+      expectedCaseVersion: reviewed.caseVersion,
+      proposedTreatment: "Fixed appliance treatment with staged clinical reviews",
+      expectedDurationMonths: 18,
+      followUpIntervalDays: 28,
+      followUpDurationMinutes: 15,
+    });
+    expect(proposal).toMatchObject({ version: 1, status: "CURRENT", caseVersion: reviewed.caseVersion + 1 });
+
+    await db("patient_attachments").where({ id: replacement.id }).update({
+      availability_status: "QUARANTINED",
+      quarantined_by: doctorUserId,
+      quarantined_at: now,
+      quarantine_reason: "Synthetic one-of-many evidence verification",
+    });
+    const oneEvidenceRemaining: any = await journey.orthodonticWorkspace(doctor, exam.id, {});
+    expect(oneEvidenceRemaining).toMatchObject({ workflowStage: "TREATMENT_PROPOSED", diagnostics: [{ id: diagnostic.id, reviewValid: true }] });
+
+    const proposalQuarantine = await db.transaction();
+    await proposalQuarantine("patient_attachments").whereIn("id", [replacement.id, additionalEvidence.id]).forUpdate();
+    await proposalQuarantine("patient_attachments").whereIn("id", [replacement.id, additionalEvidence.id]).update({
+      availability_status: "QUARANTINED",
+      quarantined_by: doctorUserId,
+      quarantined_at: now,
+      quarantine_reason: "Synthetic post-review fail-closed verification",
+    });
+    let concurrentProposalSettled = false;
+    const concurrentProposal = journey.proposeOrthodonticTreatment(doctor, exam.id, {
+      expectedCaseVersion: proposal.caseVersion,
+      proposedTreatment: "Must not supersede a proposal without available supporting evidence",
+      expectedDurationMonths: 18,
+      followUpIntervalDays: 28,
+      followUpDurationMinutes: 15,
+    });
+    void concurrentProposal.then(() => { concurrentProposalSettled = true; }, () => { concurrentProposalSettled = true; });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(concurrentProposalSettled).toBe(false);
+    await proposalQuarantine.commit();
+    await expect(concurrentProposal).rejects.toMatchObject({ code: "ORTHODONTIC_DIAGNOSTICS_REVIEW_REQUIRED" });
+
+    const [postReviewReplacement] = await db("patient_attachments").insert({
+      clinic_id: clinicId,
+      branch_id: branchId,
+      patient_id: patient.id,
+      orthodontic_case_id: orthodonticCase.id,
+      category: "RADIOGRAPH",
+      title: "Synthetic post-review replacement",
+      original_filename: "synthetic-post-review-replacement.png",
+      detected_mime_type: "image/png",
+      byte_size: 64,
+      sha256_checksum: "e".repeat(64),
+      storage_key: `synthetic/${randomUUID()}`,
+      availability_status: "AVAILABLE",
+      malware_scan_status: "NOT_CONFIGURED",
+      idempotency_key: randomUUID(),
+      uploaded_by: doctorUserId,
+      available_at: now,
+    }).returning("*");
+    const postReviewLinked: any = await journey.linkOrthodonticDiagnosticResult(doctor, exam.id, diagnostic.id, {
+      expectedCaseVersion: proposal.caseVersion,
+      attachmentId: postReviewReplacement.id,
+    });
+    await expect(journey.proposeOrthodonticTreatment(doctor, exam.id, {
+      expectedCaseVersion: postReviewLinked.caseVersion,
+      proposedTreatment: "Must still require an explicit re-review",
+      expectedDurationMonths: 18,
+      followUpIntervalDays: 28,
+      followUpDurationMinutes: 15,
+    })).rejects.toMatchObject({ code: "ORTHODONTIC_DIAGNOSTICS_REVIEW_REQUIRED" });
+    const reReviewed: any = await journey.reviewOrthodonticDiagnostic(doctor, exam.id, diagnostic.id, {
+      expectedCaseVersion: postReviewLinked.caseVersion,
+      findings: "Replacement evidence reviewed after quarantine.",
+    });
+    expect(reReviewed.reviewValid).toBe(true);
+    const revisedProposal: any = await journey.proposeOrthodonticTreatment(doctor, exam.id, {
+      expectedCaseVersion: reReviewed.caseVersion,
+      proposedTreatment: "Revised proposal after explicit replacement review",
+      expectedDurationMonths: 20,
+      followUpIntervalDays: 28,
+      followUpDurationMinutes: 15,
+    });
+    expect(revisedProposal).toMatchObject({ version: 2, status: "CURRENT" });
+    expect(await db("orthodontic_diagnostic_reviews").where({ request_id: diagnostic.id }).orderBy("reviewed_at")).toMatchObject([
+      { findings: "Diagnostic records support a fixed appliance treatment proposal." },
+      { findings: "Replacement evidence reviewed after quarantine." },
+    ]);
+
+    const beforeClinicalTransition = {
+      charges: await db("charges").where({ patient_id: patient.id }).count<{ count: string }>("* as count").first(),
+      obligations: await db("orthodontic_agreement_obligations").where({ patient_id: patient.id }).count<{ count: string }>("* as count").first(),
+    };
+    const activeTreatment: any = await journey.transitionOrthodonticCase(doctor, exam.id, {
+      expectedCaseVersion: revisedProposal.caseVersion,
+      clinicalProgressStatus: "ACTIVE_TREATMENT",
+      reason: "Diagnostic review and proposal are clinically complete",
+    });
+    expect(activeTreatment).toMatchObject({ clinicalProgressStatus: "ACTIVE_TREATMENT", version: revisedProposal.caseVersion + 1 });
+    const completedTreatment: any = await journey.transitionOrthodonticCase(doctor, exam.id, {
+      expectedCaseVersion: activeTreatment.version,
+      clinicalProgressStatus: "COMPLETED",
+      reason: "Synthetic treatment course completed clinically",
+    });
+    expect(completedTreatment).toMatchObject({ clinicalProgressStatus: "COMPLETED", status: "COMPLETED", version: activeTreatment.version + 1 });
+    expect(await db("charges").where({ patient_id: patient.id }).count<{ count: string }>("* as count").first()).toEqual(beforeClinicalTransition.charges);
+    expect(await db("orthodontic_agreement_obligations").where({ patient_id: patient.id }).count<{ count: string }>("* as count").first()).toEqual(beforeClinicalTransition.obligations);
+    expect(await db("audit_logs").where({ clinic_id: clinicId, entity_id: orthodonticCase.id, action: "ORTHODONTIC_CASE_PROGRESS_CHANGED" }).count<{ count: string }>("* as count").first()).toMatchObject({ count: "2" });
+
+    const workspace: any = await journey.orthodonticWorkspace(doctor, exam.id, {});
+    expect(workspace).toMatchObject({
+      workflowStage: "TREATMENT_PROPOSED",
+      orthodonticCase: { id: orthodonticCase.id, version: completedTreatment.version, clinicalProgressStatus: "COMPLETED", status: "COMPLETED" },
+      diagnostics: [{ id: diagnostic.id, status: "REVIEWED", reviewedFindings: "Replacement evidence reviewed after quarantine." }],
+      currentProposal: { proposedTreatment: "Revised proposal after explicit replacement review", expectedDurationMonths: 20, followUpIntervalDays: 28, followUpDurationMinutes: 15 },
+    });
+    const serialized = JSON.stringify(workspace);
+    for (const forbidden of ["phone", "agreedTotal", "downPayment", "installment", "balance", "referencePrice", "actualCharge"]) expect(serialized).not.toContain(forbidden);
+    expect(await db("charges").where({ patient_id: patient.id })).toHaveLength(0);
+    expect(await db("orthodontic_financial_agreements").where({ patient_id: patient.id })).toHaveLength(0);
+    expect(await db("orthodontic_diagnostic_requests").where({ case_id: orthodonticCase.id })).toHaveLength(1);
+    expect(await db("orthodontic_case_proposals").where({ case_id: orthodonticCase.id })).toHaveLength(2);
+    expect(await db("audit_logs").whereIn("action", ["ORTHODONTIC_DIAGNOSTIC_REQUESTED", "ORTHODONTIC_DIAGNOSTIC_RESULT_LINKED", "ORTHODONTIC_DIAGNOSTIC_REVIEWED", "ORTHODONTIC_TREATMENT_PROPOSED"]).andWhere({ clinic_id: clinicId })).toHaveLength(9);
+    const requestAudit = await db("audit_logs").where({ clinic_id: clinicId, action: "ORTHODONTIC_DIAGNOSTIC_REQUESTED", entity_id: diagnostic.id }).first();
+    expect(JSON.stringify(requestAudit.metadata)).not.toContain("Panoramic radiograph");
+    expect(JSON.stringify(requestAudit.metadata)).not.toContain("Assess impacted teeth");
+  });
+
   it("opens the orthodontic file from the initial orthodontic examination without recognizing attendance billing", async () => {
     const created = await patientService.create(
       ctx(receptionUserId, ownerPermissions, ["RECEPTION"]),
@@ -1590,6 +1929,24 @@ describe.skipIf(!enabled)("Patient Journey V1 PostgreSQL integration", () => {
         .count<{ count: string }>("* as count")
         .first(),
     ).toMatchObject({ count: "0" });
+  });
+
+  it("keeps the clinical case progress aligned with booked and missed orthodontic follow-ups without financial writes", async () => {
+    const patient = (await patientService.create(ctx(ownerId, ownerPermissions, ["OWNER"]), { fullName: "Ortho Progress Synthetic", phone: "01077000998" })).patient;
+    const [orthodonticCase] = await db("orthodontic_cases").insert({ clinic_id: clinicId, patient_id: patient.id, origin_branch_id: branchId, responsible_doctor_id: doctorId, diagnosis_summary: "Synthetic progress case", status: "ACTIVE", clinical_progress_status: "ACTIVE_TREATMENT", created_by: doctorUserId }).returning("*");
+    const [sourceAppointment, linkedAppointment] = await db("appointments").insert([
+      { clinic_id: clinicId, branch_id: branchId, patient_id: patient.id, doctor_id: doctorId, planned_start_at: "2026-11-20T14:00:00.000Z", planned_end_at: "2026-11-20T14:15:00.000Z", planned_duration_minutes: 15, purpose: "ORTHODONTIC_FOLLOW_UP", source: "RECEPTION", created_by: receptionUserId, idempotency_key: randomUUID() },
+      { clinic_id: clinicId, branch_id: branchId, patient_id: patient.id, doctor_id: doctorId, planned_start_at: "2026-12-18T14:00:00.000Z", planned_end_at: "2026-12-18T14:15:00.000Z", planned_duration_minutes: 15, purpose: "ORTHODONTIC_FOLLOW_UP", source: "CALL_CENTER", created_by: callCenterUserId, idempotency_key: randomUUID() },
+    ]).returning("*");
+    const [task] = await db("follow_up_tasks").insert({ clinic_id: clinicId, branch_id: branchId, patient_id: patient.id, source_appointment_id: sourceAppointment.id, orthodontic_case_id: orthodonticCase.id, preferred_doctor_id: doctorId, assigned_employee_id: callCenterEmployeeId, specialization: "ORTHODONTICS", booking_purpose: "ORTHODONTIC_FOLLOW_UP", request_source: "DOCTOR_RECOMMENDATION", suggested_duration_minutes: 15, due_date: "2026-12-18", reason: "Synthetic orthodontic follow-up", created_by: doctorUserId }).returning("*");
+    const repository = new KnexJourneyRepository(db);
+    await repository.completeFollowUp(clinicId, task.id, callCenterUserId, linkedAppointment.id, now);
+    expect(await db("orthodontic_cases").where({ id: orthodonticCase.id }).first()).toMatchObject({ clinical_progress_status: "FOLLOW_UP_SCHEDULED", status: "ACTIVE" });
+    await repository.reopenFollowUp(clinicId, task.id, callCenterUserId, "NO_SHOW");
+    expect(await db("orthodontic_cases").where({ id: orthodonticCase.id }).first()).toMatchObject({ clinical_progress_status: "FOLLOW_UP_MISSED", status: "ACTIVE" });
+    expect(await db("charges").where({ patient_id: patient.id })).toHaveLength(0);
+    expect(await db("orthodontic_agreement_obligations").where({ patient_id: patient.id })).toHaveLength(0);
+    expect(await db("audit_logs").where({ clinic_id: clinicId, entity_id: orthodonticCase.id, action: "ORTHODONTIC_CASE_PROGRESS_CHANGED" })).toHaveLength(2);
   });
 
   it("creates one Follow-up Task and records attributed contact attempts", async () => {
@@ -1880,6 +2237,13 @@ describe.skipIf(!enabled)("Patient Journey V1 PostgreSQL integration", () => {
     const supplierService = new SupplierService(new KnexSupplierRepository(db), () => new Date(now));
     const supplierContext = ctx(ownerId, [...ownerPermissions, "suppliers.manage", "suppliers.view", "supplier_invoices.create", "supplier_payments.create"], ["OWNER"]);
     const supplier = await supplierService.create(supplierContext, { name: `Synthetic cash supplier ${patientId}` }) as { id: string };
+    journeySupplierIds.push(supplier.id);
+    journeySupplierCommandKeys.push(
+      `supplier-invoice-${patientId}`,
+      `supplier-cash-${patientId}`,
+      `supplier-bank-${patientId}`,
+      `supplier-refund-${patientId}`,
+    );
     const supplierInvoice = await supplierService.invoice(supplierContext, supplier.id, {
       branchId,
       invoiceNumber: `CASH-${patientId}`,
@@ -1951,6 +2315,7 @@ describe.skipIf(!enabled)("Patient Journey V1 PostgreSQL integration", () => {
     await journey.postExpense(ctx(ownerId,ownerPermissions),{branchId,categoryId:expenseCategoryId,amount:"1.00",method:"CASH",paidTo:"Fixture supplier",description:"After audited reopen",idempotencyKey:`reopen-${patientId}`});
     const expectedAfterReopen = (await journey.dailySummary(ctx(ownerId, ownerPermissions), { branchId, date: "2026-10-12" })).expectedPhysicalCash;
     const supplierRaceKey = `supplier-close-race-${patientId}`;
+    journeySupplierCommandKeys.push(supplierRaceKey);
     const [supplierCloseResult, supplierPaymentResult] = await Promise.allSettled([
       journey.closeCashDay(ctx(ownerId, ownerPermissions), { branchId, date: "2026-10-12", actualCountedCash: expectedAfterReopen }),
       supplierService.payment(supplierContext, supplier.id, {
@@ -2008,5 +2373,46 @@ describe.skipIf(!enabled)("Patient Journey V1 PostgreSQL integration", () => {
     await expect(nextDay.reopenCashDay(reception, { branchId, date: "2026-10-13", reason: "Not allowed" })).rejects.toMatchObject({ statusCode: 403 });
     await expect(nextDay.reopenCashDay(ctx(ownerId, ownerPermissions, ["OWNER"]), { branchId, date: "2026-10-13" })).rejects.toMatchObject({ code: "JOURNEY_INVALID_INPUT" });
     await nextDay.reopenCashDay(ctx(ownerId, ownerPermissions, ["OWNER"]), { branchId, date: "2026-10-13", reason: "Audited fixture correction" });
+  });
+
+  it("keeps a queued cash expense on the single Cairo business date that was locked", async () => {
+    const midnightBranchId = randomUUID();
+    await db("branches").insert({
+      id: midnightBranchId,
+      clinic_id: clinicId,
+      name: "Synthetic Midnight Expense Branch",
+      code: `MID_EXP_${randomUUID().slice(0, 8)}`,
+      is_active: true,
+    });
+    await db("cash_days").insert([
+      { clinic_id: clinicId, branch_id: midnightBranchId, business_date: "2026-10-13", opening_cash: "200.00", status: "OPEN", version: 1, opened_by: ownerId, opened_at: new Date("2026-10-13T20:59:59.900Z") },
+      { clinic_id: clinicId, branch_id: midnightBranchId, business_date: "2026-10-14", opening_cash: "200.00", status: "OPEN", version: 1, opened_by: ownerId, opened_at: new Date("2026-10-13T21:00:00.100Z") },
+    ]);
+    const instants = [
+      new Date("2026-10-13T20:59:59.900Z"),
+      new Date("2026-10-13T21:00:00.100Z"),
+    ];
+    const midnightJourney = new JourneyService(
+      new KnexJourneyRepository(db),
+      new ScheduleService(new KnexScheduleRepository(db)),
+      () => instants.shift() ?? new Date("2026-10-13T21:00:00.100Z"),
+    );
+    const midnightContext = {
+      ...ctx(ownerId, ownerPermissions, ["OWNER"]),
+      branches: [{ id: midnightBranchId, name: "Synthetic Midnight Expense Branch" }],
+    };
+
+    const expense = await midnightJourney.postExpense(midnightContext, {
+      branchId: midnightBranchId,
+      categoryId: expenseCategoryId,
+      amount: "100.00",
+      method: "CASH",
+      paidTo: "Synthetic midnight supplier",
+      idempotencyKey: `midnight-expense-${randomUUID()}`,
+    });
+
+    expect(new Date(expense.occurred_at).toISOString()).toBe("2026-10-13T20:59:59.900Z");
+    expect((await midnightJourney.dailySummary(midnightContext, { branchId: midnightBranchId, date: "2026-10-13" })).expectedPhysicalCash).toBe("100.00");
+    expect((await midnightJourney.dailySummary(midnightContext, { branchId: midnightBranchId, date: "2026-10-14" })).expectedPhysicalCash).toBe("200.00");
   });
 });
