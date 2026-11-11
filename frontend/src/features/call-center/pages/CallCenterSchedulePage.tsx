@@ -39,7 +39,7 @@ export function CallCenterSchedulePage() {
       <p className="mt-2 text-sm text-ink-500">عرض فقط. المواعيد المتاحة محسوبة من الجدول والاستثناءات والحجوزات القائمة.</p>
     </header>
     <div className="mt-5 grid grid-cols-2 gap-2 sm:flex">
-      <label className="col-span-2 text-xs font-bold sm:w-52">غرض الموعد<select className="field mt-1 min-h-11" value={purpose} disabled={Boolean(followUp)} onChange={event=>setPurpose(event.target.value as AppointmentPurpose)}>{Object.entries(appointmentPurposeLabels).map(([value,label])=><option key={value} value={value}>{label}</option>)}</select></label>
+      <label className="col-span-2 text-xs font-bold sm:w-52">غرض الموعد<select className="field mt-1 min-h-11" value={purpose} disabled={Boolean(followUp)} onChange={event=>setPurpose(event.target.value as AppointmentPurpose)}>{Object.entries(appointmentPurposeLabels).filter(([value])=>value!=='ORTHODONTIC_EXAM'||purpose==='ORTHODONTIC_EXAM').map(([value,label])=><option key={value} value={value}>{label}</option>)}</select></label>
       <Button className="min-h-11" variant={date === cairoDate() ? 'primary' : 'secondary'} onClick={() => setDate(cairoDate())}>اليوم</Button>
       <Button className="min-h-11" variant={date === cairoDate(1) ? 'primary' : 'secondary'} onClick={() => setDate(cairoDate(1))}>غدًا</Button>
       <label className="col-span-2 text-xs font-bold sm:w-52">اختيار تاريخ<input className="field mt-1 min-h-11" type="date" value={date} onChange={(event) => setDate(event.target.value)} /></label>

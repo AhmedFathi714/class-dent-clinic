@@ -407,11 +407,11 @@ describe.skipIf(!enabled)('Orthodontic agreements PostgreSQL integration', () =>
   it('supports explicit early partial payment and reopens debt after refund', async () => {
     const agreement = (await agreementService.patientAgreements(context(), patientId)).agreements[0]
     const first = agreement.obligations.find((row: any) => row.type === 'MONTHLY_INSTALLMENT' && row.remaining === '500.00')
-    const payment = await financeService.postPayment(context(), { patientId, branchId, amount: '400.00', method: 'ELECTRONIC_WALLET', allocations: [{ chargeId: first.chargeId, amount: '400.00' }], idempotencyKey: 'agreement-wallet-payment-fixture', externalReference: 'SYNTHETIC-WALLET' })
+    const payment = await financeService.postPayment(context(), { patientId, branchId, amount: '400.00', method: 'CASH', allocations: [{ chargeId: first.chargeId, amount: '400.00' }], idempotencyKey: 'agreement-wallet-payment-fixture' })
     let result = (await agreementService.patientAgreements(context(), patientId)).agreements[0]
     expect(result).toMatchObject({ netSettled: '6900.00', remaining: '10100.00' })
     const allocation = await db('payment_allocations').where({ payment_id: payment.id }).first()
-    const request = await financeService.createFinanceRequest(context(receptionId, ['RECEPTION']), { type: 'PAYMENT_REFUND', patientId, branchId, paymentId: payment.id, amount: '100.00', method: 'ELECTRONIC_WALLET', allocations: [{ paymentAllocationId: allocation.id, amount: '100.00' }], reason: 'Synthetic refund request', idempotencyKey: 'agreement-refund-request-fixture' })
+    const request = await financeService.createFinanceRequest(context(receptionId, ['RECEPTION']), { type: 'PAYMENT_REFUND', patientId, branchId, paymentId: payment.id, amount: '100.00', method: 'CASH', allocations: [{ paymentAllocationId: allocation.id, amount: '100.00' }], reason: 'Synthetic refund request', idempotencyKey: 'agreement-refund-request-fixture' })
     result = (await agreementService.patientAgreements(context(), patientId)).agreements[0]; expect(result.netSettled).toBe('6900.00')
     const approved = await financeService.approveFinanceRequest(context(), request.id, {}); result = (await agreementService.patientAgreements(context(), patientId)).agreements[0]; expect(result.netSettled).toBe('6900.00')
     await financeService.executeFinanceRequest(context(), request.id, { version: approved.request_version })

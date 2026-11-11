@@ -25,6 +25,7 @@ export function createJourneyRouter(auth: RequestAuthenticator, service: Journey
   router.post("/appointments/:id/orthodontic-case", controller.createOrthodonticCase);
   router.post("/appointments/:id/orthodontic-diagnostics", controller.requestOrthodonticDiagnostic);
   router.post("/appointments/:id/orthodontic-diagnostics/:requestId/results", controller.linkOrthodonticDiagnosticResult);
+  router.post("/appointments/:id/orthodontic-diagnostics/:requestId/paper-results", controller.recordOrthodonticPaperDiagnosticResult);
   router.post("/appointments/:id/orthodontic-diagnostics/:requestId/review", controller.reviewOrthodonticDiagnostic);
   router.post("/appointments/:id/orthodontic-proposals", controller.proposeOrthodonticTreatment);
   router.post("/appointments/:id/orthodontic-case/progress", controller.transitionOrthodonticCase);

@@ -41,6 +41,7 @@ describe.skipIf(!enabled)("Finance V1 PostgreSQL integration", () => {
   }
 
   beforeAll(async () => {
+    process.env.FINANCE_EVIDENCE_ENCRYPTION_KEY = Buffer.alloc(32, 7).toString("base64");
     const clinic = await db("clinics").where({ code: "CLASS_DENT" }).first(); clinicId = clinic.id;
     branchId = randomUUID(); await db("branches").insert({ id: branchId, clinic_id: clinicId, name: "Synthetic Finance Branch", code: `FIN_${randomUUID().slice(0, 8)}`, is_active: true });
     ownerId = (await db("users").where({ clinic_id: clinicId, username: "owner" }).first()).id;
@@ -141,6 +142,7 @@ describe.skipIf(!enabled)("Finance V1 PostgreSQL integration", () => {
     await service.createAdjustment(context(), { patientId, chargeId: charge.id, type: "CHARGE_CORRECTION", newEffectiveAmount: "1100.00", reason: "Synthetic approved correction", idempotencyKey: "finance-correction-fixture" });
     await expect(service.createAdjustment(context(), { patientId, chargeId: charge.id, type: "CHARGE_CORRECTION", newEffectiveAmount: "399.99", reason: "Synthetic invalid correction", idempotencyKey: "finance-correction-below-paid" })).rejects.toMatchObject({ code: "ADJUSTMENT_BELOW_ALLOCATED_AMOUNT" });
     const cashPayment = await db("payments").where({ clinic_id: clinicId, idempotency_key: "finance-cash-payment-fixture" }).first(); const allocations = await db("payment_allocations").where({ payment_id: cashPayment.id }).orderBy("created_at");
+    await expect(service.createRefund(context(), { paymentId: cashPayment.id, amount: "1.00", method: "CARD", reason: "Synthetic unsupported payout method", allocations: [{ paymentAllocationId: allocations[1].id, amount: "1.00" }], idempotencyKey: "finance-refund-method-bypass" })).rejects.toMatchObject({ code: "REFUND_METHOD_NOT_ALLOWED" });
     const refund = await service.createRefund(context(), { paymentId: cashPayment.id, amount: "300.00", method: "CASH", reason: "Synthetic valid refund", allocations: [{ paymentAllocationId: allocations[1].id, amount: "300.00" }], idempotencyKey: "finance-refund-fixture" });
     expect((await service.createRefund(context(), { paymentId: cashPayment.id, amount: "300.00", method: "CASH", reason: "Synthetic valid refund", allocations: [{ paymentAllocationId: allocations[1].id, amount: "300.00" }], idempotencyKey: "finance-refund-fixture" })).id).toBe(refund.id);
     await expect(service.reversePayment(context(), cashPayment.id, { reason: "Synthetic reversal after refund", idempotencyKey: "finance-refunded-reversal-fixture" })).rejects.toMatchObject({ code: "PAYMENT_WITH_REFUND_CANNOT_REVERSE" });
@@ -375,6 +377,466 @@ describe.skipIf(!enabled)("Finance V1 PostgreSQL integration", () => {
     expect((await service.patientAccount(prepaidContext, fixture.patientId)).summary).toMatchObject({ remaining: "0.00", credit: "0.00" });
   });
 
+  it("separates total receipts from physical cash in the 1750 EGP walkthrough", async () => {
+    const walkthroughBranchId = randomUUID();
+    await db("branches").insert({ id: walkthroughBranchId, clinic_id: clinicId, name: "Synthetic Walkthrough Branch", code: `WALK_${randomUUID().slice(0, 8)}`, is_active: true });
+    await db("cash_days").insert({ clinic_id: clinicId, branch_id: walkthroughBranchId, business_date: "2026-10-13", opening_cash: "0.00", status: "OPEN", version: 1, opened_by: ownerId, opened_at: now });
+    const walkthroughContext = context({ branches: [{ id: walkthroughBranchId, name: "Synthetic Walkthrough Branch" }] });
+    const fixture = await createChargedPatient(["150.00"], walkthroughBranchId);
+    await service.postPayment(walkthroughContext, { patientId: fixture.patientId, branchId: walkthroughBranchId, amount: "150.00", method: "CASH", idempotencyKey: `walkthrough-payment-${fixture.patientId}` });
+    await service.receivePrepayment(walkthroughContext, { patientId: fixture.patientId, branchId: walkthroughBranchId, amount: "1600.00", method: "CARD", externalReference: "SYNTHETIC-CARD-1600", idempotencyKey: `walkthrough-prepayment-${fixture.patientId}` });
+    const category = await db("expense_categories").where({ clinic_id: clinicId, status: "ACTIVE" }).first();
+    const journey = new JourneyService(new KnexJourneyRepository(db), new ScheduleService(new KnexScheduleRepository(db)), () => now);
+    await journey.postExpense(context({ branches: walkthroughContext.branches, permissions: [...permissions, "expenses.create"] }), { branchId: walkthroughBranchId, categoryId: category.id, amount: "150.00", method: "CASH", paidTo: "Synthetic supplier", description: "Synthetic walkthrough expense", idempotencyKey: `walkthrough-expense-${fixture.patientId}` });
+
+    const summary = await new KnexJourneyRepository(db).dailySummary(clinicId, walkthroughBranchId, new Date("2026-10-12T21:00:00.000Z"), new Date("2026-10-13T21:00:00.000Z"), "2026-10-13");
+    expect(summary).toMatchObject({ moneyReceived: "1750.00", payments: "150.00", prepayments: "1600.00", paymentMethods: { CASH: "150.00" }, prepaymentMethods: { CARD: "1600.00" }, cashPrepayments: "0.00", expenses: "150.00", expectedPhysicalCash: "0.00" });
+  });
+
+  it("keeps an approved cash refund unexecuted until audited drawer cash is sufficient", async () => {
+    const payoutBranchId = randomUUID();
+    await db("branches").insert({ id: payoutBranchId, clinic_id: clinicId, name: "Synthetic Payout Branch", code: `PAYOUT_${randomUUID().slice(0, 8)}`, is_active: true });
+    await db("cash_days").insert({ clinic_id: clinicId, branch_id: payoutBranchId, business_date: "2026-10-13", opening_cash: "150.00", status: "OPEN", version: 1, opened_by: ownerId, opened_at: now });
+    const payoutContext = context({ branches: [{ id: payoutBranchId, name: "Synthetic Payout Branch" }] });
+    const receptionContext = context({ user: { id: receptionId, username: "reception", email: "reception@example.invalid", name: "Reception Fixture", initials: "R", status: "ACTIVE" }, branches: payoutContext.branches, roles: ["RECEPTION"], permissions: ["finance_requests.create", "finance_requests.view", "finance_requests.execute"] });
+    const fixture = await createChargedPatient([], payoutBranchId);
+    const credit = await service.receivePrepayment(payoutContext, { patientId: fixture.patientId, branchId: payoutBranchId, amount: "1600.00", method: "CASH", idempotencyKey: `payout-credit-${fixture.patientId}` });
+    const journey = new JourneyService(new KnexJourneyRepository(db), new ScheduleService(new KnexScheduleRepository(db)), () => now);
+    await journey.postCashMovement(context({ branches: payoutContext.branches, permissions: [...permissions, "cash_movements.create"] }), { branchId: payoutBranchId, amount: "1600.00", direction: "OUT", reason: "Synthetic audited cash transfer before refund", idempotencyKey: `payout-cash-out-${fixture.patientId}` });
+    const requestRow = await service.createFinanceRequest(receptionContext, { type: "CREDIT_REFUND", patientId: fixture.patientId, branchId: payoutBranchId, creditId: credit.id, amount: "1600.00", method: "CASH", reason: "Synthetic approved cash payout", idempotencyKey: `payout-request-${fixture.patientId}` });
+    const approved = await service.approveFinanceRequest(payoutContext, requestRow.id, { reviewerNote: "Synthetic owner approval" });
+
+    await expect(service.executeFinanceRequest(receptionContext, requestRow.id, { version: approved.request_version })).rejects.toMatchObject({ statusCode: 403, code: "AUTH_FORBIDDEN" });
+    await expect(service.executeFinanceRequest(payoutContext, requestRow.id, { version: approved.request_version })).rejects.toMatchObject({ statusCode: 409, code: "CASH_DRAWER_INSUFFICIENT_FUNDS", details: { available: "150.00", required: "1600.00" } });
+    expect(await db("finance_approval_requests").where({ id: requestRow.id }).first()).toMatchObject({ status: "APPROVED", resulting_entity_id: null });
+    expect(await db("patient_credit_refunds").where({ patient_id: fixture.patientId }).count({ count: "*" }).first()).toMatchObject({ count: "0" });
+    expect(await db("finance_idempotency_commands").where({ clinic_id: clinicId, idempotency_key: `finance-request:${requestRow.id}:v${approved.request_version}` }).count({ count: "*" }).first()).toMatchObject({ count: "0" });
+
+    await journey.postCashMovement(context({ branches: payoutContext.branches, permissions: [...permissions, "cash_movements.create"] }), { branchId: payoutBranchId, amount: "1450.00", direction: "IN", reason: "Synthetic audited cash replenishment", idempotencyKey: `payout-replenishment-${fixture.patientId}` });
+    const executed = await service.executeFinanceRequest(payoutContext, requestRow.id, { version: approved.request_version });
+    expect(executed).toMatchObject({ status: "EXECUTED" });
+    expect((await service.executeFinanceRequest(payoutContext, requestRow.id, { version: approved.request_version })).resulting_entity_id).toBe(executed.resulting_entity_id);
+    expect((await service.patientAccount(payoutContext, fixture.patientId)).summary.credit).toBe("0.00");
+    const summary = await new KnexJourneyRepository(db).dailySummary(clinicId, payoutBranchId, new Date("2026-10-12T21:00:00.000Z"), new Date("2026-10-13T21:00:00.000Z"), "2026-10-13");
+    expect(summary).toMatchObject({ cashPrepayments: "1600.00", expenses: "0.00", cashMovementIn: "1450.00", cashMovementOut: "1600.00", creditRefunds: "1600.00", expectedPhysicalCash: "0.00" });
+  });
+
+  it("rejects Owner-declared provider overrides and treats historical permissive policies as UNKNOWN", async () => {
+    const policyBranchId = randomUUID();
+    await db("branches").insert({ id: policyBranchId, clinic_id: clinicId, name: "Synthetic Unknown Policy Branch", code: `UNK_${randomUUID().slice(0, 8)}`, is_active: true });
+    await db("cash_days").insert({ clinic_id: clinicId, branch_id: policyBranchId, business_date: "2026-10-13", opening_cash: "0.00", status: "OPEN", version: 1, opened_by: ownerId, opened_at: now });
+    const policyContext = context({ branches: [{ id: policyBranchId, name: "Synthetic Unknown Policy Branch" }] });
+    const fixture = await createChargedPatient(["200.00"], policyBranchId);
+    const payment = await service.postPayment(policyContext, {
+      patientId: fixture.patientId,
+      branchId: policyBranchId,
+      amount: "200.00",
+      method: "CARD",
+      externalReference: "SYNTHETIC-UNKNOWN-POLICY-CARD",
+      allocations: [{ chargeId: fixture.charges[0].id, amount: "200.00" }],
+      idempotencyKey: `unknown-policy-source-${fixture.patientId}`,
+    });
+    const allocation = await db("payment_allocations").where({ clinic_id: clinicId, payment_id: payment.id }).first();
+    const receptionContext = context({
+      user: { id: receptionId, username: "reception", email: "reception@example.invalid", name: "Reception Fixture", initials: "R", status: "ACTIVE" },
+      roles: ["RECEPTION"],
+      permissions: ["finance_requests.create", "finance_requests.view"],
+      branches: policyContext.branches,
+    });
+    const app = express();
+    app.use(express.json());
+    app.use("/api/finance", createFinanceRouter({ authenticateRequest: async () => ({ context: policyContext, sessionId: randomUUID() }) }, service));
+    app.use(errorMiddleware);
+    await request(app)
+      .post("/api/finance/refund-source-policies")
+      .set("Authorization", "Bearer synthetic-owner-token")
+      .send({
+        sourceType: "PAYMENT",
+        sourceId: payment.id,
+        restriction: "CASH_OR_INSTAPAY",
+        documentationReference: "SYNTHETIC-PROVIDER-DECISION",
+        reason: "Self-declared evidence must not authorize a payout",
+        idempotencyKey: `unknown-policy-owner-${payment.id}`,
+      })
+      .expect(404);
+
+    const legacyPolicyId = randomUUID();
+    await db("finance_refund_source_policies").insert({
+      id: legacyPolicyId,
+      clinic_id: clinicId,
+      branch_id: policyBranchId,
+      patient_id: fixture.patientId,
+      source_payment_id: payment.id,
+      source_credit_id: null,
+      collection_method: "CARD",
+      restriction: "CASH_OR_INSTAPAY",
+      provenance: "OWNER_DOCUMENTED",
+      documentation_reference: "SYNTHETIC-PROVIDER-DECISION",
+      reason: "Historical unverified policy retained for audit only",
+      revision: 2,
+      idempotency_key: `historical-owner-policy-${payment.id}`,
+      recorded_by: ownerId,
+      recorded_at: now,
+    });
+    await db("finance_refund_source_policies").insert({
+      id: randomUUID(),
+      clinic_id: clinicId,
+      branch_id: policyBranchId,
+      patient_id: fixture.patientId,
+      source_payment_id: payment.id,
+      source_credit_id: null,
+      collection_method: "CARD",
+      restriction: "CASH_OR_INSTAPAY",
+      provenance: "SYSTEM_V1",
+      documentation_reference: null,
+      reason: null,
+      revision: 3,
+      idempotency_key: `forged-system-policy-${payment.id}`,
+      recorded_by: ownerId,
+      recorded_at: now,
+    });
+
+    const before = {
+      account: (await service.patientAccount(policyContext, fixture.patientId)).summary,
+      policies: Number((await db("finance_refund_source_policies").where({ clinic_id: clinicId, source_payment_id: payment.id }).count({ count: "*" }).first())!.count),
+      refunds: Number((await db("refunds").where({ clinic_id: clinicId, payment_id: payment.id }).count({ count: "*" }).first())!.count),
+      executions: Number((await db("finance_idempotency_commands").where({ clinic_id: clinicId }).whereLike("idempotency_key", `finance-request:%`).count({ count: "*" }).first())!.count),
+    };
+
+    for (const method of ["CASH", "INSTAPAY"] as const) {
+      await expect(service.createFinanceRequest(receptionContext, {
+        type: "PAYMENT_REFUND",
+        patientId: fixture.patientId,
+        branchId: policyBranchId,
+        paymentId: payment.id,
+        amount: "200.00",
+        method,
+        allocations: [{ paymentAllocationId: allocation.id, amount: "200.00" }],
+        reason: "Historical Owner policy must not authorize a new payout",
+        refundProviderRestriction: "CASH_OR_INSTAPAY",
+        idempotencyKey: `unknown-policy-${method}-${fixture.patientId}`,
+      })).rejects.toMatchObject({ statusCode: 409, code: "REFUND_PROVIDER_POLICY_UNKNOWN" });
+      await expect(service.createRefund(policyContext, {
+        paymentId: payment.id,
+        amount: "200.00",
+        method,
+        allocations: [{ paymentAllocationId: allocation.id, amount: "200.00" }],
+        reason: "Direct Owner bypass must fail closed",
+        idempotencyKey: `unknown-direct-${method}-${fixture.patientId}`,
+      })).rejects.toMatchObject({ statusCode: 409, code: "REFUND_PROVIDER_POLICY_UNKNOWN" });
+    }
+
+    const staleRequestId = randomUUID();
+    await db("finance_approval_requests").insert({
+      id: staleRequestId,
+      clinic_id: clinicId,
+      branch_id: policyBranchId,
+      requested_by: receptionId,
+      request_type: "PAYMENT_REFUND",
+      patient_id: fixture.patientId,
+      source_payment_id: payment.id,
+      amount: "200.00",
+      payment_method: "INSTAPAY",
+      note: "Historical pending request using an unverified Owner policy",
+      requested_business_date: "2026-10-13",
+      status: "PENDING",
+      idempotency_key: `historical-owner-request-${payment.id}`,
+      request_version: 1,
+      request_payload: { allocations: [{ paymentAllocationId: allocation.id, amount: "200.00" }], correctObligation: false },
+      refund_source_policy_id: legacyPolicyId,
+    });
+    await expect(service.approveFinanceRequest(policyContext, staleRequestId, { reviewerNote: "Must remain blocked" }))
+      .rejects.toMatchObject({ statusCode: 409, code: "REFUND_PROVIDER_POLICY_UNKNOWN" });
+    expect(await db("finance_approval_requests").where({ clinic_id: clinicId, id: staleRequestId }).first()).toMatchObject({ status: "PENDING", reviewed_by: null, approved_by: null });
+    await db("finance_approval_requests").where({ clinic_id: clinicId, id: staleRequestId }).update({
+      status: "APPROVED",
+      reviewed_by: ownerId,
+      reviewed_at: now,
+      approved_by: ownerId,
+      approved_at: now,
+      approved_version: 1,
+    });
+    await expect(service.approveFinanceRequest(policyContext, staleRequestId, { reviewerNote: "Approved replay must still fail closed" }))
+      .rejects.toMatchObject({ statusCode: 409, code: "REFUND_PROVIDER_POLICY_UNKNOWN" });
+    await expect(service.recordExternalRefundSettlement(policyContext, staleRequestId, {
+      version: 1,
+      outcome: "COMPLETED",
+      transferReference: "SYNTHETIC-BLOCKED-TRANSFER",
+      amount: "200.00",
+      currency: "EGP",
+      transferredAt: "2026-10-13T10:00:00.000Z",
+      recipientIdentifier: "01000000777",
+      sendingAccountIdentifier: "SYNTHETIC-OWNER-ACCOUNT",
+      ownerAttestation: true,
+      idempotencyKey: `blocked-owner-settlement-${payment.id}`,
+    })).rejects.toMatchObject({ statusCode: 409, code: "REFUND_PROVIDER_POLICY_UNKNOWN" });
+    expect({
+      account: (await service.patientAccount(policyContext, fixture.patientId)).summary,
+      policies: Number((await db("finance_refund_source_policies").where({ clinic_id: clinicId, source_payment_id: payment.id }).count({ count: "*" }).first())!.count),
+      refunds: Number((await db("refunds").where({ clinic_id: clinicId, payment_id: payment.id }).count({ count: "*" }).first())!.count),
+      executions: Number((await db("finance_idempotency_commands").where({ clinic_id: clinicId }).whereLike("idempotency_key", `finance-request:%`).count({ count: "*" }).first())!.count),
+    }).toEqual(before);
+  });
+
+  it("snapshots conservative refund restrictions for every supported collection method", async () => {
+    const matrixBranchId = randomUUID();
+    await db("branches").insert({ id: matrixBranchId, clinic_id: clinicId, name: "Synthetic Provider Matrix Branch", code: `POL_${randomUUID().slice(0, 8)}`, is_active: true });
+    await db("cash_days").insert({ clinic_id: clinicId, branch_id: matrixBranchId, business_date: "2026-10-13", opening_cash: "100.00", status: "OPEN", version: 1, opened_by: ownerId, opened_at: now });
+    const matrixContext = context({ branches: [{ id: matrixBranchId, name: "Synthetic Provider Matrix Branch" }] });
+    const fixture = await createChargedPatient([], matrixBranchId);
+    const expectations = [
+      ["CASH", "CASH_ONLY"],
+      ["INSTAPAY", "INSTAPAY_ONLY"],
+      ["CARD", "UNKNOWN"],
+      ["ELECTRONIC_WALLET", "UNKNOWN"],
+      ["BANK_TRANSFER", "UNKNOWN"],
+    ] as const;
+    for (const [method, restriction] of expectations) {
+      const credit = await service.receivePrepayment(matrixContext, {
+        patientId: fixture.patientId,
+        branchId: matrixBranchId,
+        amount: "10.00",
+        method,
+        refundProviderRestriction: "CASH_OR_INSTAPAY",
+        idempotencyKey: `provider-matrix-${method}-${fixture.patientId}`,
+      });
+      expect(await db("finance_refund_source_policies").where({ clinic_id: clinicId, source_credit_id: credit.id }).first()).toMatchObject({
+        collection_method: method,
+        restriction,
+        provenance: "SYSTEM_V1",
+        revision: 1,
+      });
+    }
+  });
+
+  it("keeps manual InstaPay refunds pending until protected evidence and statement reconciliation are complete", async () => {
+    const instapayBranchId = randomUUID();
+    await db("branches").insert({ id: instapayBranchId, clinic_id: clinicId, name: "Synthetic InstaPay Refund Branch", code: `IPR_${randomUUID().slice(0, 8)}`, is_active: true });
+    await db("cash_days").insert({ clinic_id: clinicId, branch_id: instapayBranchId, business_date: "2026-10-13", opening_cash: "150.00", status: "OPEN", version: 1, opened_by: ownerId, opened_at: now });
+    const ownerContext = context({ branches: [{ id: instapayBranchId, name: "Synthetic InstaPay Refund Branch" }] });
+    const receptionContext = context({
+      user: { id: receptionId, username: "reception", email: "reception@example.invalid", name: "Reception Fixture", initials: "R", status: "ACTIVE" },
+      branches: ownerContext.branches,
+      roles: ["RECEPTION"],
+      permissions: ["finance_requests.create", "finance_requests.view"],
+    });
+    const fixture = await createChargedPatient(["1600.00"], instapayBranchId);
+    const payment = await service.postPayment(ownerContext, { patientId: fixture.patientId, branchId: instapayBranchId, amount: "1600.00", method: "INSTAPAY", externalReference: "SYNTHETIC-INSTAPAY-COLLECTION", idempotencyKey: `instapay-source-${fixture.patientId}` });
+    const allocation = await db("payment_allocations").where({ clinic_id: clinicId, payment_id: payment.id }).first();
+    const requestRow = await service.createFinanceRequest(receptionContext, {
+      type: "PAYMENT_REFUND",
+      patientId: fixture.patientId,
+      branchId: instapayBranchId,
+      paymentId: payment.id,
+      amount: "1600.00",
+      method: "INSTAPAY",
+      allocations: [{ paymentAllocationId: allocation.id, amount: "1600.00" }],
+      reason: "Synthetic manual InstaPay payout",
+      idempotencyKey: `instapay-request-${fixture.patientId}`,
+    });
+    const approved = await service.approveFinanceRequest(ownerContext, requestRow.id, { reviewerNote: "Synthetic owner approval only" });
+    const before = {
+      account: (await service.patientAccount(ownerContext, fixture.patientId)).summary,
+      drawer: (await new KnexJourneyRepository(db).dailySummary(clinicId, instapayBranchId, new Date("2026-10-12T21:00:00.000Z"), new Date("2026-10-13T21:00:00.000Z"), "2026-10-13")).expectedPhysicalCash,
+    };
+
+    await expect(service.executeFinanceRequest(ownerContext, requestRow.id, { version: approved.request_version })).rejects.toMatchObject({ statusCode: 409, code: "EXTERNAL_REFUND_SETTLEMENT_REQUIRED" });
+    expect((await service.patientAccount(ownerContext, fixture.patientId)).summary).toEqual(before.account);
+    expect(await db("refunds").where({ clinic_id: clinicId, payment_id: payment.id }).count({ count: "*" }).first()).toMatchObject({ count: "0" });
+
+    await expect(service.recordExternalRefundSettlement(ownerContext, requestRow.id, {
+      version: approved.request_version,
+      outcome: "COMPLETED",
+      transferReference: "SYNTHETIC-IP-REF-001",
+      amount: "1600.00",
+      currency: "EGP",
+      transferredAt: "2026-10-13T10:00:00.000Z",
+      recipientIdentifier: "01000000999",
+      ownerAttestation: true,
+      idempotencyKey: `instapay-evidence-missing-${fixture.patientId}`,
+    })).rejects.toMatchObject({ statusCode: 400, code: "FINANCE_INVALID_INPUT" });
+
+    const failedAttempt = await service.recordExternalRefundSettlement(ownerContext, requestRow.id, {
+      version: approved.request_version,
+      outcome: "FAILED",
+      failureReason: "Synthetic transfer rejected before completion",
+      idempotencyKey: `instapay-failed-${fixture.patientId}`,
+    });
+    expect(failedAttempt).toMatchObject({ outcome: "FAILED" });
+    expect(await db("finance_approval_requests").where({ clinic_id: clinicId, id: requestRow.id }).first()).toMatchObject({ status: "APPROVED", resulting_entity_id: null });
+
+    const settlementInput = {
+      version: approved.request_version,
+      outcome: "COMPLETED" as const,
+      transferReference: "SYNTHETIC-IP-REF-001",
+      amount: "1600.00",
+      currency: "EGP",
+      transferredAt: "2026-10-13T10:00:00.000Z",
+      recipientIdentifier: "01000000999",
+      sendingAccountIdentifier: "INSTAPAY-OWNER-001",
+      ownerAttestation: true,
+      idempotencyKey: `instapay-evidence-${fixture.patientId}`,
+    };
+    const settlement = await service.recordExternalRefundSettlement(ownerContext, requestRow.id, settlementInput);
+    expect((await service.recordExternalRefundSettlement(ownerContext, requestRow.id, settlementInput)).id).toBe(settlement.id);
+    expect(JSON.stringify(settlement)).not.toContain("01000000999");
+    expect(JSON.stringify(settlement)).not.toContain("INSTAPAY-OWNER-001");
+    expect(JSON.stringify(await db("audit_logs").where({ clinic_id: clinicId, entity_id: settlement.id }))).not.toContain("01000000999");
+
+    const duplicateFixture = await createChargedPatient(["100.00"], instapayBranchId);
+    const duplicatePayment = await service.postPayment(ownerContext, {
+      patientId: duplicateFixture.patientId,
+      branchId: instapayBranchId,
+      amount: "100.00",
+      method: "INSTAPAY",
+      externalReference: "SYNTHETIC-INSTAPAY-COLLECTION-SECOND",
+      idempotencyKey: `instapay-source-${duplicateFixture.patientId}`,
+    });
+    const duplicateAllocation = await db("payment_allocations").where({ clinic_id: clinicId, payment_id: duplicatePayment.id }).first();
+    const duplicateRequest = await service.createFinanceRequest(receptionContext, {
+      type: "PAYMENT_REFUND",
+      patientId: duplicateFixture.patientId,
+      branchId: instapayBranchId,
+      paymentId: duplicatePayment.id,
+      amount: "100.00",
+      method: "INSTAPAY",
+      allocations: [{ paymentAllocationId: duplicateAllocation.id, amount: "100.00" }],
+      reason: "Synthetic duplicate provider reference check",
+      idempotencyKey: `instapay-request-${duplicateFixture.patientId}`,
+    });
+    const duplicateApproved = await service.approveFinanceRequest(ownerContext, duplicateRequest.id, { reviewerNote: "Synthetic second owner approval" });
+    await expect(service.recordExternalRefundSettlement(ownerContext, duplicateRequest.id, {
+      ...settlementInput,
+      version: duplicateApproved.request_version,
+      amount: "100.00",
+      recipientIdentifier: "01000000888",
+      idempotencyKey: `instapay-duplicate-reference-${duplicateFixture.patientId}`,
+    })).rejects.toMatchObject({ statusCode: 409, code: "EXTERNAL_REFUND_REFERENCE_REUSED" });
+    expect(await db("finance_external_refund_settlements").where({ clinic_id: clinicId, request_id: duplicateRequest.id, outcome: "COMPLETED" }).count({ count: "*" }).first()).toMatchObject({ count: "0" });
+    expect(await db("refunds").where({ clinic_id: clinicId, payment_id: duplicatePayment.id }).count({ count: "*" }).first()).toMatchObject({ count: "0" });
+
+    await expect(service.executeFinanceRequest(ownerContext, requestRow.id, { version: approved.request_version })).rejects.toMatchObject({ statusCode: 409, code: "EXTERNAL_REFUND_RECONCILIATION_REQUIRED" });
+    await expect(service.reconcileExternalRefundSettlement(receptionContext, requestRow.id, {
+      version: approved.request_version,
+      settlementId: settlement.id,
+      outcome: "MATCHED",
+      statementReference: "SYNTHETIC-STATEMENT-001",
+      reconciledAt: "2026-10-13T10:00:00.000Z",
+      note: "Synthetic statement match",
+      idempotencyKey: `instapay-reconcile-forbidden-${fixture.patientId}`,
+    })).rejects.toMatchObject({ statusCode: 403, code: "AUTH_FORBIDDEN" });
+    const discrepancy = await service.reconcileExternalRefundSettlement(ownerContext, requestRow.id, {
+      version: approved.request_version,
+      settlementId: settlement.id,
+      outcome: "DISCREPANCY",
+      statementReference: "SYNTHETIC-STATEMENT-DISCREPANCY-001",
+      reconciledAt: "2026-10-13T10:00:00.000Z",
+      note: "Synthetic statement discrepancy remains pending",
+      idempotencyKey: `instapay-reconcile-discrepancy-${fixture.patientId}`,
+    });
+    expect(discrepancy).toMatchObject({ outcome: "DISCREPANCY" });
+    await expect(service.executeFinanceRequest(ownerContext, requestRow.id, { version: approved.request_version })).rejects.toMatchObject({ statusCode: 409, code: "EXTERNAL_REFUND_RECONCILIATION_REQUIRED" });
+    expect(await db("refunds").where({ clinic_id: clinicId, payment_id: payment.id }).count({ count: "*" }).first()).toMatchObject({ count: "0" });
+    const reconciliation = await service.reconcileExternalRefundSettlement(ownerContext, requestRow.id, {
+      version: approved.request_version,
+      settlementId: settlement.id,
+      outcome: "MATCHED",
+      statementReference: "SYNTHETIC-STATEMENT-001",
+      reconciledAt: "2026-10-13T10:00:00.000Z",
+      note: "Synthetic statement match",
+      idempotencyKey: `instapay-reconcile-${fixture.patientId}`,
+    });
+    expect(reconciliation).toMatchObject({ outcome: "MATCHED" });
+
+    const settlementRow = await db("finance_external_refund_settlements").where({ id: settlement.id }).first();
+    await db.raw("ALTER TABLE finance_external_refund_settlements DISABLE TRIGGER finance_external_refund_settlements_immutable");
+    try {
+      await expect(db("finance_external_refund_settlements").where({ id: settlement.id }).update({ currency: "USD" })).rejects.toMatchObject({ code: "23514" });
+    } finally {
+      await db.raw("ALTER TABLE finance_external_refund_settlements ENABLE TRIGGER finance_external_refund_settlements_immutable");
+    }
+    const otherPatient = await db("patients").where({ clinic_id: clinicId }).whereNot({ id: fixture.patientId }).first();
+    await expect(db("finance_approval_requests").where({ id: requestRow.id }).update({ patient_id: otherPatient.id })).rejects.toBeDefined();
+    await db.raw("ALTER TABLE finance_external_refund_settlements DISABLE TRIGGER finance_external_refund_settlements_immutable");
+    try {
+      const tamperedTag = `${settlementRow.encryption_auth_tag[0] === "A" ? "B" : "A"}${settlementRow.encryption_auth_tag.slice(1)}`;
+      await db("finance_external_refund_settlements").where({ id: settlement.id }).update({ encryption_auth_tag: tamperedTag });
+    } finally {
+      await db.raw("ALTER TABLE finance_external_refund_settlements ENABLE TRIGGER finance_external_refund_settlements_immutable");
+    }
+    await expect(service.executeFinanceRequest(ownerContext, requestRow.id, { version: approved.request_version })).rejects.toMatchObject({ statusCode: 409, code: "EXTERNAL_REFUND_EVIDENCE_INVALID" });
+    expect(await db("refunds").where({ clinic_id: clinicId, payment_id: payment.id }).count({ count: "*" }).first()).toMatchObject({ count: "0" });
+    expect(await db("finance_idempotency_commands").where({ clinic_id: clinicId, idempotency_key: `finance-request:${requestRow.id}:v${approved.request_version}` }).count({ count: "*" }).first()).toMatchObject({ count: "0" });
+    await db.raw("ALTER TABLE finance_external_refund_settlements DISABLE TRIGGER finance_external_refund_settlements_immutable");
+    try {
+      await db("finance_external_refund_settlements").where({ id: settlement.id }).update({ encryption_auth_tag: settlementRow.encryption_auth_tag });
+    } finally {
+      await db.raw("ALTER TABLE finance_external_refund_settlements ENABLE TRIGGER finance_external_refund_settlements_immutable");
+    }
+
+    const otherBranch = await db("branches").where({ clinic_id: clinicId }).whereNot({ id: instapayBranchId }).first();
+    for (const change of [
+      { amount: "1599.00" },
+      { transfer_reference_hash: "0".repeat(64) },
+      { branch_id: otherBranch.id },
+    ]) {
+      await db.raw("ALTER TABLE finance_external_refund_settlements DISABLE TRIGGER finance_external_refund_settlements_immutable");
+      try {
+        await db("finance_external_refund_settlements").where({ id: settlement.id }).update(change);
+      } finally {
+        await db.raw("ALTER TABLE finance_external_refund_settlements ENABLE TRIGGER finance_external_refund_settlements_immutable");
+      }
+      await expect(service.executeFinanceRequest(ownerContext, requestRow.id, { version: approved.request_version })).rejects.toMatchObject({ statusCode: 409, code: "EXTERNAL_REFUND_EVIDENCE_INVALID" });
+      await db.raw("ALTER TABLE finance_external_refund_settlements DISABLE TRIGGER finance_external_refund_settlements_immutable");
+      try {
+        const original = Object.fromEntries(Object.keys(change).map((field) => [field, settlementRow[field]]));
+        await db("finance_external_refund_settlements").where({ id: settlement.id }).update(original);
+      } finally {
+        await db.raw("ALTER TABLE finance_external_refund_settlements ENABLE TRIGGER finance_external_refund_settlements_immutable");
+      }
+    }
+
+    const reconciliationRow = await db("finance_external_refund_reconciliations").where({ id: reconciliation.id }).first();
+    await db.raw("ALTER TABLE finance_external_refund_reconciliations DISABLE TRIGGER finance_external_refund_reconciliations_immutable");
+    try {
+      await db("finance_external_refund_reconciliations").where({ id: reconciliation.id }).update({ statement_reference_hash: "0".repeat(64) });
+    } finally {
+      await db.raw("ALTER TABLE finance_external_refund_reconciliations ENABLE TRIGGER finance_external_refund_reconciliations_immutable");
+    }
+    await expect(service.executeFinanceRequest(ownerContext, requestRow.id, { version: approved.request_version })).rejects.toMatchObject({ statusCode: 409, code: "EXTERNAL_REFUND_EVIDENCE_INVALID" });
+    await db.raw("ALTER TABLE finance_external_refund_reconciliations DISABLE TRIGGER finance_external_refund_reconciliations_immutable");
+    try {
+      await db("finance_external_refund_reconciliations").where({ id: reconciliation.id }).update({ statement_reference_hash: reconciliationRow.statement_reference_hash });
+    } finally {
+      await db.raw("ALTER TABLE finance_external_refund_reconciliations ENABLE TRIGGER finance_external_refund_reconciliations_immutable");
+    }
+
+    const evidenceKey = process.env.FINANCE_EVIDENCE_ENCRYPTION_KEY;
+    delete process.env.FINANCE_EVIDENCE_ENCRYPTION_KEY;
+    try {
+      await expect(service.executeFinanceRequest(ownerContext, requestRow.id, { version: approved.request_version })).rejects.toMatchObject({ statusCode: 503, code: "FINANCE_EVIDENCE_PROTECTION_UNAVAILABLE" });
+    } finally {
+      if (evidenceKey) process.env.FINANCE_EVIDENCE_ENCRYPTION_KEY = evidenceKey;
+    }
+    process.env.FINANCE_EVIDENCE_ENCRYPTION_KEY = Buffer.alloc(32, 73).toString("base64");
+    try {
+      await expect(service.executeFinanceRequest(ownerContext, requestRow.id, { version: approved.request_version })).rejects.toMatchObject({ statusCode: 409, code: "EXTERNAL_REFUND_EVIDENCE_INVALID" });
+    } finally {
+      if (evidenceKey) process.env.FINANCE_EVIDENCE_ENCRYPTION_KEY = evidenceKey;
+      else delete process.env.FINANCE_EVIDENCE_ENCRYPTION_KEY;
+    }
+
+    const [first, second] = await Promise.all([
+      new FinanceService(new KnexFinanceRepository(db), () => now).executeFinanceRequest(ownerContext, requestRow.id, { version: approved.request_version }),
+      service.executeFinanceRequest(ownerContext, requestRow.id, { version: approved.request_version }),
+    ]);
+    expect(first.resulting_entity_id).toBe(second.resulting_entity_id);
+    expect(await db("refunds").where({ clinic_id: clinicId, payment_id: payment.id, method: "INSTAPAY", status: "POSTED" }).count({ count: "*" }).first()).toMatchObject({ count: "1" });
+    expect((await service.patientAccount(ownerContext, fixture.patientId)).summary).toMatchObject({ payments: "0.00", remaining: "1600.00" });
+    const afterDrawer = (await new KnexJourneyRepository(db).dailySummary(clinicId, instapayBranchId, new Date("2026-10-12T21:00:00.000Z"), new Date("2026-10-13T21:00:00.000Z"), "2026-10-13")).expectedPhysicalCash;
+    expect(afterDrawer).toBe(before.drawer);
+  });
+
   it("reconciles the required prepayment, wallet payment, and approved refund scenario", async () => {
     const scenarioBranchId = randomUUID();
     await db("branches").insert({ id: scenarioBranchId, clinic_id: clinicId, name: "Synthetic Numerical Branch", code: `NUM_${randomUUID().slice(0, 8)}`, is_active: true });
@@ -386,10 +848,10 @@ describe.skipIf(!enabled)("Finance V1 PostgreSQL integration", () => {
     await db("patient_registration_origins").insert({ clinic_id: clinicId, patient_id: scenarioPatientId, branch_id: scenarioBranchId, registered_by: ownerId, idempotency_key: `numerical-origin-${scenarioPatientId}` });
 
     const cashCredit = await service.receivePrepayment(scenarioContext, { patientId: scenarioPatientId, branchId: scenarioBranchId, amount: "1000.00", method: "CASH", idempotencyKey: `numerical-cash-${scenarioPatientId}` });
-    const walletCredit = await service.receivePrepayment(scenarioContext, { patientId: scenarioPatientId, branchId: scenarioBranchId, amount: "500.00", method: "ELECTRONIC_WALLET", externalReference: "SYNTHETIC-WALLET-500", idempotencyKey: `numerical-wallet-${scenarioPatientId}` });
+    const refundableCashCredit = await service.receivePrepayment(scenarioContext, { patientId: scenarioPatientId, branchId: scenarioBranchId, amount: "500.00", method: "CASH", idempotencyKey: `numerical-refundable-cash-${scenarioPatientId}` });
     expect((await db("patients").select("file_number").where({ id: scenarioPatientId }).first()).file_number).toBeNull();
     expect((await service.patientAccount(scenarioContext, scenarioPatientId)).summary).toMatchObject({ charges: "0.00", remaining: "0.00", credit: "1500.00" });
-    expect((await new KnexJourneyRepository(db).dailySummary(clinicId, scenarioBranchId, new Date("2026-10-12T21:00:00.000Z"), new Date("2026-10-13T21:00:00.000Z"), "2026-10-13")).expectedPhysicalCash).toBe("1250.00");
+    expect((await new KnexJourneyRepository(db).dailySummary(clinicId, scenarioBranchId, new Date("2026-10-12T21:00:00.000Z"), new Date("2026-10-13T21:00:00.000Z"), "2026-10-13")).expectedPhysicalCash).toBe("1750.00");
 
     const start = new Date(now.getTime() + 10_000 * 86_400_000); const appointmentId = randomUUID(); const visitId = randomUUID(); const lineId = randomUUID();
     await db("appointments").insert({ id: appointmentId, clinic_id: clinicId, branch_id: scenarioBranchId, patient_id: scenarioPatientId, doctor_id: doctorId, planned_start_at: start, planned_end_at: new Date(start.getTime() + 30 * 60_000), planned_duration_minutes: 30, source: "RECEPTION", purpose: "TREATMENT_SESSION", journey_state: "COMPLETED", idempotency_key: `numerical-appointment-${scenarioPatientId}`, created_by: ownerId });
@@ -403,21 +865,21 @@ describe.skipIf(!enabled)("Finance V1 PostgreSQL integration", () => {
     await service.postPayment(scenarioContext, { patientId: scenarioPatientId, branchId: scenarioBranchId, amount: "200.00", method: "ELECTRONIC_WALLET", allocations: [{ chargeId: charge.id, amount: "200.00" }], idempotencyKey: `numerical-payment-${scenarioPatientId}` });
     expect((await service.patientAccount(scenarioContext, scenarioPatientId)).summary).toMatchObject({ remaining: "0.00", credit: "500.00" });
 
-    const request = await service.createFinanceRequest(receptionContext, { type: "CREDIT_REFUND", patientId: scenarioPatientId, branchId: scenarioBranchId, creditId: walletCredit.id, amount: "200.00", method: "ELECTRONIC_WALLET", reason: "Synthetic unused-credit refund", idempotencyKey: `numerical-request-${scenarioPatientId}` });
+    const request = await service.createFinanceRequest(receptionContext, { type: "CREDIT_REFUND", patientId: scenarioPatientId, branchId: scenarioBranchId, creditId: refundableCashCredit.id, amount: "200.00", method: "CASH", reason: "Synthetic unused-credit cash payout", idempotencyKey: `numerical-request-${scenarioPatientId}` });
     expect((await service.patientAccount(scenarioContext, scenarioPatientId)).summary.credit).toBe("500.00");
     const approved = await service.approveFinanceRequest(scenarioContext, request.id, {});
     expect((await service.patientAccount(scenarioContext, scenarioPatientId)).summary.credit).toBe("500.00");
-    const executed = await service.executeFinanceRequest(receptionContext, request.id, { version: approved.request_version, amount: "999999.00", method: "CASH" });
-    expect((await service.executeFinanceRequest(receptionContext, request.id, { version: approved.request_version })).resulting_entity_id).toBe(executed.resulting_entity_id);
+    const executed = await service.executeFinanceRequest(scenarioContext, request.id, { version: approved.request_version, amount: "999999.00", method: "INSTAPAY" });
+    expect((await service.executeFinanceRequest(scenarioContext, request.id, { version: approved.request_version })).resulting_entity_id).toBe(executed.resulting_entity_id);
     const finalAccount = await service.patientAccount(scenarioContext, scenarioPatientId);
     expect(finalAccount.summary).toMatchObject({ charges: "1200.00", payments: "1200.00", remaining: "0.00", credit: "300.00" });
     const finalDay = await new KnexJourneyRepository(db).dailySummary(clinicId, scenarioBranchId, new Date("2026-10-12T21:00:00.000Z"), new Date("2026-10-13T21:00:00.000Z"), "2026-10-13");
-    expect(finalDay).toMatchObject({ moneyReceived: "1700.00", prepayments: "1500.00", creditApplied: "1000.00", creditRefunds: "200.00", paymentMethods: { ELECTRONIC_WALLET: "200.00" }, prepaymentMethods: { CASH: "1000.00", ELECTRONIC_WALLET: "500.00" }, cashPrepayments: "1000.00", cashRefunds: "0.00", expectedPhysicalCash: "1250.00" });
+    expect(finalDay).toMatchObject({ moneyReceived: "1700.00", prepayments: "1500.00", creditApplied: "1000.00", creditRefunds: "200.00", paymentMethods: { ELECTRONIC_WALLET: "200.00" }, prepaymentMethods: { CASH: "1500.00" }, cashPrepayments: "1500.00", cashRefunds: "200.00", expectedPhysicalCash: "1550.00" });
     expect(await db("patient_credit_applications").where({ patient_id: scenarioPatientId }).sum({ total: "amount" }).first()).toMatchObject({ total: "1000.00" });
     expect(await db("patient_credit_refunds").where({ patient_id: scenarioPatientId }).sum({ total: "amount" }).first()).toMatchObject({ total: "200.00" });
   });
 
-  it("keeps an exact same-method credit refund pending until one idempotent execution", async () => {
+  it("keeps an approved cash credit refund pending until one idempotent execution", async () => {
     const refundBranchId = randomUUID();
     await db("branches").insert({ id: refundBranchId, clinic_id: clinicId, name: "Synthetic Exact Refund Branch", code: `REF_${randomUUID().slice(0, 8)}`, is_active: true });
     await db("cash_days").insert({ clinic_id: clinicId, branch_id: refundBranchId, business_date: "2026-10-13", opening_cash: "0.00", status: "OPEN", version: 1, opened_by: ownerId, opened_at: now });
@@ -431,17 +893,18 @@ describe.skipIf(!enabled)("Finance V1 PostgreSQL integration", () => {
     const fixture = await createChargedPatient([], refundBranchId);
     const credit = await service.receivePrepayment(refundContext, { patientId: fixture.patientId, branchId: refundBranchId, amount: "9700.00", method: "CASH", idempotencyKey: `exact-refund-credit-${fixture.patientId}` });
 
-    await expect(service.createFinanceRequest(receptionContext, { type: "CREDIT_REFUND", patientId: fixture.patientId, branchId: refundBranchId, creditId: credit.id, amount: "9700.00", method: "CARD", reason: "Synthetic cross-method rejection", idempotencyKey: `exact-refund-invalid-${fixture.patientId}` })).rejects.toMatchObject({ code: "REFUND_METHOD_NOT_ALLOWED" });
+    await expect(service.createFinanceRequest(receptionContext, { type: "CREDIT_REFUND", patientId: fixture.patientId, branchId: refundBranchId, creditId: credit.id, amount: "9700.00", method: "CARD", reason: "Synthetic unsupported payout method", idempotencyKey: `exact-refund-invalid-${fixture.patientId}` })).rejects.toMatchObject({ code: "REFUND_METHOD_NOT_ALLOWED" });
     const input = { type: "CREDIT_REFUND", patientId: fixture.patientId, branchId: refundBranchId, creditId: credit.id, amount: "9700.00", method: "CASH", reason: "Synthetic exact same-method refund", idempotencyKey: `exact-refund-request-${fixture.patientId}` };
     const request = await service.createFinanceRequest(receptionContext, input);
     expect((await service.createFinanceRequest(receptionContext, input)).id).toBe(request.id);
     expect((await service.patientAccount(refundContext, fixture.patientId)).summary.credit).toBe("9700.00");
-    expect(await service.listFinanceRequests(receptionContext, { status: "PENDING", patientId: fixture.patientId })).toEqual([expect.objectContaining({ id: request.id, patient_id: fixture.patientId, amount: "9700.00", payment_method: "CASH" })]);
+    expect(await service.listFinanceRequests(receptionContext, { status: "PENDING", patientId: fixture.patientId })).toEqual([]);
+    expect(await service.listFinanceRequests(refundContext, { status: "PENDING", patientId: fixture.patientId })).toEqual([expect.objectContaining({ id: request.id, patient_id: fixture.patientId, amount: "9700.00", payment_method: "CASH" })]);
 
     const approved = await service.approveFinanceRequest(refundContext, request.id, { reviewerNote: "Synthetic exact refund approval" });
     expect((await service.patientAccount(refundContext, fixture.patientId)).summary.credit).toBe("9700.00");
-    const executed = await service.executeFinanceRequest(receptionContext, request.id, { version: approved.request_version });
-    expect((await service.executeFinanceRequest(receptionContext, request.id, { version: approved.request_version })).resulting_entity_id).toBe(executed.resulting_entity_id);
+    const executed = await service.executeFinanceRequest(refundContext, request.id, { version: approved.request_version });
+    expect((await service.executeFinanceRequest(refundContext, request.id, { version: approved.request_version })).resulting_entity_id).toBe(executed.resulting_entity_id);
     expect((await service.patientAccount(refundContext, fixture.patientId)).summary.credit).toBe("0.00");
     expect(await db("patient_credit_refunds").where({ patient_id: fixture.patientId }).count({ count: "*" }).first()).toMatchObject({ count: "1" });
     await expect(service.createFinanceRequest(receptionContext, { ...input, amount: "0.01", idempotencyKey: `exact-refund-overdraw-${fixture.patientId}` })).rejects.toMatchObject({ code: "CREDIT_REFUND_EXCEEDS_AVAILABLE" });
@@ -450,12 +913,13 @@ describe.skipIf(!enabled)("Finance V1 PostgreSQL integration", () => {
   it("serializes a credit application racing an unused-credit refund", async () => {
     const raceBranchId = randomUUID();
     await db("branches").insert({ id: raceBranchId, clinic_id: clinicId, name: "Synthetic Credit Race Branch", code: `RACE_${randomUUID().slice(0, 8)}`, is_active: true });
+    await db("cash_days").insert({ clinic_id: clinicId, branch_id: raceBranchId, business_date: "2026-10-13", opening_cash: "1000.00", status: "OPEN", version: 1, opened_by: ownerId, opened_at: now });
     const raceContext = context({ branches: [{ id: raceBranchId, name: "Synthetic Credit Race Branch" }] });
     const fixture = await createChargedPatient(["800.00"], raceBranchId);
     const credit = await service.receivePrepayment(raceContext, { patientId: fixture.patientId, branchId: raceBranchId, amount: "1000.00", method: "CARD", idempotencyKey: `race-credit-${fixture.patientId}` });
     const attempts = await Promise.allSettled([
       service.applyPrepayment(raceContext, { patientId: fixture.patientId, branchId: raceBranchId, amount: "800.00", sources: [{ creditId: credit.id, amount: "800.00" }], allocations: [{ chargeId: fixture.charges[0].id, amount: "800.00" }], idempotencyKey: `race-application-${fixture.patientId}` }),
-      service.refundUnusedPrepayment(raceContext, { patientId: fixture.patientId, branchId: raceBranchId, creditId: credit.id, amount: "500.00", method: "CARD", reason: "Synthetic concurrent unused-credit refund", idempotencyKey: `race-refund-${fixture.patientId}` }),
+      service.refundUnusedPrepayment(raceContext, { patientId: fixture.patientId, branchId: raceBranchId, creditId: credit.id, amount: "500.00", method: "CASH", reason: "Synthetic concurrent unused-credit refund", idempotencyKey: `race-refund-${fixture.patientId}` }),
     ]);
     expect(attempts.filter((result) => result.status === "fulfilled")).toHaveLength(1);
     expect(attempts.filter((result) => result.status === "rejected")).toHaveLength(1);
@@ -482,9 +946,9 @@ describe.skipIf(!enabled)("Finance V1 PostgreSQL integration", () => {
     const approved = await service.approveFinanceRequest(context({ permissions: ["finance_requests.review"] }), request.id, { reviewerNote: "Synthetic owner approval" });
     expect(approved.status).toBe("APPROVED");
     expect(await db("financial_adjustments").where({ charge_id: fixture.charges[0].id }).first()).toBeUndefined();
-    const executed = await service.executeFinanceRequest(receptionContext, request.id, { version: approved.request_version });
+    const executed = await service.executeFinanceRequest(context(), request.id, { version: approved.request_version });
     expect(executed.status).toBe("EXECUTED");
-    expect((await service.executeFinanceRequest(receptionContext, request.id, { version: approved.request_version })).resulting_entity_id).toBe(executed.resulting_entity_id);
+    expect((await service.executeFinanceRequest(context(), request.id, { version: approved.request_version })).resulting_entity_id).toBe(executed.resulting_entity_id);
     expect(await db("financial_adjustments").where({ charge_id: fixture.charges[0].id }).count({ count: "*" }).first()).toMatchObject({ count: "1" });
     expect((await service.patientAccount(context(), fixture.patientId)).summary.remaining).toBe("300.00");
   });
@@ -521,7 +985,7 @@ describe.skipIf(!enabled)("Finance V1 PostgreSQL integration", () => {
     });
 
     await expect(
-      service.executeFinanceRequest(receptionContext, request.id, {
+      service.executeFinanceRequest(context(), request.id, {
         version: approved.request_version,
       }),
     ).rejects.toMatchObject({ statusCode: 409, code: "IDEMPOTENCY_KEY_REUSE" });
@@ -561,7 +1025,7 @@ describe.skipIf(!enabled)("Finance V1 PostgreSQL integration", () => {
     );
     const executionKey = `finance-request:${request.id}:v${approved.request_version}`;
     const raced = await Promise.allSettled([
-      service.executeFinanceRequest(receptionContext, request.id, {
+      service.executeFinanceRequest(context(), request.id, {
         version: approved.request_version,
       }),
       service.createAdjustment(context(), {
@@ -599,16 +1063,16 @@ describe.skipIf(!enabled)("Finance V1 PostgreSQL integration", () => {
     ).toMatchObject({ count: "1" });
   });
 
-  it("scopes patient-credit and request-execution permissions to Owner and Reception", async () => {
+  it("keeps request execution Owner-only while preserving Reception credit collection", async () => {
     const rows = await db("role_permissions as mapping")
       .select("role.code as role", "permission.code as permission")
       .join("roles as role", "role.id", "mapping.role_id")
       .join("permissions as permission", "permission.id", "mapping.permission_id")
       .where("role.clinic_id", clinicId)
-      .whereIn("permission.code", ["patient_credits.create", "patient_credits.apply", "finance_requests.execute"]);
-    expect(rows.filter((row) => row.role === "OWNER").map((row) => row.permission).sort()).toEqual(["finance_requests.execute", "patient_credits.apply", "patient_credits.create"]);
-    expect(rows.filter((row) => row.role === "RECEPTION").map((row) => row.permission).sort()).toEqual(["finance_requests.execute", "patient_credits.apply", "patient_credits.create"]);
-    expect(rows.filter((row) => ["DOCTOR", "CALL_CENTER"].includes(row.role))).toEqual([]);
+      .whereIn("permission.code", ["patient_credits.create", "patient_credits.apply", "finance_requests.review", "finance_requests.execute"]);
+    expect(rows.filter((row) => row.role === "OWNER").map((row) => row.permission).sort()).toEqual(["finance_requests.execute", "finance_requests.review", "patient_credits.apply", "patient_credits.create"]);
+    expect(rows.filter((row) => row.role === "RECEPTION").map((row) => row.permission).sort()).toEqual(["patient_credits.apply", "patient_credits.create"]);
+    expect(rows.filter((row) => ["DOCTOR", "CALL_CENTER", "CONFIRMATION_AGENT", "FINANCE_VIEWER"].includes(row.role))).toEqual([]);
   });
 
   it("searches immutable transaction references with exact-match priority and tenant scope", async () => {
@@ -985,6 +1449,7 @@ describe.skipIf(!enabled)("Finance V1 PostgreSQL integration", () => {
   it("binds adjustments, refunds, corrections, reversals, and approval requests to full intent", async () => {
     const intentBranchId = randomUUID();
     await db("branches").insert({ id: intentBranchId, clinic_id: clinicId, name: "Synthetic Financial Intent Branch", code: `FIN_INTENT_${intentBranchId.slice(0, 8)}`, is_active: true });
+    await db("cash_days").insert({ clinic_id: clinicId, branch_id: intentBranchId, business_date: "2026-10-13", opening_cash: "1000.00", status: "OPEN", version: 1, opened_by: ownerId, opened_at: now });
     const fixture = await createChargedPatient(["500.00", "500.00"], intentBranchId);
     const intentContext = context({ branches: [{ id: intentBranchId, name: "Synthetic Financial Intent Branch" }] });
 
@@ -995,20 +1460,21 @@ describe.skipIf(!enabled)("Finance V1 PostgreSQL integration", () => {
       await expect(service.createAdjustment(intentContext, { patientId: fixture.patientId, chargeId: fixture.charges[0].id, type: "DISCOUNT", amount: "50.00", reason: "Synthetic approved reason", idempotencyKey: adjustmentKey, ...changed })).rejects.toMatchObject({ statusCode: 409, code: "IDEMPOTENCY_KEY_REUSE" });
     }
 
-    const payment = await service.postPayment(intentContext, { patientId: fixture.patientId, branchId: intentBranchId, amount: "200.00", method: "CARD", externalReference: "SYNTHETIC-REFUND-SOURCE", allocations: [{ chargeId: fixture.charges[0].id, amount: "100.00" }, { chargeId: fixture.charges[1].id, amount: "100.00" }], idempotencyKey: `canonical-refund-source-${fixture.patientId}` });
+    const payment = await service.postPayment(intentContext, { patientId: fixture.patientId, branchId: intentBranchId, amount: "200.00", method: "CASH", externalReference: "SYNTHETIC-REFUND-SOURCE", allocations: [{ chargeId: fixture.charges[0].id, amount: "100.00" }, { chargeId: fixture.charges[1].id, amount: "100.00" }], idempotencyKey: `canonical-refund-source-${fixture.patientId}` });
     const paymentAllocations = await db("payment_allocations").where({ payment_id: payment.id }).orderBy("charge_id");
     const refundKey = `canonical-refund-${fixture.patientId}`;
-    const refund = await service.createRefund(intentContext, { paymentId: payment.id, amount: "50.00", method: "CARD", reason: "Synthetic refund reason", allocations: [{ paymentAllocationId: paymentAllocations[0].id, amount: "20.00" }, { paymentAllocationId: paymentAllocations[1].id, amount: "30.00" }], idempotencyKey: refundKey });
-    expect((await service.createRefund(intentContext, { paymentId: payment.id, amount: "50", method: "CARD", reason: "Synthetic refund reason", allocations: [{ paymentAllocationId: paymentAllocations[1].id, amount: "30" }, { paymentAllocationId: paymentAllocations[0].id, amount: "20.0" }], idempotencyKey: refundKey })).id).toBe(refund.id);
-    for (const changed of [{ amount: "40.00" }, { method: "INSTAPAY" }, { reason: "Changed refund reason" }, { allocations: [{ paymentAllocationId: paymentAllocations[0].id, amount: "50.00" }] }]) {
-      await expect(service.createRefund(intentContext, { paymentId: payment.id, amount: "50.00", method: "CARD", reason: "Synthetic refund reason", allocations: [{ paymentAllocationId: paymentAllocations[0].id, amount: "20.00" }, { paymentAllocationId: paymentAllocations[1].id, amount: "30.00" }], idempotencyKey: refundKey, ...changed })).rejects.toMatchObject({ statusCode: 409, code: "IDEMPOTENCY_KEY_REUSE" });
+    const refund = await service.createRefund(intentContext, { paymentId: payment.id, amount: "50.00", method: "CASH", reason: "Synthetic refund reason", allocations: [{ paymentAllocationId: paymentAllocations[0].id, amount: "20.00" }, { paymentAllocationId: paymentAllocations[1].id, amount: "30.00" }], idempotencyKey: refundKey });
+    expect((await service.createRefund(intentContext, { paymentId: payment.id, amount: "50", method: "CASH", reason: "Synthetic refund reason", allocations: [{ paymentAllocationId: paymentAllocations[1].id, amount: "30" }, { paymentAllocationId: paymentAllocations[0].id, amount: "20.0" }], idempotencyKey: refundKey })).id).toBe(refund.id);
+    for (const changed of [{ amount: "40.00" }, { reason: "Changed refund reason" }, { allocations: [{ paymentAllocationId: paymentAllocations[0].id, amount: "50.00" }] }]) {
+      await expect(service.createRefund(intentContext, { paymentId: payment.id, amount: "50.00", method: "CASH", reason: "Synthetic refund reason", allocations: [{ paymentAllocationId: paymentAllocations[0].id, amount: "20.00" }, { paymentAllocationId: paymentAllocations[1].id, amount: "30.00" }], idempotencyKey: refundKey, ...changed })).rejects.toMatchObject({ statusCode: 409, code: "IDEMPOTENCY_KEY_REUSE" });
     }
+    await expect(service.createRefund(intentContext, { paymentId: payment.id, amount: "50.00", method: "INSTAPAY", reason: "Synthetic refund reason", allocations: [{ paymentAllocationId: paymentAllocations[0].id, amount: "20.00" }, { paymentAllocationId: paymentAllocations[1].id, amount: "30.00" }], idempotencyKey: refundKey })).rejects.toMatchObject({ statusCode: 409, code: "REFUND_PROVIDER_RESTRICTION" });
 
-    const credit = await service.receivePrepayment(intentContext, { patientId: fixture.patientId, branchId: intentBranchId, amount: "100.00", method: "CARD", idempotencyKey: `canonical-credit-refund-source-${fixture.patientId}` });
+    const credit = await service.receivePrepayment(intentContext, { patientId: fixture.patientId, branchId: intentBranchId, amount: "100.00", method: "CASH", idempotencyKey: `canonical-credit-refund-source-${fixture.patientId}` });
     const creditRefundKey = `canonical-credit-refund-${fixture.patientId}`;
-    const creditRefund = await service.refundUnusedPrepayment(intentContext, { patientId: fixture.patientId, branchId: intentBranchId, creditId: credit.id, amount: "20.00", method: "CARD", reason: "Synthetic credit refund", externalReference: "SYNTHETIC-CRF", idempotencyKey: creditRefundKey });
-    expect((await service.refundUnusedPrepayment(intentContext, { patientId: fixture.patientId, branchId: intentBranchId, creditId: credit.id, amount: "20", method: "CARD", reason: "Synthetic credit refund", externalReference: "SYNTHETIC-CRF", idempotencyKey: creditRefundKey })).id).toBe(creditRefund.id);
-    await expect(service.refundUnusedPrepayment(intentContext, { patientId: fixture.patientId, branchId: intentBranchId, creditId: credit.id, amount: "20.00", method: "CARD", reason: "Changed credit refund", externalReference: "SYNTHETIC-CRF", idempotencyKey: creditRefundKey })).rejects.toMatchObject({ statusCode: 409, code: "IDEMPOTENCY_KEY_REUSE" });
+    const creditRefund = await service.refundUnusedPrepayment(intentContext, { patientId: fixture.patientId, branchId: intentBranchId, creditId: credit.id, amount: "20.00", method: "CASH", reason: "Synthetic credit refund", externalReference: "SYNTHETIC-CRF", idempotencyKey: creditRefundKey });
+    expect((await service.refundUnusedPrepayment(intentContext, { patientId: fixture.patientId, branchId: intentBranchId, creditId: credit.id, amount: "20", method: "CASH", reason: "Synthetic credit refund", externalReference: "SYNTHETIC-CRF", idempotencyKey: creditRefundKey })).id).toBe(creditRefund.id);
+    await expect(service.refundUnusedPrepayment(intentContext, { patientId: fixture.patientId, branchId: intentBranchId, creditId: credit.id, amount: "20.00", method: "CASH", reason: "Changed credit refund", externalReference: "SYNTHETIC-CRF", idempotencyKey: creditRefundKey })).rejects.toMatchObject({ statusCode: 409, code: "IDEMPOTENCY_KEY_REUSE" });
 
     const directPayment = await service.postPayment(intentContext, { patientId: fixture.patientId, branchId: intentBranchId, amount: "10.00", method: "CARD", externalReference: "OLD-REFERENCE", allocations: [{ chargeId: fixture.charges[1].id, amount: "10.00" }], idempotencyKey: `canonical-direct-source-${fixture.patientId}` });
     const correctionKey = `canonical-reference-correction-${fixture.patientId}`;

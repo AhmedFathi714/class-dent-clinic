@@ -33,6 +33,7 @@ export class JourneyController {
   createOrthodonticCase = this.handle((req) => this.service.createOrthodonticCase(this.context(req), String(req.params.id), this.body(req)), 201);
   requestOrthodonticDiagnostic = this.handle((req) => this.service.requestOrthodonticDiagnostic(this.context(req), String(req.params.id), this.body(req)), 201);
   linkOrthodonticDiagnosticResult = this.handle((req) => this.service.linkOrthodonticDiagnosticResult(this.context(req), String(req.params.id), String(req.params.requestId), this.body(req)), 201);
+  recordOrthodonticPaperDiagnosticResult = this.handle((req) => this.service.recordOrthodonticPaperDiagnosticResult(this.context(req), String(req.params.id), String(req.params.requestId), this.body(req)), 201);
   reviewOrthodonticDiagnostic = this.handle((req) => this.service.reviewOrthodonticDiagnostic(this.context(req), String(req.params.id), String(req.params.requestId), this.body(req)));
   proposeOrthodonticTreatment = this.handle((req) => this.service.proposeOrthodonticTreatment(this.context(req), String(req.params.id), this.body(req)), 201);
   transitionOrthodonticCase = this.handle((req) => this.service.transitionOrthodonticCase(this.context(req), String(req.params.id), this.body(req)));

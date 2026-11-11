@@ -22,6 +22,7 @@ import {
   APPOINTMENT_PURPOSES,
   APPOINTMENT_SOURCES,
   FOLLOW_UP_SPECIALIZATIONS,
+  ORTHODONTIC_CONTEXT_PURPOSES,
   PAYMENT_METHODS,
   type AppointmentPurpose,
   type AppointmentSource,
@@ -44,6 +45,7 @@ const INSIDE_CLINIC_STATES = [
   "READY_FOR_CHECKOUT",
 ] as const;
 const APPOINTMENT_REQUEST_CANONICAL_VERSION = 1;
+const ORTHODONTIC_CONTEXT_PURPOSE_SET = new Set<string>(ORTHODONTIC_CONTEXT_PURPOSES);
 
 export class JourneyService {
   constructor(
@@ -1402,7 +1404,19 @@ export class JourneyService {
       );
       return {
         scope: "all",
-        items: rows.map((row: any) => ({
+        items: rows.map((row: any) => {
+          const pendingDiagnosticCount = Number(row.pending_diagnostic_count ?? 0);
+          const waitingReviewCount = Number(row.waiting_review_count ?? 0);
+          const nextAction = waitingReviewCount > 0
+            ? "مراجعة نتيجة الأشعة"
+            : pendingDiagnosticCount > 0
+              ? "استلام أو ربط نتيجة الأشعة"
+              : !row.has_current_proposal
+                ? "استكمال التقييم ومقترح العلاج"
+                : row.next_appointment_at
+                  ? "متابعة محجوزة"
+                  : "تحديد الخطوة التالية";
+          return ({
           caseId: row.case_id,
           appointmentId: row.appointment_id,
           patientId: row.patient_id,
@@ -1415,7 +1429,10 @@ export class JourneyService {
             : null,
           nextAppointmentAt: row.next_appointment_at,
           lastFollowUpAt: row.last_follow_up_at,
-        })),
+          pendingDiagnosticCount,
+          waitingReviewCount,
+          nextAction,
+        });}),
       };
     }
     const timezone = await this.timezone(context.clinic.id);
@@ -1492,9 +1509,7 @@ export class JourneyService {
     );
     if (
       !data ||
-      !["ORTHODONTIC_EXAM", "ORTHODONTIC_FOLLOW_UP"].includes(
-        data.appointment.purpose,
-      )
+      !ORTHODONTIC_CONTEXT_PURPOSE_SET.has(data.appointment.purpose)
     )
       throw this.notFound("ORTHODONTIC_WORKSPACE_NOT_FOUND");
     this.assertBranch(context, data.appointment.branch_id);
@@ -1563,9 +1578,7 @@ export class JourneyService {
       );
       if (
         !appointment ||
-        !["ORTHODONTIC_EXAM", "ORTHODONTIC_FOLLOW_UP"].includes(
-          appointment.purpose,
-        )
+        !ORTHODONTIC_CONTEXT_PURPOSE_SET.has(appointment.purpose)
       )
         throw this.notFound("ORTHODONTIC_WORKSPACE_NOT_FOUND");
       const orthodonticCase = await repo.createOrthodonticCase({
@@ -1625,6 +1638,25 @@ export class JourneyService {
       const linked=await repo.linkOrthodonticDiagnosticResult({clinicId:context.clinic.id,caseId:orthodonticCase.id,requestId:request,attachmentId,expectedCaseVersion,actorUserId:context.user.id,now:this.now()});
       if(!linked)throw this.conflict("ORTHODONTIC_CASE_VERSION_CONFLICT");
       return {id:linked.result.id,requestId:request,attachmentId,caseVersion:linked.caseVersion};
+    });
+  }
+  async recordOrthodonticPaperDiagnosticResult(context:AuthContext,appointmentId:string,requestId:string,input:Record<string,unknown>){
+    this.requireAny(context,["clinical.visit.edit","visits.edit"]);
+    this.require(context,"patients.view_clinical");
+    this.rejectUnexpected(input,["expectedCaseVersion","title","documentDate","note"]);
+    const expectedCaseVersion=this.integer(input.expectedCaseVersion,"expectedCaseVersion");
+    const request=this.uuid(requestId,"requestId");
+    const title=this.requiredText(input.title,180);
+    const documentDate=input.documentDate==null||input.documentDate===""?null:this.date(input.documentDate);
+    const note=this.optionalText(input.note,2000);
+    return this.repository.transaction(async(repo)=>{
+      const {orthodonticCase}=await this.orthodonticMutationTarget(repo,context,appointmentId,expectedCaseVersion,[["clinical.visit.edit","visits.edit"]]);
+      const diagnostic=await repo.diagnosticRequestForCase(context.clinic.id,orthodonticCase.id,request,true);
+      if(!diagnostic)throw this.notFound("ORTHODONTIC_DIAGNOSTIC_NOT_FOUND");
+      if(!["REQUESTED","RESULT_ATTACHED"].includes(diagnostic.status))throw this.conflict("ORTHODONTIC_DIAGNOSTIC_RESULT_STATE_CONFLICT");
+      const created=await repo.createOrthodonticPaperDiagnosticResult({clinicId:context.clinic.id,caseId:orthodonticCase.id,requestId:request,expectedCaseVersion,title,documentDate,note,actorUserId:context.user.id,now:this.now()});
+      if(!created)throw this.conflict("ORTHODONTIC_CASE_VERSION_CONFLICT");
+      return {id:created.result.id,requestId:request,evidenceKind:"PAPER" as const,title:created.result.title,documentDate:created.result.document_date?calendarDate(created.result.document_date):null,note:created.result.note??null,receivedAt:created.result.received_at,caseVersion:created.caseVersion};
     });
   }
   async reviewOrthodonticDiagnostic(context:AuthContext,appointmentId:string,requestId:string,input:Record<string,unknown>){
@@ -3886,7 +3918,7 @@ export class JourneyService {
   private async orthodonticMutationTarget(repo:KnexJourneyRepository,context:AuthContext,appointmentValue:string,expectedCaseVersion:number,permissionGroups:string[][]){
     const appointmentId=this.uuid(appointmentValue,"appointmentId");
     const appointment=await repo.lockAuthorizedDoctorAppointmentMutation(context.clinic.id,appointmentId,context.user.id,permissionGroups);
-    if(!appointment||!["ORTHODONTIC_EXAM","ORTHODONTIC_FOLLOW_UP"].includes(appointment.purpose))throw this.notFound("ORTHODONTIC_WORKSPACE_NOT_FOUND");
+    if(!appointment||!ORTHODONTIC_CONTEXT_PURPOSE_SET.has(appointment.purpose))throw this.notFound("ORTHODONTIC_WORKSPACE_NOT_FOUND");
     const orthodonticCase=await repo.lockActiveOrthodonticCase(context.clinic.id,appointment.patient_id);
     if(!orthodonticCase||orthodonticCase.responsible_doctor_id!==appointment.doctor_id||orthodonticCase.origin_branch_id!==appointment.branch_id)throw this.notFound("ORTHODONTIC_CASE_NOT_FOUND");
     if(Number(orthodonticCase.version)!==expectedCaseVersion)throw this.conflict("ORTHODONTIC_CASE_VERSION_CONFLICT");
@@ -3905,13 +3937,13 @@ export class JourneyService {
         ["patient_documents.download_clinical"],
       ],
     );
-    if(!appointment||!["ORTHODONTIC_EXAM","ORTHODONTIC_FOLLOW_UP"].includes(appointment.purpose))throw this.notFound("ORTHODONTIC_WORKSPACE_NOT_FOUND");
+    if(!appointment||!ORTHODONTIC_CONTEXT_PURPOSE_SET.has(appointment.purpose))throw this.notFound("ORTHODONTIC_WORKSPACE_NOT_FOUND");
     const orthodonticCase=await repo.lockActiveOrthodonticCase(context.clinic.id,appointment.patient_id);
     if(!orthodonticCase||orthodonticCase.responsible_doctor_id!==appointment.doctor_id||orthodonticCase.origin_branch_id!==appointment.branch_id)throw this.notFound("ORTHODONTIC_CASE_NOT_FOUND");
     if(Number(orthodonticCase.version)!==expectedCaseVersion)throw this.conflict("ORTHODONTIC_CASE_VERSION_CONFLICT");
     return {appointment,orthodonticCase};
   }
-  private diagnosticProjection(row:any,caseVersion:number,includeResults=true){return {id:row.id,caseId:row.case_id,requestedStudy:row.requested_study,clinicalReason:row.clinical_reason,status:row.status,reviewValid:row.status==="REVIEWED"&&row.has_available_result===true,reviewedFindings:row.reviewed_findings??null,reviewedAt:row.reviewed_at??null,createdAt:row.created_at,caseVersion,results:includeResults?(row.results??[]).map((result:any)=>({id:result.id,attachmentId:result.attachment_id,title:result.title,category:result.category,documentDate:result.document_date?calendarDate(result.document_date):null,linkedAt:result.linked_at})):[]};}
+  private diagnosticProjection(row:any,caseVersion:number,includeResults=true){return {id:row.id,caseId:row.case_id,requestedStudy:row.requested_study,clinicalReason:row.clinical_reason,status:row.status,reviewValid:row.status==="REVIEWED"&&row.has_available_result===true,reviewedFindings:row.reviewed_findings??null,reviewedAt:row.reviewed_at??null,createdAt:row.created_at,caseVersion,results:[...(includeResults?(row.results??[]).map((result:any)=>({id:result.id,evidenceKind:"DIGITAL",attachmentId:result.attachment_id,title:result.title,category:result.category,documentDate:result.document_date?calendarDate(result.document_date):null,note:null,linkedAt:result.linked_at})):[]),...(row.paperResults??[]).map((result:any)=>({id:result.id,evidenceKind:"PAPER",attachmentId:null,title:result.title,category:null,documentDate:result.document_date?calendarDate(result.document_date):null,note:result.note??null,linkedAt:result.received_at}))]};}
   private proposalProjection(row:any,caseVersion:number){return {id:row.id,caseId:row.case_id,version:Number(row.version),status:row.status,proposedTreatment:row.proposed_treatment,expectedDurationMonths:Number(row.expected_duration_months),followUpIntervalDays:Number(row.follow_up_interval_days),followUpDurationMinutes:Number(row.follow_up_duration_minutes),createdAt:row.created_at,caseVersion};}
   private visitDraft(input: Record<string, unknown>): VisitDraftInput {
     if (input.paymentNotes !== undefined) throw this.invalid("paymentNotes");

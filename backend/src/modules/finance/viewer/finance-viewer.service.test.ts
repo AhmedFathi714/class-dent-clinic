@@ -29,9 +29,12 @@ function repository(): FinanceViewerRepository {
 
 describe("FinanceViewerService", () => {
   it("returns exact receipt arithmetic without subtracting later reversals", async () => {
-    const service = new FinanceViewerService(repository());
+    const reads = repository();
+    const service = new FinanceViewerService(reads);
     await expect(service.overview(context(), { from: "2026-11-01", to: "2026-11-04", branchId: branchA }))
       .resolves.toMatchObject({ moneyReceived: "150.00", eventTotals: { PAYMENT_REVERSAL: "20.00" } });
+    expect(reads.overview).toHaveBeenCalledWith(expect.objectContaining({ canReviewFinanceRequests: false }));
+
   });
 
   it("fails closed before repository access for missing permission, mixed roles or a revoked branch", async () => {

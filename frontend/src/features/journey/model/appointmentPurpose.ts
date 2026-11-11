@@ -2,7 +2,7 @@ import type { AppointmentPurpose } from '../api/journeyApi'
 
 export const appointmentPurposeLabels: Record<AppointmentPurpose, string> = {
   DENTAL_EXAM: 'كشف أسنان',
-  ORTHODONTIC_EXAM: 'كشف تقويم',
+  ORTHODONTIC_EXAM: 'كشف تقويم (حجز تاريخي)',
   GENERAL_FOLLOW_UP: 'متابعة عامة',
   ORTHODONTIC_FOLLOW_UP: 'متابعة تقويم',
   PROSTHODONTIC_FOLLOW_UP: 'متابعة تركيبات',

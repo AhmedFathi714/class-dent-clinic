@@ -24,10 +24,14 @@ const requestTypeLabels: Record<FinanceApprovalRequest['request_type'], string> 
 export function financeRequestActions(request: FinanceApprovalRequest, can: (permission: Permission) => boolean) {
   const pending = request.status === 'PENDING'
   const executable = request.status === 'APPROVED' || request.status === 'READY_TO_EXECUTE'
+  const isInstapayRefund = (request.request_type === 'PAYMENT_REFUND' || request.request_type === 'CREDIT_REFUND') && request.payment_method === 'INSTAPAY'
+  const canExecute = can('finance_requests.execute')
   return {
     approve: pending && can('finance_requests.review'),
     reject: pending && can('finance_requests.review'),
-    execute: executable && can('finance_requests.execute'),
+    recordSettlement: isInstapayRefund && request.status === 'APPROVED' && !request.external_settlement_id && canExecute,
+    reconcile: isInstapayRefund && request.status === 'APPROVED' && Boolean(request.external_settlement_id) && canExecute,
+    execute: executable && canExecute && (!isInstapayRefund || (request.status === 'READY_TO_EXECUTE' && request.external_reconciliation_outcome === 'MATCHED')),
   }
 }
 
@@ -36,7 +40,17 @@ export function financeRequestConfirmation(request: FinanceApprovalRequest, acti
     ? `${request.patient_name}${request.patient_file_number ? ` · ${request.patient_file_number}` : ''}`
     : request.patient_file_number ?? 'غير مرتبط بمريض'
   const source = request.source_payment_reference ?? request.source_credit_reference ?? 'لا يوجد مرجع مصدر متاح'
-  const status = request.status === 'PENDING' ? 'في انتظار المراجعة' : 'معتمد — لم يُنفذ بعد'
+  const status = request.status === 'PENDING'
+    ? 'في انتظار المراجعة'
+    : request.payment_method === 'INSTAPAY' && !request.external_settlement_id
+      ? 'معتمد — في انتظار التحويل الخارجي'
+      : request.payment_method === 'INSTAPAY' && request.external_reconciliation_outcome === 'DISCREPANCY'
+        ? 'التحويل مسجل — توجد مطابقة بفارق وتحتاج مراجعة'
+        : request.payment_method === 'INSTAPAY' && request.external_reconciliation_outcome === 'MATCHED'
+          ? 'مطابق — جاهز للترحيل'
+          : request.payment_method === 'INSTAPAY'
+            ? 'التحويل مسجل — في انتظار المطابقة'
+          : 'معتمد — لم يُنفذ بعد'
   const amount = `${request.amount} ج.م`
   const method = request.payment_method ? methodLabels[request.payment_method] : 'غير محددة في الطلب'
   const requestLabel = requestTypeLabels[request.request_type]
@@ -46,10 +60,14 @@ export function financeRequestConfirmation(request: FinanceApprovalRequest, acti
     confirmLabel: action === 'APPROVE' ? 'اعتماد الطلب فقط' : isRefund ? 'تنفيذ الاسترداد' : 'تنفيذ الحركة المعتمدة',
     effect: action === 'APPROVE'
       ? isRefund
-        ? 'الاعتماد لا يعيد المال للمريض. التنفيذ المالي خطوة منفصلة ومصرح بها.'
+        ? request.payment_method === 'INSTAPAY'
+          ? 'الاعتماد لا يعيد المال ولا يغيّر الرصيد. التحويل يتم خارج النظام ثم يُسجل ويُطابق قبل الترحيل.'
+          : 'الاعتماد لا يعيد المال للمريض. التنفيذ المالي خطوة منفصلة ومصرح بها.'
         : 'الاعتماد يغيّر حالة الطلب فقط ولا ينفذ أثرًا ماليًا. التنفيذ خطوة منفصلة ومصرح بها.'
       : isRefund
-        ? `سيتم تنفيذ أثر مالي بقيمة ${amount} باستخدام ${method}. راجع البيانات قبل التأكيد.`
+        ? request.payment_method === 'INSTAPAY'
+          ? `سيتم ترحيل استرداد ${amount} بعد دليل تحويل ومطابقة بشرية. هذا ليس تحققًا آليًا من InstaPay.`
+          : `سيتم تنفيذ أثر مالي بقيمة ${amount} باستخدام ${method}. راجع البيانات قبل التأكيد.`
         : `سيتم تنفيذ ${requestLabel} بأثر مالي قدره ${amount} باستخدام ${method}. راجع البيانات قبل التأكيد.`,
     details: [
       ['المريض', patient],

@@ -150,7 +150,6 @@ const receptionPermissions = [
   "expense_categories.view",
   "finance_requests.view",
   "finance_requests.create",
-  "finance_requests.execute",
   "notifications.view",
   "patient_documents.list",
   "patient_documents.upload_administrative",

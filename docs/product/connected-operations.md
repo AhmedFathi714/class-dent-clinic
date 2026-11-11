@@ -8,7 +8,7 @@
 | 28-day orthodontic / 14-day prosthodontic follow-up | CLIENT/DOCTOR-APPROVED RULE | Explicit Visit recommendation; defaults are editable | Calendar-date proposal only. No automatic booking. |
 | Work-center grouping and snooze | PROPOSED TECHNICAL DEFAULT | Existing source tasks plus per-user snooze metadata | Snooze never changes the source state and must be revalidated when it expires. |
 | Provider delivery | UNRESOLVED POLICY | No approved provider is configured | Persist intent/history, but keep external sending disabled. A guarded test sink is not provider sandbox proof. |
-| Cross-method refund | UNRESOLVED POLICY | Same-method execution only | Cross-method execution remains unavailable until an explicit policy is approved. |
+| Refund payout method | OWNER-APPROVED V1 RULE | Source-linked Refund request + Cash Day or protected InstaPay settlement evidence | Payout is `CASH` or `INSTAPAY`. Cash collections refund to Cash, InstaPay collections refund to InstaPay, and unknown Card/Wallet/Bank policies fail closed; V1 has no manual Owner policy override. InstaPay stays pending until manual evidence and independent statement reconciliation pass. |
 | Competitor workflow patterns | COMPETITOR REFERENCE | External help material | May inform hierarchy and interaction only; never overrides Class Dent rules. |
 
 ## Finance formula/source map
@@ -30,7 +30,7 @@
 | Requirement | Existing implementation | Actual gap | Planned correction | Test/evidence |
 | --- | --- | --- | --- | --- |
 | Financial invariants | Exact-money helpers, balance views, DB guards, agreement obligations | No unified collection read model | Read-only collection projection from canonical balances/requests | Isolated Finance reconciliation |
-| Current reported UX defects | Dedicated orthodontic workspace, same-method refund, actual request list | Must remain regression-covered | Keep scoped DOM/API regression assertions | Doctor + Finance Playwright |
+| Current reported UX defects | Dedicated orthodontic workspace, two-method Refund payout, actual request list | Must remain regression-covered | Keep scoped DOM/API regression assertions | Doctor + Finance Playwright |
 | Connected work center | Follow-ups, Reception handoffs and notifications exist separately | No role-scoped combined queue or snooze | Aggregate sources without duplicating task state | Tenant/role/dedup/snooze integration |
 | Delivery lifecycle | Human contact attempts only | No durable outbound intent/provider status | Outbox + append-only events; disabled provider outside guarded tests | Restart/dedup/failure/opt-out tests |
 | Appointment waitlist | Missing | Suitable-slot queue absent | Explicit waitlist request, match and booking handoff | Concurrent booking test |

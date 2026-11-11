@@ -219,6 +219,7 @@ export class KnexFinanceRepository {
 
   creditByKey(clinicId: string, key: string) { return this.connection("patient_credits").where({ clinic_id: clinicId, idempotency_key: key }).first(); }
   creditById(clinicId: string, id: string) { return this.connection("patient_credits").where({ clinic_id: clinicId, id }).first(); }
+  lockCredit(clinicId: string, id: string) { return this.connection("patient_credits").where({ clinic_id: clinicId, id }).forUpdate().first(); }
   patientCreditIds(clinicId: string, patientId: string, creditIds: string[]) { if (!creditIds.length) return Promise.resolve([] as string[]); return this.connection("patient_credits").where({ clinic_id: clinicId, patient_id: patientId }).whereIn("id", [...new Set(creditIds)]).pluck("id") as Promise<string[]>; }
   async createCredit(input: Row) { const [row] = await this.connection("patient_credits").insert(input).returning("*"); await this.audit(input.clinic_id, input.created_by, "PATIENT_PREPAYMENT_RECEIVED", "PATIENT_CREDIT", row.id, { referenceNumber: row.reference_number, patientId: row.patient_id, branchId: row.branch_id, amount: money(row.amount), method: row.method }); return row; }
   creditApplicationByKey(clinicId: string, key: string) { return this.connection("patient_credit_applications").where({ clinic_id: clinicId, idempotency_key: key }).first(); }
@@ -230,11 +231,65 @@ export class KnexFinanceRepository {
   }
   async createCreditApplication(input: Row, allocations: Array<{credit_id:string;charge_id:string;amount:string}>) { const [row]=await this.connection("patient_credit_applications").insert(input).returning("*"); await this.connection("patient_credit_application_allocations").insert(allocations.map(value=>({clinic_id:input.clinic_id,patient_id:input.patient_id,application_id:row.id,...value}))); await this.audit(input.clinic_id,input.created_by,"PATIENT_CREDIT_APPLIED","PATIENT_CREDIT_APPLICATION",row.id,{referenceNumber:row.reference_number,patientId:row.patient_id,amount:money(row.amount),sourceCount:new Set(allocations.map(value=>value.credit_id)).size,chargeCount:new Set(allocations.map(value=>value.charge_id)).size}); return row; }
   async createCreditRefund(input: Row) { const [row]=await this.connection("patient_credit_refunds").insert(input).returning("*"); await this.audit(input.clinic_id,input.created_by,"PATIENT_CREDIT_REFUNDED","PATIENT_CREDIT_REFUND",row.id,{referenceNumber:row.reference_number,patientId:row.patient_id,creditId:row.credit_id,amount:money(row.amount),method:row.method}); return row; }
+  refundSourcePolicyById(clinicId:string,id:string,lock=false){const query=this.connection("finance_refund_source_policies").where({clinic_id:clinicId,id});if(lock)query.forUpdate();return query.first();}
+  latestRefundSourcePolicy(clinicId:string,sourceType:"PAYMENT"|"PATIENT_CREDIT",sourceId:string,lock=false){const column=sourceType==="PAYMENT"?"source_payment_id":"source_credit_id";const query=this.connection("finance_refund_source_policies").where({clinic_id:clinicId,[column]:sourceId}).orderBy("revision","desc");if(lock)query.forUpdate();return query.first();}
+  async createSystemRefundSourcePolicy(input:Row){
+    const sourceType=input.source_type as "PAYMENT"|"PATIENT_CREDIT",sourceId=String(input.source_id);
+    const source=sourceType==="PAYMENT"?await this.lockPayment(input.clinic_id,sourceId):await this.lockCredit(input.clinic_id,sourceId);
+    if(!source)throw new Error("Refund policy source is unavailable");
+    const restriction=source.method==="CASH"?"CASH_ONLY":source.method==="INSTAPAY"?"INSTAPAY_ONLY":"UNKNOWN";
+    const rowInput={clinic_id:input.clinic_id,branch_id:source.branch_id,patient_id:source.patient_id,source_payment_id:sourceType==="PAYMENT"?source.id:null,source_credit_id:sourceType==="PATIENT_CREDIT"?source.id:null,collection_method:source.method,restriction,provenance:"SYSTEM_V1",documentation_reference:null,reason:null,revision:1,idempotency_key:`refund-policy:${sourceType}:${source.id}:v1`,recorded_by:input.recorded_by,recorded_at:input.recorded_at};
+    const[row]=await this.connection("finance_refund_source_policies").insert(rowInput).returning("*");
+    await this.audit(rowInput.clinic_id,rowInput.recorded_by,"REFUND_SOURCE_POLICY_RECORDED","FINANCE_REFUND_SOURCE_POLICY",row.id,{branchId:rowInput.branch_id,patientId:rowInput.patient_id,sourcePaymentId:rowInput.source_payment_id,sourceCreditId:rowInput.source_credit_id,collectionMethod:rowInput.collection_method,restriction:rowInput.restriction,provenance:rowInput.provenance,revision:rowInput.revision});
+    return row;
+  }
   financeRequestByKey(clinicId:string,key:string){return this.connection("finance_approval_requests").where({clinic_id:clinicId,idempotency_key:key}).first();}
   lockFinanceRequest(clinicId:string,id:string){return this.connection("finance_approval_requests").where({clinic_id:clinicId,id}).forUpdate().first();}
-  listFinanceRequests(clinicId:string,branchIds:string[],status?:string,patientId?:string){const query=this.connection("finance_approval_requests as request").select("request.*","category.name as category_name","patient.full_name as patient_name","patient.file_number as patient_file_number","source_payment.reference_number as source_payment_reference","source_credit.reference_number as source_credit_reference","requester.display_name as requested_by_name","approver.display_name as approved_by_name","executor.display_name as executed_by_name").leftJoin("expense_categories as category",function(){this.on("category.id","=","request.category_id").andOn("category.clinic_id","=","request.clinic_id");}).leftJoin("patients as patient",function(){this.on("patient.id","=","request.patient_id").andOn("patient.clinic_id","=","request.clinic_id");}).leftJoin("payments as source_payment",function(){this.on("source_payment.id","=","request.source_payment_id").andOn("source_payment.clinic_id","=","request.clinic_id");}).leftJoin("patient_credits as source_credit",function(){this.on("source_credit.id","=","request.source_credit_id").andOn("source_credit.clinic_id","=","request.clinic_id");}).join("users as requester",function(){this.on("requester.id","=","request.requested_by").andOn("requester.clinic_id","=","request.clinic_id");}).leftJoin("users as approver",function(){this.on("approver.id","=","request.approved_by").andOn("approver.clinic_id","=","request.clinic_id");}).leftJoin("users as executor",function(){this.on("executor.id","=","request.executed_by").andOn("executor.clinic_id","=","request.clinic_id");}).where("request.clinic_id",clinicId).whereIn("request.branch_id",branchIds);if(status)query.andWhere("request.status",status);if(patientId)query.andWhere("request.patient_id",patientId);return query.orderBy("request.created_at","desc").orderBy("request.id","desc");}
+  listFinanceRequests(clinicId:string,branchIds:string[],status?:string|string[],patientId?:string){
+    const latestReconciliation = this.connection("finance_external_refund_reconciliations")
+      .distinctOn(["clinic_id", "settlement_id"])
+      .select("id", "clinic_id", "settlement_id", "outcome", "statement_reference_masked", "reconciled_at")
+      .orderBy("clinic_id")
+      .orderBy("settlement_id")
+      .orderBy("created_at", "desc")
+      .orderBy("id", "desc")
+      .as("external_reconciliation");
+    const query=this.connection("finance_approval_requests as request")
+      .select(
+        "request.*","category.name as category_name","patient.full_name as patient_name","patient.file_number as patient_file_number",
+        "source_payment.reference_number as source_payment_reference","source_credit.reference_number as source_credit_reference",
+        "requester.display_name as requested_by_name","approver.display_name as approved_by_name","executor.display_name as executed_by_name",
+        "external_settlement.id as external_settlement_id","external_settlement.outcome as external_settlement_outcome",
+        "external_settlement.transfer_reference_masked as external_transfer_reference_masked",
+        "external_settlement.recipient_identifier_masked as external_recipient_identifier_masked",
+        "external_settlement.sending_account_masked as external_sending_account_masked",
+        "external_settlement.transferred_at as external_transferred_at",
+        "external_reconciliation.id as external_reconciliation_id","external_reconciliation.outcome as external_reconciliation_outcome",
+        "external_reconciliation.statement_reference_masked as external_statement_reference_masked",
+        "external_reconciliation.reconciled_at as external_reconciled_at",
+      )
+      .leftJoin("expense_categories as category",function(){this.on("category.id","=","request.category_id").andOn("category.clinic_id","=","request.clinic_id");})
+      .leftJoin("patients as patient",function(){this.on("patient.id","=","request.patient_id").andOn("patient.clinic_id","=","request.clinic_id");})
+      .leftJoin("payments as source_payment",function(){this.on("source_payment.id","=","request.source_payment_id").andOn("source_payment.clinic_id","=","request.clinic_id");})
+      .leftJoin("patient_credits as source_credit",function(){this.on("source_credit.id","=","request.source_credit_id").andOn("source_credit.clinic_id","=","request.clinic_id");})
+      .join("users as requester",function(){this.on("requester.id","=","request.requested_by").andOn("requester.clinic_id","=","request.clinic_id");})
+      .leftJoin("users as approver",function(){this.on("approver.id","=","request.approved_by").andOn("approver.clinic_id","=","request.clinic_id");})
+      .leftJoin("users as executor",function(){this.on("executor.id","=","request.executed_by").andOn("executor.clinic_id","=","request.clinic_id");})
+      .leftJoin("finance_external_refund_settlements as external_settlement",function(){this.on("external_settlement.request_id","=","request.id").andOn("external_settlement.clinic_id","=","request.clinic_id").andOnVal("external_settlement.outcome","=","COMPLETED");})
+      .leftJoin(latestReconciliation,function(){this.on("external_reconciliation.settlement_id","=","external_settlement.id").andOn("external_reconciliation.clinic_id","=","request.clinic_id");})
+      .where("request.clinic_id",clinicId).whereIn("request.branch_id",branchIds);
+    if(Array.isArray(status))query.whereIn("request.status",status);else if(status)query.andWhere("request.status",status);
+    if(patientId)query.andWhere("request.patient_id",patientId);
+    return query.orderBy("request.created_at","desc").orderBy("request.id","desc");
+  }
   async createFinanceRequest(input:Row){const[row]=await this.connection("finance_approval_requests").insert(input).returning("*");await this.audit(input.clinic_id,input.requested_by,"FINANCE_REQUEST_CREATED","FINANCE_REQUEST",row.id,{requestType:row.request_type,branchId:row.branch_id,patientId:row.patient_id??null,amount:money(row.amount),version:row.request_version});return row;}
   async updateFinanceRequest(clinicId:string,id:string,fields:Row,actor:string,action:string){const[row]=await this.connection("finance_approval_requests").where({clinic_id:clinicId,id}).update(fields).returning("*");if(row)await this.audit(clinicId,actor,action,"FINANCE_REQUEST",id,{status:row.status,requestType:row.request_type,version:row.request_version,resultingEntityType:row.resulting_entity_type??null,resultingEntityId:row.resulting_entity_id??null});return row??null;}
+  externalRefundSettlementByKey(clinicId:string,key:string){return this.connection("finance_external_refund_settlements").where({clinic_id:clinicId,idempotency_key:key}).first();}
+  completedExternalRefundSettlement(clinicId:string,requestId:string,lock=false){const query=this.connection("finance_external_refund_settlements").where({clinic_id:clinicId,request_id:requestId,outcome:"COMPLETED"});if(lock)query.forUpdate();return query.first();}
+  async createExternalRefundSettlement(input:Row){const[row]=await this.connection("finance_external_refund_settlements").insert(input).returning("*");await this.audit(input.clinic_id,input.recorded_by,"EXTERNAL_REFUND_SETTLEMENT_RECORDED","FINANCE_EXTERNAL_REFUND_SETTLEMENT",row.id,{requestId:input.request_id,branchId:input.branch_id,provider:input.provider,outcome:input.outcome,amount:money(input.amount),currency:input.currency,transferReferenceMasked:input.transfer_reference_masked??null});return row;}
+  externalRefundReconciliationByKey(clinicId:string,key:string){return this.connection("finance_external_refund_reconciliations").where({clinic_id:clinicId,idempotency_key:key}).first();}
+  latestExternalRefundReconciliation(clinicId:string,settlementId:string,lock=false){const query=this.connection("finance_external_refund_reconciliations").where({clinic_id:clinicId,settlement_id:settlementId}).orderBy("created_at","desc").orderBy("id","desc");if(lock)query.forUpdate();return query.first();}
+  async createExternalRefundReconciliation(input:Row){const[row]=await this.connection("finance_external_refund_reconciliations").insert(input).returning("*");await this.audit(input.clinic_id,input.reconciled_by,"EXTERNAL_REFUND_RECONCILIATION_RECORDED","FINANCE_EXTERNAL_REFUND_RECONCILIATION",row.id,{requestId:input.request_id,settlementId:input.settlement_id,branchId:input.branch_id,outcome:input.outcome,statementReferenceMasked:input.statement_reference_masked});return row;}
   expenseCategory(clinicId:string,id:string){return this.connection("expense_categories").where({clinic_id:clinicId,id,status:"ACTIVE"}).first();}
   expenseByKey(clinicId:string,key:string){return this.connection("expenses").where({clinic_id:clinicId,idempotency_key:key}).first();}
   async createExpense(input:Row){const[row]=await this.connection("expenses").insert(input).returning("*");await this.audit(input.clinic_id,input.created_by,"EXPENSE_CREATED","EXPENSE",row.id,{referenceNumber:row.reference_number,branchId:row.branch_id,amount:money(row.amount),method:row.method});return row;}

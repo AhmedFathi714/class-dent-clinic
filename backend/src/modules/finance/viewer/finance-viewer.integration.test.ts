@@ -76,7 +76,7 @@ describe.skipIf(!runDatabaseTests)("Finance Viewer PostgreSQL and HTTP authoriza
         EXPENSE: "25.00",
         CASH_MOVEMENT_IN: "10.00",
       },
-      pendingApprovals: [{ status: "PENDING", count: 1 }],
+      pendingApprovals: [],
     });
     expect(overview.cashDays).toEqual([expect.objectContaining({ branchName: "Viewer Branch A", businessDate: "2026-11-03", status: "OPEN" })]);
     expect(JSON.stringify(overview)).not.toContain("999.00");

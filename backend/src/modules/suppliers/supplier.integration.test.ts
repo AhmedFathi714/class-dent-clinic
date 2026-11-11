@@ -193,6 +193,14 @@ describe.skipIf(!enabled)("Supplier finance PostgreSQL integration", () => {
     if (expenseIds.length) await db("audit_logs").whereIn("entity_id", expenseIds).delete();
     if (expenseIds.length) await db("expenses").whereIn("id", expenseIds).delete();
     if (commandKeys.length) await db("finance_idempotency_commands").whereIn("idempotency_key", commandKeys).delete();
+    if (branchIds.length && await db.schema.hasTable("finance_refund_source_policies")) {
+      await db.raw("ALTER TABLE finance_refund_source_policies DISABLE TRIGGER finance_refund_source_policies_immutable");
+      try {
+        await db("finance_refund_source_policies").whereIn("branch_id", branchIds).delete();
+      } finally {
+        await db.raw("ALTER TABLE finance_refund_source_policies ENABLE TRIGGER finance_refund_source_policies_immutable");
+      }
+    }
     if (branchIds.length) await db("audit_logs").whereIn("branch_id", branchIds).delete();
     await db("user_branches").whereIn("user_id", [ownerId, secondOwnerId]).where({ branch_id: branchId }).delete();
     await db("user_roles").where({ user_id: secondOwnerId }).delete();
@@ -463,7 +471,7 @@ describe.skipIf(!enabled)("Supplier finance PostgreSQL integration", () => {
 
   it("serializes a supplier cash payout against a patient cash refund on the shared drawer", async () => {
     const date = "2026-10-19";
-    await ensureCashDay(date, "1000.00");
+    await ensureCashDay(date, "0.00");
     const supplier = await createSupplier("مورد تزامن مرتجع مريض");
     const patientId = randomUUID();
     const appointmentId = randomUUID();
@@ -556,7 +564,7 @@ describe.skipIf(!enabled)("Supplier finance PostgreSQL integration", () => {
         patientId,
         branchId,
         amount: "700.00",
-        method: "CARD",
+        method: "CASH",
         allocations: [{ chargeId: charge.id, amount: "700.00" }],
         idempotencyKey: sourcePaymentKey,
       });
@@ -605,11 +613,11 @@ describe.skipIf(!enabled)("Supplier finance PostgreSQL integration", () => {
         .count({ count: "*" })
         .first())?.count ?? 0);
       expect(auditAfter - auditBefore).toBe(1);
-      expect((await journeyAt(date).dailySummary(context(), { branchId, date })).expectedPhysicalCash).toBe("300.00");
+      expect((await journeyAt(date).dailySummary(context(), { branchId, date })).expectedPhysicalCash).toBe("0.00");
       await expect(journeyAt(date).closeCashDay(context(), {
         branchId,
         date,
-        actualCountedCash: "300.00",
+        actualCountedCash: "0.00",
       })).resolves.toMatchObject({ status: "CLOSED" });
     } finally {
       const refundIds = (await db("refunds").where({ patient_id: patientId }).select("id")).map((row) => row.id);

@@ -23,6 +23,8 @@ export class FinanceController {
   createFinanceRequest = this.handle((req) => this.service.createFinanceRequest(this.context(req), this.body(req)), 201);
   rejectFinanceRequest = this.handle((req) => this.service.rejectFinanceRequest(this.context(req), String(req.params.id), this.body(req)));
   approveFinanceRequest = this.handle((req) => this.service.approveFinanceRequest(this.context(req), String(req.params.id), this.body(req)));
+  recordExternalRefundSettlement = this.handle((req) => this.service.recordExternalRefundSettlement(this.context(req), String(req.params.id), this.body(req)), 201);
+  reconcileExternalRefundSettlement = this.handle((req) => this.service.reconcileExternalRefundSettlement(this.context(req), String(req.params.id), this.body(req)), 201);
   executeFinanceRequest = this.handle((req) => this.service.executeFinanceRequest(this.context(req), String(req.params.id), this.body(req)));
   private handle(work: (req: AuthenticatedRequest) => Promise<unknown>, status = 200) { return async (req: AuthenticatedRequest, res: Response, next: NextFunction) => { try { res.status(status).json({ success: true, data: await work(req) }); } catch (error) { next(error); } }; }
   private context(req: AuthenticatedRequest) { if (!req.auth) throw new AppError("Authentication is required", 401, "AUTH_UNAUTHENTICATED"); return req.auth; }

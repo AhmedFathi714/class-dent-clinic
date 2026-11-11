@@ -384,7 +384,8 @@ export class KnexJourneyRepository {
       .join("patients", function joinPatient() { this.on("patients.id", "=", "appointments.patient_id").andOn("patients.clinic_id", "=", "appointments.clinic_id"); })
       .leftJoin("orthodontic_cases", function joinCase() { this.on("orthodontic_cases.patient_id", "=", "appointments.patient_id").andOn("orthodontic_cases.clinic_id", "=", "appointments.clinic_id").andOnVal("orthodontic_cases.status", "=", "ACTIVE"); })
       .where({ "appointments.clinic_id": clinicId, "appointments.doctor_id": doctorId })
-      .whereIn("appointments.purpose", ["ORTHODONTIC_EXAM", "ORTHODONTIC_FOLLOW_UP"])
+      .whereIn("appointments.purpose", ["DENTAL_EXAM", "ORTHODONTIC_EXAM", "ORTHODONTIC_FOLLOW_UP"])
+      .andWhere((query) => query.whereNot("appointments.purpose", "DENTAL_EXAM").orWhereNotNull("orthodontic_cases.id"))
       .andWhere((query) => query.whereNull("orthodontic_cases.id").orWhere("orthodontic_cases.responsible_doctor_id", doctorId))
       .andWhere("appointments.planned_start_at", ">=", start).andWhere("appointments.planned_start_at", "<", end)
       .orderBy("appointments.planned_start_at");
@@ -392,9 +393,12 @@ export class KnexJourneyRepository {
   async orthodonticCasesForDoctor(clinicId: string, doctorId: string, filters: { search?: string; status?: string; stage?: string }) {
     const query = this.connection("orthodontic_cases as cases")
       .select("cases.id as case_id", "cases.patient_id", "patients.full_name as patient_name", "patients.file_number", "cases.clinical_stage", "cases.status", "cases.actual_start_date")
-      .select(this.connection.raw("(SELECT appointment.id FROM appointments appointment WHERE appointment.clinic_id=cases.clinic_id AND appointment.patient_id=cases.patient_id AND appointment.doctor_id=cases.responsible_doctor_id AND appointment.purpose='ORTHODONTIC_FOLLOW_UP' ORDER BY appointment.planned_start_at DESC, appointment.id DESC LIMIT 1) AS appointment_id"))
+      .select(this.connection.raw("(SELECT appointment.id FROM appointments appointment WHERE appointment.clinic_id=cases.clinic_id AND appointment.patient_id=cases.patient_id AND appointment.doctor_id=cases.responsible_doctor_id AND appointment.purpose IN ('DENTAL_EXAM','ORTHODONTIC_EXAM','ORTHODONTIC_FOLLOW_UP') ORDER BY CASE WHEN appointment.purpose='ORTHODONTIC_FOLLOW_UP' THEN 0 ELSE 1 END, appointment.planned_start_at DESC, appointment.id DESC LIMIT 1) AS appointment_id"))
       .select(this.connection.raw("(SELECT appointment.planned_start_at FROM appointments appointment WHERE appointment.clinic_id=cases.clinic_id AND appointment.patient_id=cases.patient_id AND appointment.doctor_id=cases.responsible_doctor_id AND appointment.purpose='ORTHODONTIC_FOLLOW_UP' AND appointment.outcome IS NULL AND appointment.planned_start_at >= now() ORDER BY appointment.planned_start_at, appointment.id LIMIT 1) AS next_appointment_at"))
       .select(this.connection.raw("(SELECT note.finalized_at FROM orthodontic_follow_up_notes note WHERE note.clinic_id=cases.clinic_id AND note.case_id=cases.id AND note.status='FINALIZED' ORDER BY note.finalized_at DESC, note.id DESC LIMIT 1) AS last_follow_up_at"))
+      .select(this.connection.raw("(SELECT count(*)::integer FROM orthodontic_diagnostic_requests request WHERE request.clinic_id=cases.clinic_id AND request.case_id=cases.id AND request.status='REQUESTED') AS pending_diagnostic_count"))
+      .select(this.connection.raw("(SELECT count(*)::integer FROM orthodontic_diagnostic_requests request WHERE request.clinic_id=cases.clinic_id AND request.case_id=cases.id AND request.status='RESULT_ATTACHED') AS waiting_review_count"))
+      .select(this.connection.raw("exists (SELECT 1 FROM orthodontic_case_proposals proposal WHERE proposal.clinic_id=cases.clinic_id AND proposal.case_id=cases.id AND proposal.status='CURRENT') AS has_current_proposal"))
       .join("patients", function joinPatient(){this.on("patients.id","=","cases.patient_id").andOn("patients.clinic_id","=","cases.clinic_id")})
       .where({ "cases.clinic_id": clinicId, "cases.responsible_doctor_id": doctorId })
       .modify((builder)=>{if(filters.status)builder.where("cases.status",filters.status);if(filters.stage)builder.whereILike("cases.clinical_stage",`%${filters.stage}%`);if(filters.search)builder.where((nested)=>nested.whereILike("patients.full_name",`%${filters.search}%`).orWhereILike("patients.file_number",`%${filters.search}%`))})
@@ -428,10 +432,14 @@ export class KnexJourneyRepository {
     if(lock)query.forUpdate();
     return query.first();
   }
-  availableDiagnosticResultForRequest(clinicId:string,caseId:string,requestId:string,patientId:string,branchId:string,lock=false){
-    const query=this.connection("orthodontic_diagnostic_results as result").select("result.id").join("orthodontic_diagnostic_requests as request",function(){this.on("request.id","=","result.request_id").andOn("request.clinic_id","=","result.clinic_id")}).join("patient_attachments as attachment",function(){this.on("attachment.id","=","result.attachment_id").andOn("attachment.clinic_id","=","result.clinic_id")}).where({"result.clinic_id":clinicId,"result.request_id":requestId,"request.case_id":caseId,"attachment.patient_id":patientId,"attachment.orthodontic_case_id":caseId,"attachment.branch_id":branchId,"attachment.availability_status":"AVAILABLE"}).whereIn("attachment.category",["RADIOGRAPH","DIAGNOSTIC_IMAGE"]);
-    if(lock)query.forUpdate("attachment");
-    return query.first();
+  async availableDiagnosticResultForRequest(clinicId:string,caseId:string,requestId:string,patientId:string,branchId:string,lock=false){
+    const digital=this.connection("orthodontic_diagnostic_results as result").select("result.id").join("orthodontic_diagnostic_requests as request",function(){this.on("request.id","=","result.request_id").andOn("request.clinic_id","=","result.clinic_id")}).join("patient_attachments as attachment",function(){this.on("attachment.id","=","result.attachment_id").andOn("attachment.clinic_id","=","result.clinic_id")}).where({"result.clinic_id":clinicId,"result.request_id":requestId,"request.case_id":caseId,"attachment.patient_id":patientId,"attachment.orthodontic_case_id":caseId,"attachment.branch_id":branchId,"attachment.availability_status":"AVAILABLE"}).whereIn("attachment.category",["RADIOGRAPH","DIAGNOSTIC_IMAGE"]);
+    if(lock)digital.forUpdate("attachment");
+    const availableDigital=await digital.first();
+    if(availableDigital)return availableDigital;
+    const paper=this.connection("orthodontic_diagnostic_paper_results as result").select("result.id").join("orthodontic_diagnostic_requests as request",function(){this.on("request.id","=","result.request_id").andOn("request.clinic_id","=","result.clinic_id")}).where({"result.clinic_id":clinicId,"result.request_id":requestId,"request.case_id":caseId});
+    if(lock)paper.forUpdate("result");
+    return paper.first();
   }
   lockDiagnosticEvidenceForCase(clinicId:string,caseId:string,patientId:string,branchId:string){
     return this.connection("patient_attachments as attachment")
@@ -450,6 +458,14 @@ export class KnexJourneyRepository {
     await this.audit(input.clinicId,input.actorUserId,"ORTHODONTIC_DIAGNOSTIC_RESULT_LINKED","ORTHODONTIC_DIAGNOSTIC_REQUEST",input.requestId,{caseId:input.caseId,attachmentId:input.attachmentId,caseVersion:updatedCase.version});
     return {result,caseVersion:Number(updatedCase.version)};
   }
+  async createOrthodonticPaperDiagnosticResult(input:{clinicId:string;caseId:string;requestId:string;expectedCaseVersion:number;title:string;documentDate:string|null;note:string|null;actorUserId:string;now:Date}){
+    const [updatedCase]=await this.connection("orthodontic_cases").where({clinic_id:input.clinicId,id:input.caseId,status:"ACTIVE",version:input.expectedCaseVersion}).update({version:input.expectedCaseVersion+1}).returning("version");
+    if(!updatedCase)return null;
+    const [result]=await this.connection("orthodontic_diagnostic_paper_results").insert({clinic_id:input.clinicId,request_id:input.requestId,title:input.title,document_date:input.documentDate,note:input.note,recorded_by:input.actorUserId,received_at:input.now}).returning("*");
+    await this.connection("orthodontic_diagnostic_requests").where({clinic_id:input.clinicId,id:input.requestId}).whereIn("status",["REQUESTED","RESULT_ATTACHED"]).update({status:"RESULT_ATTACHED",reviewed_findings:null,reviewed_by_doctor_id:null,reviewed_at:null,updated_at:input.now});
+    await this.audit(input.clinicId,input.actorUserId,"ORTHODONTIC_PAPER_DIAGNOSTIC_RECEIVED","ORTHODONTIC_DIAGNOSTIC_REQUEST",input.requestId,{caseId:input.caseId,paperResultId:result.id,caseVersion:updatedCase.version});
+    return {result,caseVersion:Number(updatedCase.version)};
+  }
   async reviewOrthodonticDiagnostic(input:{clinicId:string;caseId:string;requestId:string;expectedCaseVersion:number;doctorId:string;actorUserId:string;findings:string;now:Date}){
     const [updatedCase]=await this.connection("orthodontic_cases").where({clinic_id:input.clinicId,id:input.caseId,status:"ACTIVE",version:input.expectedCaseVersion}).update({version:input.expectedCaseVersion+1}).returning("version");
     if(!updatedCase)return null;
@@ -465,13 +481,16 @@ export class KnexJourneyRepository {
       .whereNot({"request.status":"CANCELLED"})
       .select(
         this.connection.raw("count(*)::integer as total"),
-        this.connection.raw(`count(*) filter (where request.status='REVIEWED' and exists (
+        this.connection.raw(`count(*) filter (where request.status='REVIEWED' and (exists (
           select 1 from orthodontic_diagnostic_results result
           join patient_attachments attachment on attachment.id=result.attachment_id and attachment.clinic_id=result.clinic_id
           where result.clinic_id=request.clinic_id and result.request_id=request.id
             and attachment.patient_id=? and attachment.orthodontic_case_id=? and attachment.branch_id=?
             and attachment.availability_status='AVAILABLE' and attachment.category in ('RADIOGRAPH','DIAGNOSTIC_IMAGE')
-        ))::integer as reviewed`,[patientId,caseId,branchId]),
+        ) or exists (
+          select 1 from orthodontic_diagnostic_paper_results paper_result
+          where paper_result.clinic_id=request.clinic_id and paper_result.request_id=request.id
+        )))::integer as reviewed`,[patientId,caseId,branchId]),
       ).first();
     return {total:Number(row?.total??0),reviewed:Number(row?.reviewed??0)};
   }
@@ -519,7 +538,8 @@ export class KnexJourneyRepository {
     const diagnosticsWithResults=await Promise.all(diagnostics.map(async(request)=>{
       const availableResult=await this.availableDiagnosticResultForRequest(clinicId,orthodonticCase.id,request.id,appointment.patient_id,appointment.branch_id);
       const results=includeDiagnosticDocuments?await this.connection("orthodontic_diagnostic_results as result").select("result.*","attachment.title","attachment.category","attachment.document_date","attachment.available_at").join("patient_attachments as attachment",function(){this.on("attachment.id","=","result.attachment_id").andOn("attachment.clinic_id","=","result.clinic_id")}).where({"result.clinic_id":clinicId,"result.request_id":request.id,"attachment.patient_id":appointment.patient_id,"attachment.orthodontic_case_id":orthodonticCase.id,"attachment.branch_id":appointment.branch_id,"attachment.availability_status":"AVAILABLE"}).whereIn("attachment.category",["RADIOGRAPH","DIAGNOSTIC_IMAGE"]).orderBy(["result.linked_at","result.id"]):[];
-      return {...request,has_available_result:Boolean(availableResult),results};
+      const paperResults=await this.connection("orthodontic_diagnostic_paper_results").where({clinic_id:clinicId,request_id:request.id}).orderBy(["received_at","id"]);
+      return {...request,has_available_result:Boolean(availableResult),results,paperResults};
     }));
     const diagnosticAttachments=includeDiagnosticDocuments?await this.connection("patient_attachments").select("id","title","category","document_date","available_at").where({clinic_id:clinicId,patient_id:appointment.patient_id,orthodontic_case_id:orthodonticCase.id,branch_id:appointment.branch_id,availability_status:"AVAILABLE"}).whereIn("category",["RADIOGRAPH","DIAGNOSTIC_IMAGE"]).orderBy("available_at","desc"):[];
     const currentProposal=await this.connection("orthodontic_case_proposals").where({clinic_id:clinicId,case_id:orthodonticCase.id,status:"CURRENT"}).first();

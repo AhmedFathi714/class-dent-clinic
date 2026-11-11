@@ -103,7 +103,7 @@ async function main() {
   if (process.env.NODE_ENV === 'production') throw new Error('Full-stack gate cannot run in production')
   if (process.env.ALLOW_TEST_DB_RESET !== 'true') throw new Error('Set ALLOW_TEST_DB_RESET=true to run the isolated full-stack gate')
   const databaseName = `class_dent_fullstack_${Date.now()}_${randomBytes(4).toString('hex')}_test`
-  const baseEnvironment = { ...process.env, NODE_ENV: 'test', RUN_DB_INTEGRATION: 'true', ALLOW_TEST_DB_RESET: 'true', DB_NAME: databaseName, TEST_DATABASE_NAME: databaseName, PORT: String(apiPort), JWT_ACCESS_SECRET: 'synthetic-fullstack-access-secret-32-characters', JWT_REFRESH_SECRET: 'synthetic-fullstack-refresh-secret-32-characters', JWT_ACCESS_TTL: '15m', JWT_REFRESH_TTL_DAYS: '7', DEV_OWNER_PASSWORD: 'SyntheticOwnerPassword1!', DEV_RECEPTION_PASSWORD: 'SyntheticReceptionPassword1!', DEV_TEAM_PASSWORD: 'SyntheticTeamPassword1!' }
+  const baseEnvironment = { ...process.env, NODE_ENV: 'test', RUN_DB_INTEGRATION: 'true', ALLOW_TEST_DB_RESET: 'true', DB_NAME: databaseName, TEST_DATABASE_NAME: databaseName, PORT: String(apiPort), JWT_ACCESS_SECRET: 'synthetic-fullstack-access-secret-32-characters', JWT_REFRESH_SECRET: 'synthetic-fullstack-refresh-secret-32-characters', JWT_ACCESS_TTL: '15m', JWT_REFRESH_TTL_DAYS: '7', FINANCE_EVIDENCE_ENCRYPTION_KEY: Buffer.alloc(32, 9).toString('base64'), DEV_OWNER_PASSWORD: 'SyntheticOwnerPassword1!', DEV_RECEPTION_PASSWORD: 'SyntheticReceptionPassword1!', DEV_TEAM_PASSWORD: 'SyntheticTeamPassword1!' }
   assertSafeTestDatabase(baseEnvironment)
   const admin = new Client({ ...baseConfig.connection, database: process.env.DB_MAINTENANCE_NAME || 'postgres' })
   let db, backend, frontend, created = false

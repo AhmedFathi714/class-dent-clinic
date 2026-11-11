@@ -584,7 +584,7 @@ describe.skipIf(!enabled)("Treatment billing and clinical execution PostgreSQL i
     expect(countsAfterRead).toEqual(countsBeforeRead);
 
     const upfrontCharge = await db("charges").where({ patient_id: fixture.patientId, treatment_payment_term_id: first.terms[0].id }).first();
-    const payment: any = await finance.postPayment(financeContext(), { patientId: fixture.patientId, branchId, amount: "1000.00", method: "CARD", allocations: [{ chargeId: upfrontCharge.id, amount: "1000.00" }], idempotencyKey: `summary-payment-${fixture.item.id}` });
+    const payment: any = await finance.postPayment(financeContext(), { patientId: fixture.patientId, branchId, amount: "1000.00", method: "CASH", allocations: [{ chargeId: upfrontCharge.id, amount: "1000.00" }], idempotencyKey: `summary-payment-${fixture.item.id}` });
     account = await finance.patientAccount(receptionContext(), fixture.patientId);
     expect(account.ordinaryTreatmentAgreements[0]).toMatchObject({ netSettled: "1000.00", agreementRemaining: "1500.00", currentlyCollectible: "0.00", futureTerms: "1500.00" });
 
@@ -594,7 +594,7 @@ describe.skipIf(!enabled)("Treatment billing and clinical execution PostgreSQL i
     expect(account.ordinaryTreatmentAgreements[0]).toMatchObject({ netSettled: "1000.00", agreementRemaining: "1500.00" });
 
     const allocation = await db("payment_allocations").where({ payment_id: payment.id, charge_id: upfrontCharge.id }).first();
-    await finance.createRefund(financeContext(), { paymentId: payment.id, amount: "200.00", method: "CARD", reason: "Synthetic agreement projection refund", allocations: [{ paymentAllocationId: allocation.id, amount: "200.00" }], idempotencyKey: `summary-refund-${fixture.item.id}` });
+    await finance.createRefund(financeContext(), { paymentId: payment.id, amount: "200.00", method: "CASH", reason: "Synthetic agreement projection refund", allocations: [{ paymentAllocationId: allocation.id, amount: "200.00" }], idempotencyKey: `summary-refund-${fixture.item.id}` });
     account = await finance.patientAccount(receptionContext(), fixture.patientId);
     expect(account.ordinaryTreatmentAgreements[0]).toMatchObject({ netSettled: "800.00", agreementRemaining: "1700.00", currentlyCollectible: "200.00", futureTerms: "1500.00" });
     expect(account.summary.credit).toBe("500.00");

@@ -69,6 +69,7 @@ export class FinanceViewerService {
       to,
       start: zonedLocalDateTimeToUtc(`${from}T00:00`, timezone),
       end: zonedLocalDateTimeToUtc(`${addLocalDays(to, 1)}T00:00`, timezone),
+      canReviewFinanceRequests: context.permissions.includes("finance_requests.review"),
     };
   }
 

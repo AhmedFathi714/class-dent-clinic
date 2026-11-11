@@ -27,6 +27,7 @@ export interface FinanceViewerScope {
   to: string;
   start: Date;
   end: Date;
+  canReviewFinanceRequests: boolean;
 }
 
 export interface FinanceViewerTransaction {

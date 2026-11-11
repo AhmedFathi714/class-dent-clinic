@@ -23,6 +23,8 @@ export function createFinanceRouter(auth: RequestAuthenticator, service: Finance
   router.post("/requests", controller.createFinanceRequest);
   router.post("/requests/:id/reject", controller.rejectFinanceRequest);
   router.post("/requests/:id/approve", controller.approveFinanceRequest);
+  router.post("/requests/:id/external-settlements", controller.recordExternalRefundSettlement);
+  router.post("/requests/:id/external-settlements/reconcile", controller.reconcileExternalRefundSettlement);
   router.post("/requests/:id/execute", controller.executeFinanceRequest);
   return router;
 }

@@ -117,6 +117,7 @@ async function main() {
     JWT_ACCESS_SECRET: 'synthetic-lifecycle-access-secret-32-characters',
     JWT_REFRESH_SECRET: 'synthetic-lifecycle-refresh-secret-32-characters',
     JWT_ACCESS_TTL: '15m', JWT_REFRESH_TTL_DAYS: '7',
+    FINANCE_EVIDENCE_ENCRYPTION_KEY: Buffer.alloc(32, 11).toString('base64'),
     DEV_OWNER_PASSWORD: 'SyntheticOwnerPassword1!', DEV_RECEPTION_PASSWORD: 'SyntheticReceptionPassword1!', DEV_TEAM_PASSWORD: 'SyntheticTeamPassword1!',
     PAYMENT_GATEWAY_ENABLED: 'false', TEST_NOW_ISO: '2026-10-19T09:00:00.000Z',
     PRIVATE_STORAGE_ROOT: path.join(temporaryRoot, 'private-storage'),

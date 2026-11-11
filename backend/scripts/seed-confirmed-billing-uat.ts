@@ -132,7 +132,7 @@ async function main() {
   async function activateAgreement(patientId: string, caseId: string, paymentMode: 'FULL_PAYMENT' | 'DOWN_PAYMENT_INSTALLMENTS') {
     const input = paymentMode === 'FULL_PAYMENT'
       ? { paymentMode, dueBasis: 'CALENDAR_DATE', pricingMethod: 'AGREED_TOTAL', agreedTotal: '11700.00', downPaymentDueDate: today }
-      : { paymentMode, dueBasis: 'QUALIFYING_ATTENDANCE', pricingMethod: 'FIXED_MONTHLY', downPaymentAmount: '900.00', downPaymentDueDate: today, monthlyInstallmentCount: 12, monthlyInstallmentAmount: '900.00', finalPaymentAmount: '0.00' }
+      : { paymentMode, dueBasis: 'QUALIFYING_ATTENDANCE', pricingMethod: 'FIXED_MONTHLY', agreedTotal: '11700.00', downPaymentAmount: '900.00', downPaymentDueDate: today, monthlyInstallmentCount: 12, monthlyInstallmentAmount: '900.00', finalPaymentAmount: '0.00', finalDueType: 'NONE' }
     if (ISOLATED) {
       const calculation = calculateAgreementSchedule(input)
       const agreementId = randomUUID(), versionId = randomUUID()
@@ -157,9 +157,9 @@ async function main() {
     return (await agreements.patientAgreements(ownerContext, patientId)).agreements[0]
   }
 
-  async function pay(patientId: string, chargeId: string, amount: string, key: string) {
+  async function pay(patientId: string, chargeId: string, amount: string, key: string, method: 'CARD' | 'INSTAPAY' = 'CARD') {
     return finance.postPayment(receptionContext, {
-      patientId, branchId: branch.id, amount, method: 'CARD',
+      patientId, branchId: branch.id, amount, method,
       externalReference: `SYNTHETIC-${key.toUpperCase()}`,
       allocations: [{ chargeId, amount }], idempotencyKey: key,
     })
@@ -217,7 +217,7 @@ async function main() {
   const refundArrived: any = await journey.checkIn(receptionContext, refundAppointment.id, { expectedVersion: refundAppointment.version, initialExamHistoryDecision: 'NO_PRIOR_COMPLETED_EXAM' })
   const refundAccount: any = await finance.patientAccount(receptionContext, refundPatient)
   const refundCharge = refundAccount.outstandingCharges.find((row: any) => row.source === 'INITIAL_EXAMINATION')
-  const refundPayment: any = await pay(refundPatient, refundCharge.id, '150.00', `confirmed-refund-${refundPatient}`)
+  const refundPayment: any = await pay(refundPatient, refundCharge.id, '150.00', `confirmed-refund-${refundPatient}`, 'INSTAPAY')
   const refundWaiting: any = await journey.markWaiting(receptionContext, refundAppointment.id, { expectedVersion: refundArrived.version })
   await journey.markLeftBeforeSeen(receptionContext, refundAppointment.id, { expectedVersion: refundWaiting.version, reason: 'PATIENT_REQUEST' })
 

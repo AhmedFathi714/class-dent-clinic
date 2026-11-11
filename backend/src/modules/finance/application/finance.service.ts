@@ -27,11 +27,22 @@ import {
 import { calendarDate } from "../../../shared/time/calendar-date";
 import { financialCommandFingerprint } from "../../../shared/financial-command-identity";
 import { applyCashDrawerAdjustment } from "../../../shared/cash-drawer";
+import {
+  evidenceLookupHash,
+  maskEvidenceIdentifier,
+  normalizeProviderReference,
+  protectEvidence,
+  recoverEvidence,
+} from "./external-refund-evidence";
 
 const UUID =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 type RecoverableOperation = "PAYMENT" | "PREPAYMENT" | "CREDIT_APPLICATION";
+const REFUND_PAYOUT_METHODS = ["CASH", "INSTAPAY"] as const;
+const REFUND_POLICY_RESTRICTIONS = ["UNKNOWN", "SAME_METHOD_ONLY", "CASH_ONLY", "INSTAPAY_ONLY", "CASH_OR_INSTAPAY"] as const;
+type RefundPolicyRestriction = (typeof REFUND_POLICY_RESTRICTIONS)[number];
+type RefundSourceType = "PAYMENT" | "PATIENT_CREDIT";
 
 export class FinanceService {
   constructor(
@@ -53,7 +64,8 @@ export class FinanceService {
     const branchIds = context.branches.map((branch) => branch.id)
     const timezone = (await this.repository.clinicTimezone(context.clinic.id)) ?? 'Africa/Cairo'
     const today = localDateAt(this.now(), timezone)
-    const [rows, requests] = await Promise.all([this.repository.collectionRows(context.clinic.id, branchIds), this.repository.collectionRequests(context.clinic.id, branchIds)])
+    const canReviewRequests = context.permissions.includes('finance_requests.review')
+    const [rows, requests] = await Promise.all([this.repository.collectionRows(context.clinic.id, branchIds), canReviewRequests ? this.repository.collectionRequests(context.clinic.id, branchIds) : Promise.resolve([])])
     const items = rows.map((row: Record<string, any>) => {
       const dueDate = calendarDate(row.dueDate)
       return {
@@ -247,7 +259,7 @@ export class FinanceService {
       }
       const id = randomUUID();
       const reference = await repo.nextReference(context.clinic.id, "PAY");
-      return repo.createPayment(
+      const payment = await repo.createPayment(
         {
           id,
           clinic_id: context.clinic.id,
@@ -264,6 +276,8 @@ export class FinanceService {
         },
         allocations,
       );
+      await this.createInitialRefundSourcePolicy(repo, context, "PAYMENT", payment);
+      return payment;
     });
   }
 
@@ -284,7 +298,7 @@ export class FinanceService {
       const timezone =
         (await repo.clinicTimezone(context.clinic.id)) ?? "Africa/Cairo";
       const reference = await repo.nextReference(context.clinic.id, "CRD");
-      return repo.createCredit({
+      const credit = await repo.createCredit({
         clinic_id: context.clinic.id,
         branch_id: branchId,
         patient_id: patientId,
@@ -299,6 +313,8 @@ export class FinanceService {
         created_by: context.user.id,
         occurred_at: operationAt,
       });
+      await this.createInitialRefundSourcePolicy(repo, context, "PATIENT_CREDIT", credit);
+      return credit;
     });
   }
 
@@ -512,7 +528,7 @@ export class FinanceService {
       branchId = this.branch(context, input.branchId),
       creditId = this.uuid(input.creditId, "creditId"),
       amount = this.positiveMoney(input.amount),
-      method = this.method(input.method),
+      method = this.refundPayoutMethod(input.method),
       reason = this.text(input.reason, 1000),
       key = this.idempotency(input.idempotencyKey),
       externalReference = this.optionalText(input.externalReference, 180);
@@ -542,8 +558,17 @@ export class FinanceService {
       ).find((row) => row.id === creditId);
       if (!source || source.branchId !== branchId)
         throw this.conflict("CREDIT_SOURCE_NOT_AVAILABLE");
-      if (source.method !== method)
-        throw this.conflict("REFUND_METHOD_NOT_ALLOWED");
+      const policy = await this.refundSourcePolicy(
+        repo,
+        context.clinic.id,
+        "PATIENT_CREDIT",
+        creditId,
+        source.method,
+        true,
+      );
+      this.assertRefundPayoutPolicy(policy, source.method, method);
+      if (method === "INSTAPAY")
+        throw this.conflict("EXTERNAL_REFUND_SETTLEMENT_REQUIRED");
       if (moneyToCents(amount) > moneyToCents(source.availableAmount))
         throw this.conflict("CREDIT_REFUND_EXCEEDS_AVAILABLE");
       const timezone =
@@ -560,6 +585,7 @@ export class FinanceService {
         external_reference: externalReference,
         reference_number: reference,
         idempotency_key: key,
+        refund_source_policy_id: policy.id,
         business_date: localDateAt(operationAt, timezone),
         created_by: context.user.id,
         occurred_at: operationAt,
@@ -733,7 +759,7 @@ export class FinanceService {
     this.requireOwner(context, "refunds.create");
     const paymentId = this.uuid(input.paymentId, "paymentId");
     const amount = this.positiveMoney(input.amount);
-    const method = this.method(input.method);
+    const method = this.refundPayoutMethod(input.method);
     const reason = this.text(input.reason, 1000);
     const key = this.idempotency(input.idempotencyKey);
     const requested = this.refundAllocations(input.allocations).map((allocation) => ({ paymentAllocationId: allocation.paymentAllocationId, amount: this.positiveMoney(allocation.amount) }));
@@ -742,6 +768,17 @@ export class FinanceService {
       const payment = await repo.lockPayment(context.clinic.id, paymentId);
       if (!payment || payment.status !== "POSTED")
         throw this.notFound("PAYMENT_NOT_REFUNDABLE");
+      const policy = await this.refundSourcePolicy(
+        repo,
+        context.clinic.id,
+        "PAYMENT",
+        paymentId,
+        payment.method,
+        true,
+      );
+      this.assertRefundPayoutPolicy(policy, payment.method, method);
+      if (method === "INSTAPAY")
+        throw this.conflict("EXTERNAL_REFUND_SETTLEMENT_REQUIRED");
       this.assertBranch(context, payment.branch_id);
       await this.assertPatientBranchAccess(repo, context, payment.patient_id);
       const sourceAllocations = await repo.paymentAllocations(context.clinic.id, paymentId);
@@ -821,6 +858,7 @@ export class FinanceService {
           reason,
           reference_number: reference,
           idempotency_key: key,
+          refund_source_policy_id: policy.id,
           status: "POSTED",
           created_by: context.user.id,
           occurred_at: operationAt,
@@ -853,6 +891,7 @@ export class FinanceService {
             "status",
           );
     const patientId = query.patientId === undefined ? undefined : this.uuid(query.patientId, "patientId");
+    if (!context.permissions.includes("finance_requests.review")) return [];
     const rows = await this.repository.listFinanceRequests(
       context.clinic.id,
       context.branches.map((branch) => branch.id),
@@ -894,7 +933,11 @@ export class FinanceService {
       requestedSourcePaymentId = type === "PAYMENT_REFUND" || type === "PAYMENT_REVERSAL" ? this.uuid(input.paymentId, "paymentId") : null,
       requestedChargeId = type === "DISCOUNT" || type === "WRITE_OFF" || type === "CHARGE_CORRECTION" ? this.uuid(input.chargeId, "chargeId") : null;
     const requestAmount = type === "PAYMENT_REVERSAL" || type === "CHARGE_CORRECTION" ? null : this.positiveMoney(input.amount);
-    const requestMethod = ["CLOSED_DAY_EXPENSE", "PAYMENT_REFUND", "CREDIT_REFUND"].includes(type) ? this.method(input.method) : null;
+    const requestMethod = type === "CLOSED_DAY_EXPENSE"
+      ? this.method(input.method)
+      : ["PAYMENT_REFUND", "CREDIT_REFUND"].includes(type)
+        ? this.refundPayoutMethod(input.method)
+        : null;
     const requestBusinessDate = type === "CLOSED_DAY_EXPENSE" ? this.date(input.businessDate) : null;
     const requestPaidTo = type === "CLOSED_DAY_EXPENSE" ? this.optionalText(input.paidTo, 160) : null;
     const requestDescription = type === "CLOSED_DAY_EXPENSE" ? this.optionalText(input.description, 240) : null;
@@ -903,34 +946,17 @@ export class FinanceService {
     const requestAllocations = type === "PAYMENT_REFUND" ? this.refundAllocations(input.allocations).map((allocation) => ({ paymentAllocationId: allocation.paymentAllocationId, amount: this.positiveMoney(allocation.amount) })) : [];
     const requestCorrectObligation = type === "PAYMENT_REFUND" ? input.correctObligation === true : false;
     if (type === "PAYMENT_REFUND" && input.correctObligation !== undefined && typeof input.correctObligation !== "boolean") throw this.invalid("correctObligation");
-    const commandFingerprint = financialCommandFingerprint("FINANCE_REQUEST", {
-      clinicId: context.clinic.id,
-      branchId,
-      type,
-      patientId: requestedPatientId,
-      categoryId: requestedCategoryId,
-      sourceCreditId: requestedSourceCreditId,
-      sourcePaymentId: requestedSourcePaymentId,
-      chargeId: requestedChargeId,
-      currency: "EGP",
-      amount: requestAmount,
-      method: requestMethod,
-      reason,
-      businessDate: requestBusinessDate,
-      paidTo: requestPaidTo,
-      description: requestDescription,
-      externalReference: requestExternalReference,
-      newEffectiveAmount: requestNewEffectiveAmount,
-      allocations: requestAllocations,
-      correctObligation: requestCorrectObligation,
-    });
     return this.repository.transaction(async (repo) => {
+      let refundPolicy: Record<string, any> | null = null;
+      const existingRequest = await repo.financeRequestByKey(context.clinic.id, key);
       if (requestedPatientId) await this.assertPatientBranchAccess(repo, context, requestedPatientId);
       if (requestedCategoryId && !(await repo.expenseCategory(context.clinic.id, requestedCategoryId))) throw this.notFound("EXPENSE_CATEGORY_NOT_FOUND");
       if (requestedChargeId && requestedPatientId && (await repo.patientChargeIds(context.clinic.id, requestedPatientId, [requestedChargeId])).length !== 1) throw this.notFound("CHARGE_NOT_FOUND");
       if (requestedSourceCreditId) {
-        const credit = await repo.creditById(context.clinic.id, requestedSourceCreditId);
+        const credit = await repo.lockCredit(context.clinic.id, requestedSourceCreditId);
         if (!credit || credit.patient_id !== requestedPatientId || credit.branch_id !== branchId) throw this.conflict("CREDIT_SOURCE_NOT_AVAILABLE");
+        refundPolicy = await this.refundSourcePolicy(repo, context.clinic.id, "PATIENT_CREDIT", credit.id, credit.method, true, existingRequest?.refund_source_policy_id, Boolean(existingRequest));
+        this.assertRefundPayoutPolicy(refundPolicy, credit.method, requestMethod!);
       }
       if (requestedSourcePaymentId) {
         const payment = await repo.lockPayment(context.clinic.id, requestedSourcePaymentId);
@@ -939,7 +965,32 @@ export class FinanceService {
           const allocationIds = new Set((await repo.paymentAllocations(context.clinic.id, requestedSourcePaymentId)).map((allocation) => allocation.id));
           if (requestAllocations.some((allocation) => !allocationIds.has(allocation.paymentAllocationId))) throw this.invalid("allocations");
         }
+        if (type === "PAYMENT_REFUND") {
+          refundPolicy = await this.refundSourcePolicy(repo, context.clinic.id, "PAYMENT", payment.id, payment.method, true, existingRequest?.refund_source_policy_id, Boolean(existingRequest));
+          this.assertRefundPayoutPolicy(refundPolicy, payment.method, requestMethod!);
+        }
       }
+      const commandFingerprint = financialCommandFingerprint("FINANCE_REQUEST", {
+        clinicId: context.clinic.id,
+        branchId,
+        type,
+        patientId: requestedPatientId,
+        categoryId: requestedCategoryId,
+        sourceCreditId: requestedSourceCreditId,
+        sourcePaymentId: requestedSourcePaymentId,
+        chargeId: requestedChargeId,
+        currency: "EGP",
+        amount: requestAmount,
+        method: requestMethod,
+        reason,
+        businessDate: requestBusinessDate,
+        paidTo: requestPaidTo,
+        description: requestDescription,
+        externalReference: requestExternalReference,
+        newEffectiveAmount: requestNewEffectiveAmount,
+        allocations: requestAllocations,
+        correctObligation: requestCorrectObligation,
+      });
       const replay = await this.resolveIdempotentCommand(repo, context.clinic.id, "FINANCE_REQUEST", key, commandFingerprint, () => repo.financeRequestByKey(context.clinic.id, key));
       if (replay) return replay;
       let patientId: string | null = requestedPatientId,
@@ -989,8 +1040,6 @@ export class FinanceService {
             moneyToCents(amount) > moneyToCents(source.availableAmount)
           )
             throw this.conflict("CREDIT_REFUND_EXCEEDS_AVAILABLE");
-          if (source.method !== method)
-            throw this.conflict("REFUND_METHOD_NOT_ALLOWED");
           payload = {
             externalReference: requestExternalReference,
           };
@@ -1105,6 +1154,7 @@ export class FinanceService {
         status: "PENDING",
         idempotency_key: key,
         request_payload: JSON.stringify(payload),
+        refund_source_policy_id: refundPolicy?.id ?? null,
       });
     });
   }
@@ -1114,7 +1164,7 @@ export class FinanceService {
     idValue: string,
     input: Record<string, unknown>,
   ) {
-    this.require(context, "finance_requests.review");
+    this.requireOwner(context, "finance_requests.review");
     const id = this.uuid(idValue, "requestId"),
       reason = this.text(input.reason, 1000);
     return this.repository.transaction(async (repo) => {
@@ -1145,7 +1195,7 @@ export class FinanceService {
     idValue: string,
     input: Record<string, unknown>,
   ) {
-    this.require(context, "finance_requests.review");
+    this.requireOwner(context, "finance_requests.review");
     const id = this.uuid(idValue, "requestId"),
       note = this.optionalText(input.reviewerNote, 1000);
     return this.repository.transaction(async (repo) => {
@@ -1153,9 +1203,10 @@ export class FinanceService {
       if (!request) throw this.notFound("FINANCE_REQUEST_NOT_FOUND");
       this.assertBranch(context, request.branch_id);
       if (request.patient_id) await this.assertPatientBranchAccess(repo, context, request.patient_id);
-      if (request.status === "APPROVED") return request;
-      if (request.status !== "PENDING")
+      if (!["PENDING", "APPROVED"].includes(request.status))
         throw this.conflict("FINANCE_REQUEST_NOT_REVIEWABLE");
+      await this.assertFinanceRequestRefundPolicy(repo, context, request);
+      if (request.status === "APPROVED") return request;
       if (request.requested_by === context.user.id)
         throw this.conflict("FINANCE_REQUEST_SELF_APPROVAL_FORBIDDEN");
       return repo.updateFinanceRequest(
@@ -1176,12 +1227,253 @@ export class FinanceService {
     });
   }
 
+  async recordExternalRefundSettlement(
+    context: AuthContext,
+    idValue: string,
+    input: Record<string, unknown>,
+  ) {
+    this.requireOwner(context, "finance_requests.execute");
+    const id = this.uuid(idValue, "requestId"),
+      version = Number(input.version),
+      outcome = this.oneOf(input.outcome, ["FAILED", "COMPLETED"] as const, "outcome"),
+      key = this.idempotency(input.idempotencyKey),
+      operationAt = this.now();
+    if (!Number.isInteger(version) || version < 1) throw this.invalid("version");
+    const completed = outcome === "COMPLETED";
+    const failureReason = completed ? null : this.text(input.failureReason, 1000);
+    const transferReference = completed ? this.providerReference(input.transferReference, "transferReference") : null;
+    const recipientIdentifier = completed ? this.sensitiveIdentifier(input.recipientIdentifier, "recipientIdentifier") : null;
+    const sendingAccountIdentifier = completed ? this.sensitiveIdentifier(input.sendingAccountIdentifier, "sendingAccountIdentifier") : null;
+    const transferredAt = completed ? this.timestamp(input.transferredAt, "transferredAt") : null;
+    const amount = completed ? this.positiveMoney(input.amount) : null;
+    const currency = completed ? this.oneOf(input.currency, ["EGP"] as const, "currency") : "EGP";
+    if (completed && input.ownerAttestation !== true) throw this.invalid("ownerAttestation");
+
+    try {
+      return await this.repository.transaction(async (repo) => {
+        const request = await repo.lockFinanceRequest(context.clinic.id, id);
+        if (!request) throw this.notFound("FINANCE_REQUEST_NOT_FOUND");
+        this.assertBranch(context, request.branch_id);
+        if (request.patient_id) await this.assertPatientBranchAccess(repo, context, request.patient_id);
+        if (!["PAYMENT_REFUND", "CREDIT_REFUND"].includes(request.request_type) || request.payment_method !== "INSTAPAY")
+          throw this.conflict("EXTERNAL_REFUND_SETTLEMENT_NOT_ALLOWED");
+        if (!["APPROVED", "READY_TO_EXECUTE"].includes(request.status) || request.request_version !== version || request.approved_version !== version)
+          throw this.conflict("FINANCE_REQUEST_NOT_EXECUTABLE");
+        await this.assertFinanceRequestRefundPolicy(repo, context, request);
+        const fingerprint = financialCommandFingerprint("EXTERNAL_REFUND_SETTLEMENT", {
+          requestId: request.id,
+          version,
+          outcome,
+          failureReason,
+          transferReference,
+          recipientIdentifier,
+          sendingAccountIdentifier,
+          transferredAt: transferredAt?.toISOString() ?? null,
+          amount,
+          currency,
+          ownerAttestation: input.ownerAttestation === true,
+        });
+        const replay = await this.resolveIdempotentCommand(
+          repo,
+          context.clinic.id,
+          "EXTERNAL_REFUND_SETTLEMENT",
+          key,
+          fingerprint,
+          () => repo.externalRefundSettlementByKey(context.clinic.id, key),
+        );
+        if (replay) return this.externalSettlementView(replay);
+        if (completed) {
+          if (moneyToCents(amount) !== moneyToCents(request.amount)) throw this.conflict("EXTERNAL_REFUND_AMOUNT_MISMATCH");
+          if (!transferredAt || transferredAt > operationAt || transferredAt < new Date(request.approved_at)) throw this.invalid("transferredAt");
+          if (await repo.completedExternalRefundSettlement(context.clinic.id, request.id, true)) throw this.conflict("EXTERNAL_REFUND_SETTLEMENT_ALREADY_RECORDED");
+        }
+        const settlementId = randomUUID();
+        let protectedPayload: ReturnType<typeof protectEvidence> | null = null;
+        let referenceHash: string | null = null;
+        let accountHash: string | null = null;
+        if (completed && transferReference && recipientIdentifier && sendingAccountIdentifier) {
+          const normalizedAccount = normalizeProviderReference(sendingAccountIdentifier);
+          const scope = `${context.clinic.id}:INSTAPAY:${normalizedAccount}`;
+          referenceHash = evidenceLookupHash(transferReference, scope);
+          accountHash = evidenceLookupHash(normalizedAccount, `${context.clinic.id}:INSTAPAY:ACCOUNT`);
+          protectedPayload = protectEvidence(
+            {
+              evidenceType: "INSTAPAY_REFUND_SETTLEMENT",
+              formatVersion: "2",
+              settlementId,
+              clinicId: context.clinic.id,
+              requestId: request.id,
+              requestVersion: String(request.request_version),
+              patientId: request.patient_id,
+              branchId: request.branch_id,
+              sourceType: request.request_type === "PAYMENT_REFUND" ? "PAYMENT" : "PATIENT_CREDIT",
+              sourceId: request.source_payment_id ?? request.source_credit_id,
+              refundSourcePolicyId: request.refund_source_policy_id ?? "",
+              payoutMethod: "INSTAPAY",
+              provider: "INSTAPAY",
+              outcome: "COMPLETED",
+              amount: money(amount),
+              currency,
+              transferredAt: transferredAt!.toISOString(),
+              transferReference,
+              recipientIdentifier,
+              sendingAccountIdentifier,
+              transferReferenceHash: referenceHash,
+              sendingAccountHash: accountHash,
+              recordedBy: context.user.id,
+              attestedBy: context.user.id,
+              attestedAt: operationAt.toISOString(),
+            },
+            this.settlementEvidenceAad(context.clinic.id, request.id, settlementId),
+          );
+        }
+        const row = await repo.createExternalRefundSettlement({
+          id: settlementId,
+          clinic_id: context.clinic.id,
+          branch_id: request.branch_id,
+          request_id: request.id,
+          provider: "INSTAPAY",
+          outcome,
+          amount: money(completed ? amount : request.amount),
+          currency,
+          transferred_at: transferredAt,
+          transfer_reference_hash: referenceHash,
+          sending_account_hash: accountHash,
+          transfer_reference_masked: transferReference ? maskEvidenceIdentifier(transferReference) : null,
+          recipient_identifier_masked: recipientIdentifier ? maskEvidenceIdentifier(recipientIdentifier) : null,
+          sending_account_masked: sendingAccountIdentifier ? maskEvidenceIdentifier(sendingAccountIdentifier) : null,
+          encrypted_payload: protectedPayload?.ciphertext ?? null,
+          encryption_iv: protectedPayload?.iv ?? null,
+          encryption_auth_tag: protectedPayload?.authTag ?? null,
+          encryption_key_version: protectedPayload?.keyVersion ?? null,
+          evidence_format_version: 2,
+          recorded_by: context.user.id,
+          attested_by: completed ? context.user.id : null,
+          attested_at: completed ? operationAt : null,
+          failure_reason: failureReason,
+          idempotency_key: key,
+        });
+        return this.externalSettlementView(row);
+      });
+    } catch (error) {
+      if ((error as { code?: string }).code === "23505") throw this.conflict("EXTERNAL_REFUND_REFERENCE_REUSED");
+      throw error;
+    }
+  }
+
+  async reconcileExternalRefundSettlement(
+    context: AuthContext,
+    idValue: string,
+    input: Record<string, unknown>,
+  ) {
+    this.requireOwner(context, "finance_requests.execute");
+    const id = this.uuid(idValue, "requestId"),
+      version = Number(input.version),
+      settlementId = this.uuid(input.settlementId, "settlementId"),
+      outcome = this.oneOf(input.outcome, ["MATCHED", "DISCREPANCY"] as const, "outcome"),
+      statementReference = this.providerReference(input.statementReference, "statementReference"),
+      reconciledAt = this.timestamp(input.reconciledAt, "reconciledAt"),
+      note = this.optionalText(input.note, 1000),
+      key = this.idempotency(input.idempotencyKey),
+      operationAt = this.now();
+    if (!Number.isInteger(version) || version < 1) throw this.invalid("version");
+    if (reconciledAt > operationAt) throw this.invalid("reconciledAt");
+    return this.repository.transaction(async (repo) => {
+      const request = await repo.lockFinanceRequest(context.clinic.id, id);
+      if (!request) throw this.notFound("FINANCE_REQUEST_NOT_FOUND");
+      this.assertBranch(context, request.branch_id);
+      if (request.patient_id) await this.assertPatientBranchAccess(repo, context, request.patient_id);
+      if (!["PAYMENT_REFUND", "CREDIT_REFUND"].includes(request.request_type) || request.payment_method !== "INSTAPAY")
+        throw this.conflict("EXTERNAL_REFUND_SETTLEMENT_NOT_ALLOWED");
+      if (!["APPROVED", "READY_TO_EXECUTE"].includes(request.status) || request.request_version !== version || request.approved_version !== version)
+        throw this.conflict("FINANCE_REQUEST_NOT_EXECUTABLE");
+      await this.assertFinanceRequestRefundPolicy(repo, context, request);
+      const settlement = await repo.completedExternalRefundSettlement(context.clinic.id, request.id, true);
+      if (!settlement || settlement.id !== settlementId) throw this.conflict("EXTERNAL_REFUND_SETTLEMENT_REQUIRED");
+      this.verifyExternalSettlementEvidence(context, request, settlement);
+      if (reconciledAt < new Date(settlement.transferred_at)) throw this.invalid("reconciledAt");
+      const fingerprint = financialCommandFingerprint("EXTERNAL_REFUND_RECONCILIATION", {
+        requestId: request.id,
+        settlementId,
+        version,
+        outcome,
+        statementReference,
+        reconciledAt: reconciledAt.toISOString(),
+        note,
+      });
+      const replay = await this.resolveIdempotentCommand(
+        repo,
+        context.clinic.id,
+        "EXTERNAL_REFUND_RECONCILIATION",
+        key,
+        fingerprint,
+        () => repo.externalRefundReconciliationByKey(context.clinic.id, key),
+      );
+      if (replay) return this.externalReconciliationView(replay);
+      const reconciliationId = randomUUID();
+      const statementReferenceHash = evidenceLookupHash(statementReference, `${context.clinic.id}:INSTAPAY:STATEMENT`);
+      const protectedPayload = protectEvidence(
+        {
+          evidenceType: "INSTAPAY_REFUND_RECONCILIATION",
+          formatVersion: "2",
+          reconciliationId,
+          settlementId: settlement.id,
+          clinicId: context.clinic.id,
+          requestId: request.id,
+          requestVersion: String(request.request_version),
+          patientId: request.patient_id,
+          branchId: request.branch_id,
+          sourceType: request.request_type === "PAYMENT_REFUND" ? "PAYMENT" : "PATIENT_CREDIT",
+          sourceId: request.source_payment_id ?? request.source_credit_id,
+          refundSourcePolicyId: request.refund_source_policy_id ?? "",
+          payoutMethod: "INSTAPAY",
+          provider: "INSTAPAY",
+          amount: money(request.amount),
+          currency: "EGP",
+          outcome,
+          statementReference,
+          statementReferenceHash,
+          reconciledBy: context.user.id,
+          reconciledAt: reconciledAt.toISOString(),
+        },
+        this.reconciliationEvidenceAad(context.clinic.id, request.id, settlement.id, reconciliationId),
+      );
+      const row = await repo.createExternalRefundReconciliation({
+        id: reconciliationId,
+        clinic_id: context.clinic.id,
+        branch_id: request.branch_id,
+        request_id: request.id,
+        settlement_id: settlement.id,
+        outcome,
+        statement_reference_hash: statementReferenceHash,
+        statement_reference_masked: maskEvidenceIdentifier(statementReference),
+        encrypted_payload: protectedPayload.ciphertext,
+        encryption_iv: protectedPayload.iv,
+        encryption_auth_tag: protectedPayload.authTag,
+        encryption_key_version: protectedPayload.keyVersion,
+        evidence_format_version: 2,
+        note,
+        reconciled_by: context.user.id,
+        reconciled_at: reconciledAt,
+        idempotency_key: key,
+      });
+      await repo.updateFinanceRequest(
+        context.clinic.id,
+        request.id,
+        { status: outcome === "MATCHED" ? "READY_TO_EXECUTE" : "APPROVED" },
+        context.user.id,
+        outcome === "MATCHED" ? "EXTERNAL_REFUND_RECONCILED" : "EXTERNAL_REFUND_RECONCILIATION_DISCREPANCY",
+      );
+      return this.externalReconciliationView(row);
+    });
+  }
+
   async executeFinanceRequest(
     context: AuthContext,
     idValue: string,
     input: Record<string, unknown>,
   ) {
-    this.require(context, "finance_requests.execute");
+    this.requireOwner(context, "finance_requests.execute");
     const id = this.uuid(idValue, "requestId"),
       version = Number(input.version);
     if (!Number.isInteger(version) || version < 1)
@@ -1199,11 +1491,17 @@ export class FinanceService {
         request.approved_version !== version
       )
         throw this.conflict("FINANCE_REQUEST_NOT_EXECUTABLE");
+      const requestRefundSource = await this.assertFinanceRequestRefundPolicy(repo, context, request);
       const resultKey = `finance-request:${id}:v${version}`,
         payload =
           typeof request.request_payload === "string"
             ? JSON.parse(request.request_payload)
             : (request.request_payload ?? {});
+      const externalSettlement = await this.externalRefundSettlementForExecution(
+        repo,
+        context,
+        request,
+      );
       const executionFingerprint = financialCommandFingerprint(
         "FINANCE_REQUEST_EXECUTION",
         {
@@ -1228,6 +1526,7 @@ export class FinanceService {
           description: request.description,
           note: request.note,
           payload,
+          externalSettlementId: externalSettlement?.id ?? null,
         },
       );
       await this.resolveIdempotentCommand(
@@ -1313,8 +1612,7 @@ export class FinanceService {
             moneyToCents(request.amount) > moneyToCents(source.availableAmount)
           )
             throw this.conflict("FINANCE_REQUEST_STALE");
-          if (source.method !== request.payment_method)
-            throw this.conflict("REFUND_METHOD_NOT_ALLOWED");
+          this.assertRefundPayoutPolicy(requestRefundSource!.policy, requestRefundSource!.source.method, request.payment_method);
           const reference = await repo.nextReference(context.clinic.id, "CRF"),
             refund = await repo.createCreditRefund({
               clinic_id: context.clinic.id,
@@ -1327,6 +1625,8 @@ export class FinanceService {
               external_reference: payload.externalReference ?? null,
               reference_number: reference,
               idempotency_key: resultKey,
+              refund_source_policy_id: request.refund_source_policy_id,
+              external_settlement_id: externalSettlement?.id ?? null,
               business_date: localDateAt(
                 operationAt,
                 (await repo.clinicTimezone(context.clinic.id)) ??
@@ -1354,6 +1654,9 @@ export class FinanceService {
             payment.status !== "POSTED"
           )
             throw this.conflict("FINANCE_REQUEST_STALE");
+          if (payment.branch_id !== request.branch_id)
+            throw this.conflict("REFUND_METHOD_NOT_ALLOWED");
+          this.assertRefundPayoutPolicy(requestRefundSource!.policy, requestRefundSource!.source.method, request.payment_method);
           await repo.lockPatient(context.clinic.id, request.patient_id);
           await this.assertWritable(
             repo,
@@ -1399,6 +1702,8 @@ export class FinanceService {
                 reason: request.note,
                 reference_number: reference,
                 idempotency_key: resultKey,
+                refund_source_policy_id: request.refund_source_policy_id,
+                external_settlement_id: externalSettlement?.id ?? null,
                 status: "POSTED",
                 created_by: context.user.id,
                 occurred_at: operationAt,
@@ -1594,9 +1899,235 @@ export class FinanceService {
       const range = localDayUtcRange(businessDate, timezone);
       const current = await repo.cashDrawerExpectedCents({ clinicId, branchId, businessDate, ...range });
       const resulting = applyCashDrawerAdjustment(current, cashAdjustment);
-      if (resulting < 0n) throw this.conflict("CASH_DRAWER_INSUFFICIENT_FUNDS");
+      if (resulting < 0n) {
+        throw new AppError(
+          "Cash drawer does not have enough available cash",
+          409,
+          "CASH_DRAWER_INSUFFICIENT_FUNDS",
+          {
+            available: centsToMoney(current),
+            required: centsToMoney(cashAdjustment < 0n ? -cashAdjustment : cashAdjustment),
+          },
+        );
+      }
       if (resulting > MONEY_NUMERIC_12_2_MAX_CENTS) throw this.conflict("CASH_DRAWER_BALANCE_OUT_OF_RANGE");
     }
+  }
+
+  private async externalRefundSettlementForExecution(
+    repo: KnexFinanceRepository,
+    context: AuthContext,
+    request: Record<string, any>,
+  ) {
+    if (!["PAYMENT_REFUND", "CREDIT_REFUND"].includes(request.request_type)) return null;
+    if (request.payment_method === "CASH") return null;
+    if (request.payment_method !== "INSTAPAY") throw this.conflict("REFUND_METHOD_NOT_ALLOWED");
+    const settlement = await repo.completedExternalRefundSettlement(context.clinic.id, request.id, true);
+    if (!settlement)
+      throw this.conflict("EXTERNAL_REFUND_SETTLEMENT_REQUIRED");
+    this.verifyExternalSettlementEvidence(context, request, settlement);
+    const reconciliation = await repo.latestExternalRefundReconciliation(context.clinic.id, settlement.id, true);
+    if (request.status !== "READY_TO_EXECUTE" || !reconciliation || reconciliation.outcome !== "MATCHED")
+      throw this.conflict("EXTERNAL_REFUND_RECONCILIATION_REQUIRED");
+    this.verifyExternalReconciliationEvidence(context, request, settlement, reconciliation);
+    return settlement;
+  }
+
+  private settlementEvidenceAad(clinicId: string, requestId: string, settlementId: string) {
+    return `class-dent:finance-refund:settlement:v2:${clinicId}:${requestId}:${settlementId}`;
+  }
+
+  private reconciliationEvidenceAad(clinicId: string, requestId: string, settlementId: string, reconciliationId: string) {
+    return `class-dent:finance-refund:reconciliation:v2:${clinicId}:${requestId}:${settlementId}:${reconciliationId}`;
+  }
+
+  private protectedEvidence(row: Record<string, any>) {
+    if (Number(row.evidence_format_version) !== 2)
+      throw this.conflict("EXTERNAL_REFUND_EVIDENCE_REATTESTATION_REQUIRED");
+    if (
+      !row.encrypted_payload ||
+      !row.encryption_iv ||
+      !row.encryption_auth_tag ||
+      !row.encryption_key_version
+    ) throw this.conflict("EXTERNAL_REFUND_EVIDENCE_INVALID");
+    return {
+      ciphertext: row.encrypted_payload,
+      iv: row.encryption_iv,
+      authTag: row.encryption_auth_tag,
+      keyVersion: Number(row.encryption_key_version),
+    };
+  }
+
+  private assertEvidenceFields(
+    evidence: Record<string, string>,
+    expected: Record<string, string>,
+  ) {
+    const actualKeys = Object.keys(evidence).sort();
+    const expectedKeys = Object.keys(expected).sort();
+    if (
+      actualKeys.length !== expectedKeys.length ||
+      actualKeys.some((key, index) => key !== expectedKeys[index]) ||
+      expectedKeys.some((key) => evidence[key] !== expected[key])
+    ) throw this.conflict("EXTERNAL_REFUND_EVIDENCE_INVALID");
+  }
+
+  private verifyExternalSettlementEvidence(
+    context: AuthContext,
+    request: Record<string, any>,
+    settlement: Record<string, any>,
+  ) {
+    if (
+      settlement.clinic_id !== context.clinic.id ||
+      settlement.request_id !== request.id ||
+      settlement.branch_id !== request.branch_id ||
+      settlement.provider !== "INSTAPAY" ||
+      settlement.outcome !== "COMPLETED" ||
+      moneyToCents(settlement.amount) !== moneyToCents(request.amount) ||
+      settlement.currency !== "EGP"
+    ) throw this.conflict("EXTERNAL_REFUND_EVIDENCE_INVALID");
+    const evidence = recoverEvidence(
+      this.protectedEvidence(settlement),
+      this.settlementEvidenceAad(context.clinic.id, request.id, settlement.id),
+    );
+    const transferReference = evidence.transferReference ?? "";
+    const sendingAccountIdentifier = evidence.sendingAccountIdentifier ?? "";
+    const normalizedAccount = normalizeProviderReference(sendingAccountIdentifier);
+    const referenceHash = evidenceLookupHash(transferReference, `${context.clinic.id}:INSTAPAY:${normalizedAccount}`);
+    const accountHash = evidenceLookupHash(normalizedAccount, `${context.clinic.id}:INSTAPAY:ACCOUNT`);
+    this.assertEvidenceFields(evidence, {
+      evidenceType: "INSTAPAY_REFUND_SETTLEMENT",
+      formatVersion: "2",
+      settlementId: settlement.id,
+      clinicId: context.clinic.id,
+      requestId: request.id,
+      requestVersion: String(request.request_version),
+      patientId: request.patient_id,
+      branchId: request.branch_id,
+      sourceType: request.request_type === "PAYMENT_REFUND" ? "PAYMENT" : "PATIENT_CREDIT",
+      sourceId: request.source_payment_id ?? request.source_credit_id,
+      refundSourcePolicyId: request.refund_source_policy_id ?? "",
+      payoutMethod: "INSTAPAY",
+      provider: String(settlement.provider),
+      outcome: String(settlement.outcome),
+      amount: money(settlement.amount),
+      currency: String(settlement.currency),
+      transferredAt: new Date(settlement.transferred_at).toISOString(),
+      transferReference,
+      recipientIdentifier: evidence.recipientIdentifier ?? "",
+      sendingAccountIdentifier,
+      transferReferenceHash: referenceHash,
+      sendingAccountHash: accountHash,
+      recordedBy: String(settlement.recorded_by),
+      attestedBy: String(settlement.attested_by),
+      attestedAt: new Date(settlement.attested_at).toISOString(),
+    });
+    if (
+      settlement.transfer_reference_hash !== referenceHash ||
+      settlement.sending_account_hash !== accountHash ||
+      settlement.transfer_reference_masked !== maskEvidenceIdentifier(transferReference) ||
+      settlement.recipient_identifier_masked !== maskEvidenceIdentifier(evidence.recipientIdentifier ?? "") ||
+      settlement.sending_account_masked !== maskEvidenceIdentifier(sendingAccountIdentifier)
+    )
+      throw this.conflict("EXTERNAL_REFUND_EVIDENCE_INVALID");
+  }
+
+  private verifyExternalReconciliationEvidence(
+    context: AuthContext,
+    request: Record<string, any>,
+    settlement: Record<string, any>,
+    reconciliation: Record<string, any>,
+  ) {
+    if (
+      reconciliation.clinic_id !== context.clinic.id ||
+      reconciliation.request_id !== request.id ||
+      reconciliation.settlement_id !== settlement.id ||
+      reconciliation.branch_id !== request.branch_id ||
+      !["MATCHED", "DISCREPANCY"].includes(reconciliation.outcome)
+    ) throw this.conflict("EXTERNAL_REFUND_EVIDENCE_INVALID");
+    const evidence = recoverEvidence(
+      this.protectedEvidence(reconciliation),
+      this.reconciliationEvidenceAad(context.clinic.id, request.id, settlement.id, reconciliation.id),
+    );
+    const statementReference = evidence.statementReference ?? "";
+    const statementReferenceHash = evidenceLookupHash(statementReference, `${context.clinic.id}:INSTAPAY:STATEMENT`);
+    this.assertEvidenceFields(evidence, {
+      evidenceType: "INSTAPAY_REFUND_RECONCILIATION",
+      formatVersion: "2",
+      reconciliationId: reconciliation.id,
+      settlementId: settlement.id,
+      clinicId: context.clinic.id,
+      requestId: request.id,
+      requestVersion: String(request.request_version),
+      patientId: request.patient_id,
+      branchId: request.branch_id,
+      sourceType: request.request_type === "PAYMENT_REFUND" ? "PAYMENT" : "PATIENT_CREDIT",
+      sourceId: request.source_payment_id ?? request.source_credit_id,
+      refundSourcePolicyId: request.refund_source_policy_id ?? "",
+      payoutMethod: "INSTAPAY",
+      provider: "INSTAPAY",
+      amount: money(request.amount),
+      currency: "EGP",
+      outcome: String(reconciliation.outcome),
+      statementReference,
+      statementReferenceHash,
+      reconciledBy: String(reconciliation.reconciled_by),
+      reconciledAt: new Date(reconciliation.reconciled_at).toISOString(),
+    });
+    if (
+      reconciliation.statement_reference_hash !== statementReferenceHash ||
+      reconciliation.statement_reference_masked !== maskEvidenceIdentifier(statementReference)
+    )
+      throw this.conflict("EXTERNAL_REFUND_EVIDENCE_INVALID");
+  }
+
+  private async assertFinanceRequestRefundPolicy(
+    repo: KnexFinanceRepository,
+    context: AuthContext,
+    request: Record<string, any>,
+  ) {
+    if (request.request_type === "PAYMENT_REFUND") {
+      const source = await repo.lockPayment(context.clinic.id, request.source_payment_id);
+      if (
+        !source ||
+        source.patient_id !== request.patient_id ||
+        source.branch_id !== request.branch_id ||
+        source.status !== "POSTED"
+      ) throw this.conflict("FINANCE_REQUEST_STALE");
+      const policy = await this.refundSourcePolicy(
+        repo,
+        context.clinic.id,
+        "PAYMENT",
+        source.id,
+        source.method,
+        true,
+        request.refund_source_policy_id,
+        true,
+      );
+      this.assertRefundPayoutPolicy(policy, source.method, request.payment_method);
+      return { source, policy };
+    }
+    if (request.request_type === "CREDIT_REFUND") {
+      const source = await repo.lockCredit(context.clinic.id, request.source_credit_id);
+      if (
+        !source ||
+        source.patient_id !== request.patient_id ||
+        source.branch_id !== request.branch_id ||
+        source.status !== "POSTED"
+      ) throw this.conflict("FINANCE_REQUEST_STALE");
+      const policy = await this.refundSourcePolicy(
+        repo,
+        context.clinic.id,
+        "PATIENT_CREDIT",
+        source.id,
+        source.method,
+        true,
+        request.refund_source_policy_id,
+        true,
+      );
+      this.assertRefundPayoutPolicy(policy, source.method, request.payment_method);
+      return { source, policy };
+    }
+    return null;
   }
   private allocations(value: unknown): AllocationInput[] {
     if (value === undefined) return [];
@@ -1644,6 +2175,141 @@ export class FinanceService {
   }
   private method(value: unknown) {
     return this.oneOf(value, PAYMENT_METHODS, "method");
+  }
+  private refundPayoutMethod(value: unknown): PaymentMethod {
+    if (typeof value !== "string" || !REFUND_PAYOUT_METHODS.includes(value as (typeof REFUND_PAYOUT_METHODS)[number]))
+      throw this.conflict("REFUND_METHOD_NOT_ALLOWED");
+    return value as PaymentMethod;
+  }
+  private async createInitialRefundSourcePolicy(
+    repo: KnexFinanceRepository,
+    context: AuthContext,
+    sourceType: RefundSourceType,
+    source: Record<string, any>,
+  ) {
+    return repo.createSystemRefundSourcePolicy({
+      clinic_id: context.clinic.id,
+      source_type: sourceType,
+      source_id: source.id,
+      recorded_by: context.user.id,
+      recorded_at: this.now(),
+    });
+  }
+
+  private async refundSourcePolicy(
+    repo: KnexFinanceRepository,
+    clinicId: string,
+    sourceType: RefundSourceType,
+    sourceId: string,
+    collectionMethod: PaymentMethod,
+    lock: boolean,
+    policyId?: string | null,
+    snapshotRequired = false,
+  ): Promise<Record<string, any>> {
+    const policy = policyId
+      ? await repo.refundSourcePolicyById(clinicId, policyId, lock)
+      : snapshotRequired
+        ? null
+        : await repo.latestRefundSourcePolicy(clinicId, sourceType, sourceId, lock);
+    if (!policy) {
+      return {
+        id: null,
+        clinic_id: clinicId,
+        source_payment_id: sourceType === "PAYMENT" ? sourceId : null,
+        source_credit_id: sourceType === "PATIENT_CREDIT" ? sourceId : null,
+        collection_method: collectionMethod,
+        restriction: "UNKNOWN",
+        provenance: "LEGACY_UNCLASSIFIED",
+        revision: 0,
+      };
+    }
+    const expectedSource = sourceType === "PAYMENT" ? policy.source_payment_id : policy.source_credit_id;
+    if (expectedSource !== sourceId || policy.collection_method !== collectionMethod)
+      throw this.conflict("REFUND_PROVIDER_POLICY_INVALID");
+    const trustedRestriction: RefundPolicyRestriction = collectionMethod === "CASH"
+      ? "CASH_ONLY"
+      : collectionMethod === "INSTAPAY"
+        ? "INSTAPAY_ONLY"
+        : "UNKNOWN";
+    if (
+      policy.provenance !== "SYSTEM_V1" ||
+      policy.restriction !== trustedRestriction ||
+      Number(policy.revision) !== 1 ||
+      policy.documentation_reference !== null ||
+      policy.reason !== null
+    ) {
+      return {
+        ...policy,
+        restriction: "UNKNOWN",
+        effective_provenance: "UNVERIFIED_HISTORICAL_POLICY",
+      };
+    }
+    return policy;
+  }
+
+  private assertRefundPayoutPolicy(
+    policy: Record<string, any>,
+    collectionMethod: PaymentMethod,
+    payoutMethod: PaymentMethod,
+  ) {
+    if (!REFUND_PAYOUT_METHODS.includes(payoutMethod as (typeof REFUND_PAYOUT_METHODS)[number]))
+      throw this.conflict("REFUND_METHOD_NOT_ALLOWED");
+    const restriction = policy.restriction as RefundPolicyRestriction;
+    if (!REFUND_POLICY_RESTRICTIONS.includes(restriction))
+      throw this.conflict("REFUND_PROVIDER_POLICY_INVALID");
+    if (restriction === "UNKNOWN" && collectionMethod !== payoutMethod)
+      throw this.conflict("REFUND_PROVIDER_POLICY_UNKNOWN");
+    if (restriction === "SAME_METHOD_ONLY" && collectionMethod !== payoutMethod)
+      throw this.conflict("REFUND_PROVIDER_RESTRICTION");
+    if (restriction === "CASH_ONLY" && payoutMethod !== "CASH")
+      throw this.conflict("REFUND_PROVIDER_RESTRICTION");
+    if (restriction === "INSTAPAY_ONLY" && payoutMethod !== "INSTAPAY")
+      throw this.conflict("REFUND_PROVIDER_RESTRICTION");
+  }
+  private providerReference(value: unknown, field: string) {
+    const reference = normalizeProviderReference(this.text(value, 180));
+    if (reference.length < 4 || !/^[A-Z0-9._:/-]+$/.test(reference)) throw this.invalid(field);
+    return reference;
+  }
+  private sensitiveIdentifier(value: unknown, field: string) {
+    const identifier = this.text(value, 240).trim();
+    if (/\p{Cc}/u.test(identifier)) throw this.invalid(field);
+    return identifier;
+  }
+  private timestamp(value: unknown, field: string) {
+    if (typeof value !== "string") throw this.invalid(field);
+    const timestamp = new Date(value);
+    if (!Number.isFinite(timestamp.getTime())) throw this.invalid(field);
+    return timestamp;
+  }
+  private externalSettlementView(row: Record<string, any>) {
+    return {
+      id: row.id,
+      requestId: row.request_id,
+      provider: row.provider,
+      outcome: row.outcome,
+      amount: money(row.amount),
+      currency: row.currency,
+      transferredAt: row.transferred_at ?? null,
+      transferReferenceMasked: row.transfer_reference_masked ?? null,
+      recipientIdentifierMasked: row.recipient_identifier_masked ?? null,
+      sendingAccountMasked: row.sending_account_masked ?? null,
+      failureReason: row.failure_reason ?? null,
+      attestedAt: row.attested_at ?? null,
+      createdAt: row.created_at,
+    };
+  }
+  private externalReconciliationView(row: Record<string, any>) {
+    return {
+      id: row.id,
+      requestId: row.request_id,
+      settlementId: row.settlement_id,
+      outcome: row.outcome,
+      statementReferenceMasked: row.statement_reference_masked,
+      note: row.note ?? null,
+      reconciledAt: row.reconciled_at,
+      createdAt: row.created_at,
+    };
   }
   private paymentCommand(context: AuthContext, input: Record<string, unknown>) {
     const patientId = this.uuid(input.patientId, "patientId");

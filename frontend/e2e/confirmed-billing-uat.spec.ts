@@ -213,14 +213,40 @@ test('persistent UAT proves confirmed billing journeys without consuming manual 
   const refundAccount = await api(request, reception, 'get', `/api/finance/patient-accounts/${fixture.refund.patientId}`)
   const originalPayment = refundAccount.payments.find((row: any) => row.id === fixture.refund.paymentId)
   const allocation = originalPayment.allocations.find((row: any) => row.chargeId === fixture.refund.chargeId)
-  const requested = await api(request, reception, 'post', '/api/finance/requests', { type: 'PAYMENT_REFUND', patientId: fixture.refund.patientId, branchId: fixture.branch.id, paymentId: fixture.refund.paymentId, amount: '150.00', method: 'CARD', allocations: [{ paymentAllocationId: allocation.id, amount: '150.00' }], correctObligation: true, reason: 'بناءً على طلب العميل — إثبات UAT تجريبي', idempotencyKey: 'confirmed-browser-exam-refund-request' })
+  const requested = await api(request, reception, 'post', '/api/finance/requests', { type: 'PAYMENT_REFUND', patientId: fixture.refund.patientId, branchId: fixture.branch.id, paymentId: fixture.refund.paymentId, amount: '150.00', method: 'INSTAPAY', allocations: [{ paymentAllocationId: allocation.id, amount: '150.00' }], correctObligation: true, reason: 'بناءً على طلب العميل — إثبات UAT تجريبي', idempotencyKey: 'confirmed-browser-exam-refund-request' })
   const approved = requested.status === 'PENDING'
     ? await api(request, owner, 'post', `/api/finance/requests/${requested.id}/approve`, { reviewerNote: 'موافقة UAT تجريبية على المصدر والتصحيح' })
     : requested
+  const receptionExecution = await request.post(`/api/finance/requests/${requested.id}/execute`, {
+    headers: { Authorization: `Bearer ${reception}` },
+    data: { version: approved.request_version },
+  })
+  expect(receptionExecution.status()).toBe(403)
+  const settlement = await api(request, owner, 'post', `/api/finance/requests/${requested.id}/external-settlements`, {
+    version: approved.request_version,
+    outcome: 'COMPLETED',
+    transferReference: 'SYNTHETIC-CONFIRMED-INSTAPAY-REFUND',
+    amount: '150.00',
+    currency: 'EGP',
+    transferredAt: fixture.createdAt,
+    recipientIdentifier: 'SYNTHETIC-RECIPIENT-CONFIRMED',
+    sendingAccountIdentifier: 'SYNTHETIC-OWNER-INSTAPAY',
+    ownerAttestation: true,
+    idempotencyKey: 'confirmed-browser-exam-refund-settlement',
+  })
+  await api(request, owner, 'post', `/api/finance/requests/${requested.id}/external-settlements/reconcile`, {
+    version: approved.request_version,
+    settlementId: settlement.id,
+    outcome: 'MATCHED',
+    statementReference: 'SYNTHETIC-CONFIRMED-STATEMENT',
+    reconciledAt: fixture.createdAt,
+    note: 'مطابقة صناعية مستقلة للاختبار المعزول',
+    idempotencyKey: 'confirmed-browser-exam-refund-reconciliation',
+  })
   const executed = approved.status === 'EXECUTED'
     ? approved
-    : await api(request, reception, 'post', `/api/finance/requests/${requested.id}/execute`, { version: approved.request_version })
-  const retry = await api(request, reception, 'post', `/api/finance/requests/${requested.id}/execute`, { version: executed.request_version })
+    : await api(request, owner, 'post', `/api/finance/requests/${requested.id}/execute`, { version: approved.request_version })
+  const retry = await api(request, owner, 'post', `/api/finance/requests/${requested.id}/execute`, { version: executed.request_version })
   expect(retry.resulting_entity_id).toBe(executed.resulting_entity_id)
   const corrected = await api(request, reception, 'get', `/api/finance/patient-accounts/${fixture.refund.patientId}`)
   expect(corrected.summary).toMatchObject({ charges: '0.00', payments: '0.00', remaining: '0.00' })

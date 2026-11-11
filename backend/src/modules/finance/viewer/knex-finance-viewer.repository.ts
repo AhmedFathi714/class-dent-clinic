@@ -27,14 +27,14 @@ export class KnexFinanceViewerRepository implements FinanceViewerRepository {
         .select("eventKind")
         .sum({ total: "amount" })
         .groupBy("eventKind"),
-      this.connection("finance_approval_requests")
+      scope.canReviewFinanceRequests ? this.connection("finance_approval_requests")
         .select("status")
         .count<{ status: string; count: string }[]>({ count: "id" })
         .where({ clinic_id: scope.clinicId })
         .whereIn("branch_id", scope.branchIds)
         .whereIn("status", ["PENDING", "APPROVED", "READY_TO_EXECUTE"])
         .groupBy("status")
-        .orderBy("status"),
+        .orderBy("status") : Promise.resolve([]),
       this.connection("cash_days as day")
         .select(
           "branch.name as branchName",

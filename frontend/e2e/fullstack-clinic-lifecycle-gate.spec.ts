@@ -230,7 +230,7 @@ test('General Dentistry stays connected from Call Center booking through reports
   const overpayment = await request.post('/api/finance/payments', { headers: { Authorization: `Bearer ${reception}` }, data: { patientId: patient.id, branchId: fixture.branch.id, amount: '151.00', method: 'CARD', allocations: [{ chargeId: charge.id, amount: '151.00' }], idempotencyKey: 'isolated-general-overpayment' } })
   expect(overpayment.status()).toBe(409)
 
-  const paymentInput = { patientId: patient.id, branchId: fixture.branch.id, amount: '150.00', method: 'CARD', externalReference: 'SYNTHETIC-GENERAL-150', allocations: [{ chargeId: charge.id, amount: '150.00' }], idempotencyKey: 'isolated-general-payment' }
+  const paymentInput = { patientId: patient.id, branchId: fixture.branch.id, amount: '150.00', method: 'INSTAPAY', externalReference: 'SYNTHETIC-GENERAL-150', allocations: [{ chargeId: charge.id, amount: '150.00' }], idempotencyKey: 'isolated-general-payment' }
   const [payment, paymentRetry] = await Promise.all([
     api(request, reception, 'post', '/api/finance/payments', paymentInput),
     api(request, reception, 'post', '/api/finance/payments', paymentInput),
@@ -421,7 +421,7 @@ test('General Dentistry stays connected from Call Center booking through reports
   expect(account.payments).toHaveLength(2)
   expect(account.outstandingCharges).toHaveLength(0)
   const daily = await api(request, reception, 'get', `/api/finance/daily-summary?branchId=${fixture.branch.id}&date=${fixture.businessDate}`)
-  expect(Number(daily.paymentMethods.CARD ?? 0)).toBeGreaterThanOrEqual(1371)
+  expect(Number(daily.paymentMethods.CARD ?? 0) + Number(daily.paymentMethods.INSTAPAY ?? 0)).toBeGreaterThanOrEqual(1371)
   const report = await api(request, owner, 'get', `/api/reports/overview?from=${fixture.businessDate}&to=${fixture.businessDate}`)
   expect(Number(report.financeEvents.moneyReceived)).toBeGreaterThanOrEqual(1371)
   expect(Number(report.callCenter.attempts.CONTACTED ?? 0)).toBeGreaterThanOrEqual(1)
@@ -440,7 +440,7 @@ test('General Dentistry stays connected from Call Center booking through reports
 
   const paymentAllocation = account.payments[0].allocations.find((row: any) => row.chargeId === charge.id)
   expect(paymentAllocation).toBeTruthy()
-  const refundRequest = await api(request, reception, 'post', '/api/finance/requests', { type: 'PAYMENT_REFUND', patientId: patient.id, branchId: fixture.branch.id, paymentId: payment.id, amount: '10.00', method: 'CARD', allocations: [{ paymentAllocationId: paymentAllocation.id, amount: '10.00' }], correctObligation: false, reason: 'طلب صناعي يظل للمراجعة فقط', idempotencyKey: 'isolated-general-refund-request' })
+  const refundRequest = await api(request, reception, 'post', '/api/finance/requests', { type: 'PAYMENT_REFUND', patientId: patient.id, branchId: fixture.branch.id, paymentId: payment.id, amount: '10.00', method: 'INSTAPAY', allocations: [{ paymentAllocationId: paymentAllocation.id, amount: '10.00' }], correctObligation: false, reason: 'طلب صناعي يظل للمراجعة فقط', idempotencyKey: 'isolated-general-refund-request' })
   expect(refundRequest.status).toBe('PENDING')
   const afterRequest = await api(request, owner, 'get', `/api/finance/patient-accounts/${patient.id}`)
   expect(afterRequest.summary).toMatchObject({ charges: '1371.00', payments: '1371.00', remaining: '0.00' })

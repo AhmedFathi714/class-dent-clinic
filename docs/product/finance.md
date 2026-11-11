@@ -29,7 +29,10 @@
 - Charge Correction لا يمكن أن يخفض effective charge تحت المبلغ المخصص له بالفعل.
 - Refund مختلف عن Payment Reversal، ويمكن أن يكون جزئيًا ولا يتجاوز refundable allocations.
 - Payment عليه Refund لا يُعكس بالكامل؛ يلزم Refund workflow حتى لا تختفي حركة مالية صحيحة.
-- Refund request متاح لأي receipt/service له refundable allocation حقيقي؛ نوع الخدمة أو اكتمالها إكلينيكيًا ليس whitelist للمنع. الحدود هي المبلغ المستلم القابل للاسترداد، نفس وسيلة الدفع في V1، وصلاحيات الطلب/المراجعة/التنفيذ.
+- Refund request متاح لأي receipt/service له refundable allocation حقيقي؛ نوع الخدمة أو اكتمالها إكلينيكيًا ليس whitelist للمنع. وسيلة الصرف مستقلة عن وسيلة التحصيل الأصلية، لكنها في V1 محصورة في `CASH` أو `INSTAPAY` مع الاحتفاظ برابط Payment/Credit الأصلي، والالتزام بأي قيد موثق من مزود التحصيل يمنع وسيلة بديلة.
+- `CASH` Refund ينفذه Owner فقط بعد قفل Cash Day والتحقق من رصيد درج الفرع؛ الفشل لا ينشئ Refund أو idempotency record أو حركة جزئية.
+- `INSTAPAY` Refund تحويل يدوي خارج Class Dent. الاعتماد وحده لا يرحل Refund ولا يخفض رصيد Patient. يلزم دليل تحويل محمي، Owner attestation صريحة، ثم reconciliation مستقلة مع كشف InstaPay/البنك قبل الترحيل. هذا تسجيل بشري وليس provider verification، ولا يغير physical cash.
+- دليل InstaPay الكامل مشفر ومقيد الوصول؛ الواجهات والـaudit تعرض identifiers masked فقط. Transfer reference لا يعاد استخدامه داخل نفس Clinic/Provider/Sending Account، ومحاولات الفشل والمطابقات تحفظ append-only.
 - `Refund only` مختلف عن `Refund + obligation correction`. الكشف الأول المدفوع والملغي قبل تنفيذه يمكن تصفير نفس الاستحقاق فقط بطلب صريح معتمد؛ أصل Payment وRefund وCorrection يظلون سجلات منفصلة، ولا يُغفر أي دين علاجي آخر.
 
 ## First examination
@@ -54,7 +57,7 @@
 
 ## Approval and execution
 
-Reception تنشئ request محددًا لـRefund/Discount/Write-off/Charge Correction/Reversal أو closed-day expense. `PENDING` و`REJECTED` و`APPROVED` بلا أثر مالي. Owner مختلف عن requester يعتمد snapshot/version محددًا، ثم actor مخول ينفذ request المعتمد من endpoint منفصل. التنفيذ يعيد التحقق من source/balance/day/branch، ويستخدم البيانات المخزنة فقط، ونتيجته idempotent داخل نفس DB transaction مع تحويل الحالة إلى `EXECUTED`.
+Reception تنشئ request محددًا لـRefund/Discount/Write-off/Charge Correction/Reversal أو closed-day expense. `PENDING` و`REJECTED` و`APPROVED` بلا أثر مالي. Owner مختلف عن requester يعتمد snapshot/version محددًا، وOwner فقط ينفذ Refund المعتمد من endpoint منفصل. التنفيذ يعيد التحقق من source/balance/day/branch، ويستخدم البيانات المخزنة فقط، ونتيجته idempotent داخل نفس DB transaction مع تحويل الحالة إلى `EXECUTED`.
 
 Reception لا تحصل على direct `refunds.create` أو `financial_adjustments.create`. Owner يحتفظ بالتصحيحات المباشرة الحالية. Reception Finance branch-wide لليوم فقط، بينما patient account المصرح به يعرض تاريخه. Doctor وCall Center لا يملكان financial mutation؛ Call Center لا يتلقى balances أو credit أو refund details.
 
@@ -101,3 +104,12 @@ V1 هو Operational Clinic Finance وليس General Ledger أو P&L أو Balance
 - الدفعة النهائية ذات `FIXED_DATE` مدعومة وتدخل داخل إجمالي الاتفاق مرة واحدة. `MILESTONE` غير مدعومة في V1 لعدم وجود case milestone event مصرح به، ولا تُستنتج من Visit completion.
 - إنهاء/إلغاء/إعادة تفاوض الاتفاق بعد التفعيل خارج V1؛ لا توجد penalties أو interest أو automatic debt forgiveness.
 
+## Refund payout provider policy
+
+- V1 payout methods are limited to `CASH` and `INSTAPAY`; the payout method is distinct from the original collection method.
+- Every new Payment and Patient Credit stores an append-only, server-controlled source-policy snapshot. Cash sources are `CASH_ONLY`, InstaPay sources are `INSTAPAY_ONLY`, and Card, bank-transfer and electronic-wallet sources remain `UNKNOWN`.
+- An `UNKNOWN` source may be refunded through the same supported method, but cross-method payout fails closed. Caller-supplied policy fields are never authoritative.
+- V1 has no Owner override for provider restrictions. Historical `OWNER_DOCUMENTED` rows remain immutable audit history but are evaluated as `UNKNOWN` and cannot authorize a new cross-method payout.
+- A refund request stores the exact source-policy revision used at creation. Untrusted historical revisions cannot authorize approval, settlement, reconciliation, or execution.
+- Manual InstaPay evidence is encrypted and authenticated. Final posting verifies the settlement, latest matched reconciliation and their complete request/source context inside the same locked transaction.
+- Approval alone does not post an InstaPay refund. Missing, unconfirmed, tampered or unverifiable evidence leaves balances unchanged.

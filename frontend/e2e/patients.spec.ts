@@ -179,10 +179,14 @@ test('Patient Account keeps prepaid credit separate and supports wallet receipt 
   await expect.poll(()=>application).toMatchObject({patientId:basePatient.id,branchId:'branch-1',amount:'1000',sources:[{creditId,amount:'1000.00'}],allocations:[{chargeId,amount:'1000.00'}]})
   await page.getByRole('button',{name:'إغلاق'}).click()
   await page.getByRole('button',{name:'استرداد رصيد مقدم'}).click()
+  const refundDialog=page.getByRole('dialog')
+  await expect(refundDialog.getByRole('button',{name:'نقدي',exact:true})).toBeVisible()
+  await expect(refundDialog.getByRole('button',{name:'إنستاباي',exact:true})).toBeVisible()
+  await expect(refundDialog.getByRole('button',{name:/بطاقة|تحويل بنكي|محفظة/})).toHaveCount(0)
   await page.getByLabel('المبلغ').fill('200')
   await page.getByLabel('السبب').fill('استرداد رصيد اصطناعي غير مستخدم')
   await page.getByRole('button',{name:'تأكيد الاسترداد'}).click()
-  await expect.poll(()=>creditRefund).toMatchObject({patientId:basePatient.id,branchId:'branch-1',creditId,amount:'200',method:'ELECTRONIC_WALLET'})
+  await expect.poll(()=>creditRefund).toMatchObject({patientId:basePatient.id,branchId:'branch-1',creditId,amount:'200',method:'CASH'})
 })
 
 test('patient document upload protects the selected patient draft and keeps failed uploads retryable', async ({ page }) => {
