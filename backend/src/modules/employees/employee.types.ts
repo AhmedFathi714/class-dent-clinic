@@ -68,4 +68,11 @@ export type EmployeeMutationResult =
       userId?: string;
       accountChanged?: boolean;
     }
-  | { blockedReason: "LAST_ACTIVE_OWNER" | "VERSION_CONFLICT" | "ALREADY_ACTIVE" | "ALREADY_INACTIVE" | "FUTURE_APPOINTMENTS" };
+  | {
+      blockedReason: "LAST_ACTIVE_OWNER" | "VERSION_CONFLICT" | "ALREADY_ACTIVE" | "ALREADY_INACTIVE" | "FUTURE_APPOINTMENTS";
+      conflictDetails?: {
+        affectedCount: number;
+        affectedIntervals: Array<{ branchId: string; startsAt: string; endsAt: string }>;
+        remainingCount: number;
+      };
+    };

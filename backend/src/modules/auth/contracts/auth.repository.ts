@@ -5,6 +5,8 @@ import type {
   AccountReferenceData,
   AdminUserSummary,
   AuthUserRecord,
+  CorrectInvitedIdentityInput,
+  InvitedIdentityCorrectionResult,
   OneTimeTokenRecord,
   RefreshSessionRecord,
   UserStatus,
@@ -36,6 +38,7 @@ export interface AuthRepository {
   roleIdsBelongToClinic(clinicId: string, roleIds: string[]): Promise<boolean>;
   branchIdsBelongToClinic(clinicId: string, branchIds: string[]): Promise<boolean>;
   userIdentityExists(clinicId: string, username: string, email: string): Promise<boolean>;
+  correctInvitedIdentity(input: CorrectInvitedIdentityInput): Promise<InvitedIdentityCorrectionResult | null>;
   createInvitation(record: OneTimeTokenRecord & { createdByUserId: string }): Promise<void>;
   acceptInvitation(tokenHash: string, passwordHash: string, now: Date): Promise<string | null>;
 

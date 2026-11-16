@@ -1,6 +1,7 @@
 /* eslint-disable @typescript-eslint/no-explicit-any -- This gate validates dynamic real API envelopes. */
 import fs from 'node:fs'
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test'
+import { setHistoricalBusinessClock } from './support/historicalBusinessClock'
 
 test.skip(process.env.FULLSTACK_LIFECYCLE !== 'true', 'Runs only through the guarded isolated lifecycle runner')
 test.setTimeout(120_000)
@@ -44,6 +45,251 @@ async function clickAndCapture(page: Page, matcher: (response: import('@playwrig
   return (await response.json()).data
 }
 
+async function navigateWithinApp(page: Page, route: string) {
+  await page.evaluate((nextRoute) => {
+    window.history.pushState({}, '', nextRoute)
+    window.dispatchEvent(new PopStateEvent('popstate'))
+  }, route)
+  await expect(page).toHaveURL(new RegExp(`${route.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`))
+}
+
+test('Reception handoff uses the canonical patient account and remains safe across retry, patient change and acknowledgement', async ({ page, request }) => {
+  const primary = fixture.receptionHandoffBrowser.account
+  const zero = fixture.receptionHandoffBrowser.zero
+  const foreign = fixture.receptionHandoffBrowser.foreign
+  const reception = await login(request, 'reception', receptionPassword)
+  const callCenter = await login(request, 'callcenter', teamPassword)
+  const denied = await request.get(`/api/finance/patient-accounts/${primary.patientId}`, { headers: { Authorization: `Bearer ${callCenter}` } })
+  expect(denied.status()).toBe(403)
+  const wrongBranch = await request.get(`/api/finance/patient-accounts/${foreign.patientId}`, { headers: { Authorization: `Bearer ${reception}` } })
+  expect(wrongBranch.status()).toBe(404)
+  expect(await wrongBranch.text()).not.toContain(foreign.patientName)
+
+  const accountBefore = await api(request, reception, 'get', `/api/finance/patient-accounts/${primary.patientId}`)
+  expect(accountBefore.summary).toMatchObject({ charges: '321.00', payments: '0.00', remaining: '321.00' })
+  expect(accountBefore.outstandingCharges).toHaveLength(2)
+  expect(accountBefore.outstandingCharges[0]).toMatchObject({ id: primary.oldestChargeId, remaining: '200.00' })
+  expect(accountBefore.payments).toHaveLength(0)
+
+  await setHistoricalBusinessClock(page, new Date(`${fixture.businessDate}T09:00:00+03:00`))
+  await browserLogin(page, 'reception', receptionPassword)
+  await page.goto('/reception/today')
+
+  let primaryAccountRequests = 0
+  page.on('request', (candidate) => {
+    if (candidate.method() === 'GET' && candidate.url().endsWith(`/api/finance/patient-accounts/${primary.patientId}`)) primaryAccountRequests += 1
+  })
+  await page.route(`**/api/finance/patient-accounts/${primary.patientId}`, (route) => route.abort('failed'), { times: 1 })
+  const primaryRow = page.locator('tr').filter({ hasText: primary.patientName })
+  await primaryRow.getByRole('button', { name: 'فتح التسليم والحساب' }).click()
+  let drawer = page.getByRole('dialog')
+  await expect(drawer.getByRole('heading', { name: primary.patientName })).toBeVisible()
+  await expect(drawer.getByText('تعذر تحميل حساب المريض.')).toBeVisible()
+  await expect(drawer.getByText(`${primary.rawHandoffAmount} ج.م`, { exact: true })).toHaveCount(0)
+
+  const canonicalResponse = page.waitForResponse((response) => response.url().endsWith(`/api/finance/patient-accounts/${primary.patientId}`) && response.request().method() === 'GET')
+  await drawer.getByRole('button', { name: 'إعادة المحاولة' }).click()
+  const loaded = await canonicalResponse
+  expect(loaded.ok(), await loaded.text()).toBeTruthy()
+  expect((await loaded.json()).data.summary).toMatchObject({ charges: '321.00', payments: '0.00', remaining: '321.00' })
+  let accountSection = drawer.getByRole('heading', { name: 'إجمالي حساب المريض' }).locator('..')
+  await expect(accountSection.getByText('321.00 ج.م', { exact: true })).toHaveCount(2)
+  await expect(accountSection.getByText('0.00 ج.م', { exact: true })).toBeVisible()
+  expect(primaryAccountRequests).toBe(2)
+  await drawer.getByRole('button', { name: 'إغلاق' }).click()
+
+  let releaseZeroResponse = () => undefined
+  let markZeroRequestStarted = () => undefined
+  const zeroRequestStarted = new Promise<void>((resolve) => { markZeroRequestStarted = resolve })
+  const holdZeroResponse = new Promise<void>((resolve) => { releaseZeroResponse = resolve })
+  await page.route(`**/api/finance/patient-accounts/${zero.patientId}`, async (route) => {
+    markZeroRequestStarted()
+    await holdZeroResponse
+    await route.continue()
+  }, { times: 1 })
+  const zeroRow = page.locator('tr').filter({ hasText: zero.patientName })
+  await zeroRow.getByRole('button', { name: 'فتح التسليم والحساب' }).click()
+  await zeroRequestStarted
+  drawer = page.getByRole('dialog')
+  await expect(drawer.getByRole('heading', { name: zero.patientName })).toBeVisible()
+  accountSection = drawer.getByRole('heading', { name: 'إجمالي حساب المريض' }).locator('..')
+  await expect(accountSection.getByText('جاري تحميل حساب المريض…')).toBeVisible()
+  await expect(accountSection.getByText('321.00 ج.م', { exact: true })).toHaveCount(0)
+  releaseZeroResponse()
+  await expect(accountSection.getByText('0.00 ج.م', { exact: true })).toHaveCount(3)
+  await drawer.getByRole('button', { name: 'إغلاق' }).click()
+
+  await primaryRow.getByRole('button', { name: 'فتح التسليم والحساب' }).click()
+  drawer = page.getByRole('dialog')
+  accountSection = drawer.getByRole('heading', { name: 'إجمالي حساب المريض' }).locator('..')
+  await expect(accountSection.getByText('321.00 ج.م', { exact: true })).toHaveCount(2)
+  let acknowledgeRequests = 0
+  page.on('request', (candidate) => {
+    if (candidate.method() === 'POST' && candidate.url().endsWith(`/api/operations/reception-handoffs/${primary.handoffId}/acknowledge`)) acknowledgeRequests += 1
+  })
+  await page.route(`**/api/operations/reception-handoffs/${primary.handoffId}/acknowledge`, (route) => route.abort('failed'), { times: 1 })
+  await drawer.getByRole('button', { name: 'تأكيد استلام التسليم' }).click()
+  await expect(drawer).toBeVisible()
+  const stillPending = await api(request, reception, 'get', '/api/operations/reception-handoffs?status=PENDING')
+  expect(stillPending.some((handoff: any) => handoff.id === primary.handoffId)).toBe(true)
+
+  const handoffRefresh = page.waitForResponse((response) => response.url().includes('/api/operations/reception-handoffs?status=PENDING') && response.request().method() === 'GET')
+  const acknowledgedResponse = page.waitForResponse((response) => response.url().endsWith(`/api/operations/reception-handoffs/${primary.handoffId}/acknowledge`) && response.request().method() === 'POST')
+  await drawer.getByRole('button', { name: 'تأكيد استلام التسليم' }).click()
+  expect((await acknowledgedResponse).ok()).toBeTruthy()
+  await handoffRefresh
+  await expect(drawer).toHaveCount(0)
+  expect(acknowledgeRequests).toBe(2)
+  const acknowledged = await api(request, reception, 'get', '/api/operations/reception-handoffs?status=ACKNOWLEDGED')
+  expect(acknowledged.filter((handoff: any) => handoff.id === primary.handoffId)).toHaveLength(1)
+
+  const accountAfterAcknowledgement = await api(request, reception, 'get', `/api/finance/patient-accounts/${primary.patientId}`)
+  expect(accountAfterAcknowledgement.summary).toEqual(accountBefore.summary)
+  expect(accountAfterAcknowledgement.outstandingCharges).toHaveLength(accountBefore.outstandingCharges.length)
+  expect(accountAfterAcknowledgement.payments).toHaveLength(accountBefore.payments.length)
+
+  await primaryRow.getByRole('button', { name: 'فتح التسليم والحساب' }).click()
+  const checkout = page.getByRole('dialog')
+  await expect(checkout.getByRole('button', { name: 'إتمام الزيارة' })).toBeEnabled()
+  await expect(checkout.getByText('الأرقام دي تخص إجمالي حساب المريض في العيادة، مش الزيارة الحالية بس.')).toBeVisible()
+  await expect(checkout.getByText('إجمالي رصيد المريض')).toBeVisible()
+  await expect(checkout.getByText(/أي دفعة من الشاشة دي تتوزع تلقائيًا على أقدم استحقاقات المريض أولًا/)).toBeVisible()
+  await checkout.getByLabel('دفعة اختيارية على إجمالي حساب المريض').fill('100.00')
+  await checkout.getByLabel('وسيلة الدفع').selectOption('CARD')
+  let executedRecoveryId = ''
+  await page.route('**/api/financial-recovery-envelopes/*/execute', async (route) => {
+    executedRecoveryId = route.request().url().split('/').at(-2) ?? ''
+    const serverResponse = await route.fetch()
+    expect(serverResponse.ok(), await serverResponse.text()).toBeTruthy()
+    await route.abort('failed')
+  }, { times: 1 })
+  await checkout.getByRole('button', { name: 'إتمام الزيارة' }).click()
+  const uncertain = page.getByRole('dialog')
+  await expect(uncertain.getByText('التحصيل غير مؤكد في الشاشة')).toBeVisible()
+  await expect(uncertain.getByText(/لن نصدر هوية دفع جديدة/)).toBeVisible()
+  await uncertain.getByRole('button', { name: 'إغلاق مؤقتًا' }).click()
+
+  await page.reload()
+  const restoredRow = page.locator('tr').filter({ hasText: primary.patientName })
+  await restoredRow.getByRole('button', { name: 'فتح التسليم والحساب' }).click()
+  const restoredRecovery = page.getByRole('dialog')
+  await expect(restoredRecovery.getByText('التحصيل غير مؤكد في الشاشة')).toBeVisible()
+  await restoredRecovery.getByRole('button', { name: 'التحقق من النتيجة' }).click()
+  const recoveredCheckout = page.getByRole('dialog')
+  await expect(recoveredCheckout.getByText('تم تأكيد التحصيل من السجل المالي. اضغط إتمام الزيارة لإكمال الخروج بدون تحصيل جديد.')).toBeVisible()
+  const postedPayments = await api(request, reception, 'get', `/api/finance/patient-accounts/${primary.patientId}`)
+  expect(postedPayments.payments).toEqual([expect.objectContaining({ amount: '100.00' })])
+  expect(postedPayments.payments[0].allocations).toEqual([expect.objectContaining({ chargeId: primary.oldestChargeId, amount: '100.00' })])
+  expect(postedPayments.summary).toMatchObject({ charges: '321.00', payments: '100.00', remaining: '221.00' })
+  expect(executedRecoveryId).toMatch(/^[0-9a-f-]{36}$/)
+  const checkoutResponse = page.waitForResponse((response) => response.url().endsWith(`/api/appointments/${primary.appointmentId}/checkout`) && response.request().method() === 'POST')
+  await recoveredCheckout.getByRole('button', { name: 'إعادة محاولة إتمام الخروج' }).click()
+  expect((await checkoutResponse).ok()).toBeTruthy()
+  await expect(recoveredCheckout).toHaveCount(0)
+  const accountAfterCheckout = await api(request, reception, 'get', `/api/finance/patient-accounts/${primary.patientId}`)
+  expect(accountAfterCheckout.summary).toMatchObject({ charges: '321.00', payments: '100.00', remaining: '221.00' })
+  expect(accountAfterCheckout.outstandingCharges).toHaveLength(2)
+  expect(accountAfterCheckout.payments).toHaveLength(1)
+})
+
+test('Owner resolves future bookings before withdrawing availability or deactivating a Doctor', async ({ page, request }) => {
+  const safety = fixture.doctorAvailabilitySafetyBrowser
+  const owner = await login(request, 'owner', ownerPassword)
+  await setHistoricalBusinessClock(page, new Date(`${fixture.businessDate}T09:00:00+03:00`))
+  await browserLogin(page, 'owner', ownerPassword)
+
+  await navigateWithinApp(page, `/doctors/${safety.doctorId}?tab=schedule`)
+  await page.getByLabel('التاريخ', { exact: true }).fill(safety.date)
+  await page.getByLabel('من', { exact: true }).last().fill(safety.exceptionStart)
+  await page.getByLabel('إلى', { exact: true }).last().fill(safety.exceptionEnd)
+  await page.getByLabel('السبب', { exact: true }).fill('اختبار أمان تعارض المواعيد')
+  const blockedScheduleResponse = page.waitForResponse((response) => response.url().endsWith(`/api/doctors/${safety.doctorId}/schedule/exceptions`) && response.request().method() === 'POST')
+  await page.getByRole('button', { name: 'تسجيل عدم الإتاحة' }).click()
+  expect((await blockedScheduleResponse).status()).toBe(409)
+  await expect(page.getByRole('alert')).toContainText('لم يتم تغيير أو إلغاء أي موعد')
+
+  await navigateWithinApp(page, `/team/${safety.employeeId}`)
+  await page.getByRole('button', { name: 'تعطيل صفة الطبيب' }).click()
+  await page.getByRole('button', { name: 'تعطيل صفة الطبيب' }).last().click()
+  await expect(page.getByText(/لم يتم تغيير أو إلغاء أي موعد/)).toBeVisible()
+  await page.getByRole('button', { name: 'حسنًا' }).click()
+  expect((await api(request, owner, 'get', `/api/doctors/${safety.doctorId}`)).status).toBe('ACTIVE')
+
+  const cancelled = await api(request, owner, 'post', `/api/appointments/${safety.appointmentId}/cancel`, { expectedVersion: safety.appointmentVersion, reason: 'حل تعارض صناعي قبل تعديل الجدول' })
+  expect(cancelled.outcome).toBe('CANCELLED')
+
+  await navigateWithinApp(page, `/doctors/${safety.doctorId}?tab=schedule`)
+  await page.getByLabel('التاريخ', { exact: true }).fill(safety.date)
+  await page.getByLabel('من', { exact: true }).last().fill(safety.exceptionStart)
+  await page.getByLabel('إلى', { exact: true }).last().fill(safety.exceptionEnd)
+  await page.getByLabel('السبب', { exact: true }).fill('اختبار أمان بعد حل التعارض')
+  const allowedScheduleResponse = page.waitForResponse((response) => response.url().endsWith(`/api/doctors/${safety.doctorId}/schedule/exceptions`) && response.request().method() === 'POST')
+  await page.getByRole('button', { name: 'تسجيل عدم الإتاحة' }).click()
+  const allowedSchedule = await allowedScheduleResponse
+  expect(allowedSchedule.ok(), await allowedSchedule.text()).toBeTruthy()
+  const exception = (await allowedSchedule.json()).data
+
+  await navigateWithinApp(page, `/team/${safety.employeeId}`)
+  await page.getByRole('button', { name: 'تعطيل صفة الطبيب' }).click()
+  const allowedDeactivationResponse = page.waitForResponse((response) => response.url().endsWith(`/api/doctors/${safety.doctorId}/deactivate`) && response.request().method() === 'POST')
+  await page.getByRole('button', { name: 'تعطيل صفة الطبيب' }).last().click()
+  expect((await allowedDeactivationResponse).ok()).toBe(true)
+  await expect(page.getByText('INACTIVE', { exact: true })).toBeVisible()
+
+  await api(request, owner, 'post', `/api/doctors/${safety.doctorId}/reactivate`, {})
+  await api(request, owner, 'post', `/api/doctors/${safety.doctorId}/schedule/exceptions/${exception.id}/cancel`, { expectedVersion: exception.version })
+})
+
+test('Call Center never shows booking success after live role revocation releases a delayed request', async ({ page, request }) => {
+  const owner = await login(request, 'owner', ownerPassword)
+  const callCenter = await login(request, 'callcenter', teamPassword)
+  const patient = (await api(request, callCenter, 'post', '/api/patients', { fullName: 'مريض إلغاء صلاحية حجز صناعي', phone: '01009999331' })).patient
+  const users = await api(request, owner, 'get', '/api/auth/users')
+  const reference = await api(request, owner, 'get', '/api/auth/account-reference-data')
+  const callCenterUser = users.find((candidate: any) => candidate.username === 'callcenter')
+  const callCenterRole = reference.roles.find((candidate: any) => candidate.code === 'CALL_CENTER')
+  const confirmationRole = reference.roles.find((candidate: any) => candidate.code === 'CONFIRMATION_AGENT')
+  expect(callCenterUser?.id).toBeTruthy()
+  expect(callCenterRole?.id).toBeTruthy()
+  expect(confirmationRole?.id).toBeTruthy()
+
+  await browserLogin(page, 'callcenter', teamPassword)
+  await page.goto('/call-center/booking')
+  await page.getByPlaceholder('رقم الهاتف، الاسم أو رقم الملف').fill(patient.phone)
+  await page.getByRole('button', { name: new RegExp(patient.fullName) }).click()
+  await page.getByLabel('تفضيل الطبيب').selectOption(fixture.doctor.id)
+  const nearestAvailability = page.locator('section').filter({ has: page.getByRole('heading', { name: 'أقرب المواعيد المتاحة' }) })
+  await nearestAvailability.locator('button').first().click()
+  await expect(page.getByRole('button', { name: 'تأكيد الحجز' })).toBeEnabled()
+
+  let releaseRequest!: () => void
+  let markIntercepted!: () => void
+  const requestReleased = new Promise<void>((resolve) => { releaseRequest = resolve })
+  const requestIntercepted = new Promise<void>((resolve) => { markIntercepted = resolve })
+  await page.route('**/api/appointments', async (route) => {
+    markIntercepted()
+    await requestReleased
+    await route.continue()
+  }, { times: 1 })
+  const responsePromise = page.waitForResponse((response) => response.request().method() === 'POST' && response.url().endsWith('/api/appointments'))
+  await page.getByRole('button', { name: 'تأكيد الحجز' }).click()
+  await requestIntercepted
+
+  try {
+    await api(request, owner, 'put', `/api/auth/users/${callCenterUser.id}/roles`, { roleIds: [confirmationRole.id] })
+    releaseRequest()
+    const response = await responsePromise
+    expect(response.status(), await response.text()).toBe(403)
+    await expect(page).not.toHaveURL(/\/call-center\/appointments$/)
+    const journey = await api(request, owner, 'get', `/api/patients/${patient.id}/journey`)
+    expect(journey.appointments).toHaveLength(0)
+  } finally {
+    releaseRequest()
+    await api(request, owner, 'put', `/api/auth/users/${callCenterUser.id}/roles`, { roleIds: [callCenterRole.id] })
+    await page.unroute('**/api/appointments')
+  }
+})
+
 test('Owner and Reception register a patient and immediately open the authorized Patient 360 profile', async ({ page, request }, testInfo) => {
   const cases = [
     { role: 'owner', identifier: 'owner', password: ownerPassword, suffix: '11' },
@@ -80,10 +326,10 @@ test('Owner and Reception register a patient and immediately open the authorized
 })
 
 test('General Dentistry stays connected from Call Center booking through reports and safe checkout retry', async ({ page, request }, testInfo) => {
-  await page.clock.setFixedTime(new Date(`${fixture.businessDate}T09:00:00+03:00`))
+  await setHistoricalBusinessClock(page, new Date(`${fixture.businessDate}T09:00:00+03:00`))
   const callCenter = await login(request, 'callcenter', teamPassword)
   const reception = await login(request, 'reception', receptionPassword)
-  const doctor = await login(request, 'dr.safi', teamPassword)
+  const doctor = await login(request, fixture.doctor.username, teamPassword)
   const owner = await login(request, 'owner', ownerPassword)
 
   const registration = await api(request, callCenter, 'post', '/api/patients', { fullName: 'مريض أسنان عام صناعي معزول', phone: '01009999123' })
@@ -178,7 +424,7 @@ test('General Dentistry stays connected from Call Center booking through reports
     () => cancellationContactDialog.getByRole('button', { name: 'حفظ المحاولة' }).click(),
   )
   await cancellationRow.getByRole('button', { name: 'المزيد' }).click()
-  await cancellationRow.getByRole('button', { name: 'إلغاء الموعد' }).click()
+  await page.getByRole('menu').getByRole('menuitem', { name: 'إلغاء الموعد' }).click()
   await page.getByLabel('سبب الإلغاء').fill('طلب المريض الإلغاء صراحةً')
   const cancelledByAgent = await clickAndCapture(
     page,
@@ -253,13 +499,30 @@ test('General Dentistry stays connected from Call Center booking through reports
   await api(request, reception, 'post', `/api/appointments/${occupancyBooking.id}/waiting`, { expectedVersion: occupancyArrived.version })
   await api(request, doctor, 'post', `/api/patients/${occupancyPatient.id}/health-intakes/${occupancyIntake.id}/confirm`, { expectedMedicalVersion: 0, allergies: null, chronicConditions: null, currentMedications: null, importantMedicalNotes: null })
 
-  await browserLogin(page, 'dr.safi', teamPassword)
+  await browserLogin(page, fixture.doctor.username, teamPassword)
   await page.goto('/doctor')
   await expect(page.getByText(patient.fullName, { exact: true })).toBeVisible()
   await expect(page.getByText(occupancyPatient.fullName, { exact: true })).toBeVisible()
   const primaryWaiting = page.getByText(patient.fullName, { exact: true }).locator('..').locator('..').locator('..').locator('..')
   await primaryWaiting.getByRole('button', { name: 'فتح الحالة' }).click()
-  const primaryPreflight = page.getByRole('dialog')
+  let primaryPreflight = page.getByRole('dialog')
+  await expect(page.locator('[data-dialog-overlay]')).toHaveCount(1)
+  await expect(primaryPreflight.getByRole('button', { name: 'إغلاق' })).toBeFocused()
+  await page.keyboard.press('Escape')
+  await expect(primaryPreflight).toHaveCount(0)
+  await primaryWaiting.getByRole('button', { name: 'فتح الحالة' }).click()
+  primaryPreflight = page.getByRole('dialog')
+  const cdp = await page.context().newCDPSession(page)
+  await page.setViewportSize({ width: 390, height: 844 })
+  await cdp.send('Emulation.setPageScaleFactor', { pageScaleFactor: 2 })
+  await expect(primaryPreflight.getByRole('button', { name: 'إغلاق' })).toBeVisible()
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true)
+  await cdp.send('Emulation.setPageScaleFactor', { pageScaleFactor: 1 })
+  await cdp.detach()
+  await page.setViewportSize({ width: 1280, height: 900 })
+  await primaryPreflight.getByRole('button', { name: 'نعم، تحديث البيانات الصحية' }).click()
+  await page.keyboard.press('Escape')
+  await expect(primaryPreflight).toBeVisible()
   await primaryPreflight.getByRole('button', { name: 'لا، بدون تغيير' }).click()
   let visit = await clickAndCapture(page, (response) => response.url().endsWith(`/api/appointments/${booked.id}/visits/start`) && response.request().method() === 'POST', () => primaryPreflight.getByRole('button', { name: 'بدء الجلسة' }).click())
   await page.goto('/doctor')
@@ -276,11 +539,45 @@ test('General Dentistry stays connected from Call Center booking through reports
   await expect(page.getByText(/ج\.م/)).toHaveCount(0)
   await page.screenshot({ path: testInfo.outputPath('general-doctor-paid-exam.png'), fullPage: true })
 
+  let releaseForegroundAuthorization!: () => void
+  let reportForegroundAuthorizationStarted!: () => void
+  const foregroundAuthorizationStarted = new Promise<void>((resolve) => { reportForegroundAuthorizationStarted = resolve })
+  const foregroundAuthorizationMayFinish = new Promise<void>((resolve) => { releaseForegroundAuthorization = resolve })
+  await page.route('**/api/auth/status', async (route) => {
+    const response = await route.fetch()
+    reportForegroundAuthorizationStarted()
+    await foregroundAuthorizationMayFinish
+    await route.fulfill({ response })
+  }, { times: 1 })
+  let authorizationDraftWrites = 0
+  const countAuthorizationDraftWrite = (candidate: import('@playwright/test').Request) => {
+    if (candidate.method() === 'PUT' && candidate.url().endsWith(`/api/visits/${visit.id}/draft`)) authorizationDraftWrites += 1
+  }
+  page.on('request', countAuthorizationDraftWrite)
+  const privateNote = page.getByLabel('ملاحظات الطبيب الخاصة (اختياري)')
+  await privateNote.fill('مسودة سريرية صناعية أثناء إعادة التحقق')
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')))
+  await foregroundAuthorizationStarted
+  await expect(page.getByText('جاري التحقق من صلاحية الوصول…')).toBeVisible()
+  await expect(privateNote).toBeHidden()
+  expect(authorizationDraftWrites).toBe(0)
+  const preservedDraftSave = page.waitForResponse((response) => response.url().endsWith(`/api/visits/${visit.id}/draft`) && response.request().method() === 'PUT')
+  releaseForegroundAuthorization()
+  await expect(privateNote).toBeVisible()
+  await expect(privateNote).toHaveValue('مسودة سريرية صناعية أثناء إعادة التحقق')
+  const preservedDraftResponse = await preservedDraftSave
+  expect(preservedDraftResponse.ok(), await preservedDraftResponse.text()).toBeTruthy()
+  visit = (await preservedDraftResponse.json()).data
+  await expect(page.getByText(/تم الحفظ الساعة/)).toBeVisible()
+  expect(authorizationDraftWrites).toBe(1)
+  page.off('request', countAuthorizationDraftWrite)
+
   const automaticDraftSave = page.waitForResponse((response) => response.url().endsWith(`/api/visits/${visit.id}/draft`) && response.request().method() === 'PUT')
   const chart = page.getByTestId('dental-chart-workspace')
   await chart.getByRole('button', { name: /السن رقم 31/ }).click()
   await chart.getByText('تسجيل إجراء تم اليوم', { exact: true }).click()
   await expect(chart.locator('[data-selected-service-id]')).toHaveCount(0)
+  await chart.getByLabel('البحث عن خدمة').focus()
   await expect(chart.getByLabel('البحث عن خدمة')).toHaveValue('')
   await chart.locator(`[data-service-id="${fixture.additionalService.id}"]`).click()
   await expect(chart.locator(`[data-selected-service-id="${fixture.additionalService.id}"]`)).toBeVisible()
@@ -318,12 +615,12 @@ test('General Dentistry stays connected from Call Center booking through reports
   const activation = page.locator('div').filter({ hasText: 'تركيب مؤقت إضافي معتمد' }).filter({ has: page.getByRole('button', { name: 'تسجيل القبول وشروط السداد' }) }).last()
   await activation.getByRole('button', { name: 'تسجيل القبول وشروط السداد' }).click()
   const activationDialog = page.getByRole('dialog')
-  await expect(activationDialog.getByLabel('السعر المعتمد حاليًا من الكتالوج')).toHaveValue('1221.00')
+  await expect(activationDialog.getByLabel('السعر المعتمد حاليًا من الكتالوج')).toHaveValue('4000.00')
   await expect(activationDialog.getByLabel('السعر المعتمد حاليًا من الكتالوج')).toHaveAttribute('readonly', '')
-  await activationDialog.getByLabel('مرجع القبول — اختياري').fill('GENERAL-E2E-1221-ACCEPTANCE')
+  await activationDialog.getByLabel('مرجع القبول — اختياري').fill('GENERAL-E2E-4000-ACCEPTANCE')
   const billingUnit = await clickAndCapture(page, (response) => response.url().includes('/api/treatment-billing/items/') && response.url().endsWith('/activate') && response.request().method() === 'POST', () => activationDialog.getByRole('button', { name: 'تأكيد القبول والتفعيل' }).click())
 
-  await browserLogin(page, 'dr.safi', teamPassword)
+  await browserLogin(page, fixture.doctor.username, teamPassword)
   await page.goto(`/doctor/appointments/${booked.id}`)
   await page.getByRole('button', { name: 'تحصيل الدفعة قبل العلاج' }).click()
   await clickAndCapture(page, (response) => response.url().endsWith(`/api/visits/${visit.id}/send-to-cashier`) && response.request().method() === 'POST', () => page.getByRole('button', { name: 'إرسال للاستقبال' }).click())
@@ -333,7 +630,7 @@ test('General Dentistry stays connected from Call Center booking through reports
   await page.getByRole('button', { name: 'تسجيل تحصيل' }).click()
   const treatmentPaymentDialog = page.getByRole('dialog')
   await treatmentPaymentDialog.getByLabel('طريقة الدفع').selectOption('CARD')
-  await treatmentPaymentDialog.getByLabel('المرجع الخارجي').fill('GENERAL-E2E-1221')
+  await treatmentPaymentDialog.getByLabel('المرجع الخارجي').fill('GENERAL-E2E-4000')
   await treatmentPaymentDialog.getByRole('button', { name: 'مراجعة العملية' }).click()
   const treatmentPaymentRecovery = await clickAndCapture(page, (response) => response.url().includes('/api/financial-recovery-envelopes/') && response.url().endsWith('/execute') && response.request().method() === 'POST', () => treatmentPaymentDialog.getByRole('button', { name: 'تأكيد وتسجيل العملية' }).click())
   const treatmentPayment = treatmentPaymentRecovery.outcome
@@ -342,7 +639,7 @@ test('General Dentistry stays connected from Call Center booking through reports
   const cashierRow = page.locator('tr').filter({ hasText: patient.fullName })
   await clickAndCapture(page, (response) => response.url().endsWith(`/api/appointments/${booked.id}/confirm-cashier-payment`) && response.request().method() === 'POST', () => cashierRow.getByRole('button', { name: 'تأكيد السداد وإرجاعه للطبيب' }).click())
 
-  await browserLogin(page, 'dr.safi', teamPassword)
+  await browserLogin(page, fixture.doctor.username, teamPassword)
   await page.goto('/doctor')
   const returnCard = page.locator('article,div').filter({ hasText: patient.fullName }).filter({ has: page.getByRole('button', { name: 'استكمال نفس الزيارة بعد التحصيل' }) }).first()
   await returnCard.getByRole('button', { name: 'استكمال نفس الزيارة بعد التحصيل' }).click()
@@ -364,9 +661,9 @@ test('General Dentistry stays connected from Call Center booking through reports
   const summaryLink = page.locator(`a[href="/doctor/appointments/${booked.id}"]`).filter({ hasText: 'عرض ملخص الزيارة' })
   await expect(summaryLink).toBeVisible()
   expect((await summaryLink.boundingBox())!.height).toBeGreaterThanOrEqual(44)
-  await summaryLink.focus()
-  await page.keyboard.press('Tab')
-  await page.keyboard.press('Shift+Tab')
+  const patientLink = summaryLink.locator('xpath=..').getByRole('link', { name: 'فتح ملف المريض' })
+  await patientLink.focus()
+  await patientLink.press('Tab')
   await expect(summaryLink).toBeFocused()
   expect(await summaryLink.evaluate(element => getComputedStyle(element).boxShadow)).not.toBe('none')
   await testInfo.attach(`summary-target-${width}`, { body: JSON.stringify(await summaryLink.boundingBox()), contentType: 'application/json' })
@@ -385,11 +682,11 @@ test('General Dentistry stays connected from Call Center booking through reports
   const failedCheckout = await request.post(`/api/appointments/${booked.id}/checkout`, { headers: { Authorization: `Bearer ${reception}` }, data: { expectedAppointmentVersion: ready.version - 1, idempotencyKey: 'isolated-general-checkout' } })
   expect(failedCheckout.status()).toBe(409)
 
-  await page.clock.setFixedTime(new Date(`${fixture.businessDate}T09:00:00+03:00`))
+  await setHistoricalBusinessClock(page, new Date(`${fixture.businessDate}T09:00:00+03:00`))
   await browserLogin(page, 'reception', receptionPassword)
   for (const width of [1440, 430, 390, 360]) {
     await page.setViewportSize({ width, height: 900 })
-    await page.goto(`/patients/${patient.id}?tab=account`)
+    await navigateWithinApp(page, `/patients/${patient.id}?tab=account`)
     await expect(page.getByRole('heading', { name: patient.fullName })).toBeVisible()
     await expect(page.getByRole('heading', { name: 'حركة حساب المريض' })).toBeVisible()
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true)
@@ -417,13 +714,13 @@ test('General Dentistry stays connected from Call Center booking through reports
   expect(checkoutRetry.id).toBe(checkedOut.id)
 
   const account = await api(request, owner, 'get', `/api/finance/patient-accounts/${patient.id}`)
-  expect(account.summary).toMatchObject({ charges: '1371.00', payments: '1371.00', remaining: '0.00' })
+  expect(account.summary).toMatchObject({ charges: '4150.00', payments: '4150.00', remaining: '0.00' })
   expect(account.payments).toHaveLength(2)
   expect(account.outstandingCharges).toHaveLength(0)
   const daily = await api(request, reception, 'get', `/api/finance/daily-summary?branchId=${fixture.branch.id}&date=${fixture.businessDate}`)
-  expect(Number(daily.paymentMethods.CARD ?? 0) + Number(daily.paymentMethods.INSTAPAY ?? 0)).toBeGreaterThanOrEqual(1371)
+  expect(Number(daily.paymentMethods.CARD ?? 0) + Number(daily.paymentMethods.INSTAPAY ?? 0)).toBeGreaterThanOrEqual(4150)
   const report = await api(request, owner, 'get', `/api/reports/overview?from=${fixture.businessDate}&to=${fixture.businessDate}`)
-  expect(Number(report.financeEvents.moneyReceived)).toBeGreaterThanOrEqual(1371)
+  expect(Number(report.financeEvents.moneyReceived)).toBeGreaterThanOrEqual(4150)
   expect(Number(report.callCenter.attempts.CONTACTED ?? 0)).toBeGreaterThanOrEqual(1)
   expect(report.callCenter.employees.some((employee: any) => employee.employeeName === 'وكيل تأكيد تجريبي' && Number(employee.confirmed) >= 1)).toBe(true)
   await browserLogin(page, 'owner', ownerPassword)
@@ -434,16 +731,13 @@ test('General Dentistry stays connected from Call Center booking through reports
   await page.getByRole('button', { name: 'تطبيق' }).click()
   await expect(page.getByRole('button', { name: 'فلوس استُلمت خلال الفترة — عرض التفاصيل' })).toBeVisible()
   await expect(page.getByText(`${Number(report.financeEvents.moneyReceived).toFixed(2)} ج.م`, { exact: true })).toBeVisible()
-  await page.goto('/settings?tab=users')
-  await page.getByRole('link', { name: 'فتح الفريق' }).click()
-  await expect(page.getByRole('heading', { name: 'الفريق', exact: true })).toBeVisible()
 
   const paymentAllocation = account.payments[0].allocations.find((row: any) => row.chargeId === charge.id)
   expect(paymentAllocation).toBeTruthy()
   const refundRequest = await api(request, reception, 'post', '/api/finance/requests', { type: 'PAYMENT_REFUND', patientId: patient.id, branchId: fixture.branch.id, paymentId: payment.id, amount: '10.00', method: 'INSTAPAY', allocations: [{ paymentAllocationId: paymentAllocation.id, amount: '10.00' }], correctObligation: false, reason: 'طلب صناعي يظل للمراجعة فقط', idempotencyKey: 'isolated-general-refund-request' })
   expect(refundRequest.status).toBe('PENDING')
   const afterRequest = await api(request, owner, 'get', `/api/finance/patient-accounts/${patient.id}`)
-  expect(afterRequest.summary).toMatchObject({ charges: '1371.00', payments: '1371.00', remaining: '0.00' })
+  expect(afterRequest.summary).toMatchObject({ charges: '4150.00', payments: '4150.00', remaining: '0.00' })
 
   fs.writeFileSync(process.env.FULLSTACK_GENERAL_RESULT_PATH!, JSON.stringify({ patientId: patient.id, appointmentId: booked.id, visitId: visit.id, paymentId: payment.id, chargeId: charge.id, refundRequestId: refundRequest.id, billingUnitId: billingUnit.id, treatmentPaymentId: treatmentPayment.id, occupancyAppointmentId: occupancyBooking.id, businessDate: fixture.businessDate }))
 })

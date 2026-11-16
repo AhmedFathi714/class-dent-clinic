@@ -2,6 +2,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { expect, test, type Page } from '@playwright/test'
+import { setHistoricalBusinessClock } from './support/historicalBusinessClock'
 
 test.skip(process.env.ORTHO_E2E !== 'true', 'Requires guarded disposable PostgreSQL runner --fiber')
 const fixture = JSON.parse(process.env.ORTHO_E2E_FIXTURE ?? '{}')
@@ -9,10 +10,16 @@ const evidence = process.env.ORTHO_E2E_EVIDENCE_ROOT!
 
 async function browserLogin(page: Page, identifier: string, password: string) {
   await page.goto('about:blank'); await page.context().clearCookies()
-  await page.goto('/login'); await page.evaluate(() => localStorage.clear())
+  const restoreResponse = page.waitForResponse(response => response.url().endsWith('/api/auth/refresh') && response.request().method() === 'POST')
+  await page.goto('/login')
+  await restoreResponse
+  await page.evaluate(() => localStorage.clear())
   await page.getByLabel('اسم المستخدم أو البريد الإلكتروني').fill(identifier)
   await page.locator('input[type=password]').fill(password)
+  const loginResponse = page.waitForResponse(response => response.url().endsWith('/api/auth/login') && response.request().method() === 'POST')
   await page.getByRole('button', { name: 'دخول إلى مساحة العمل' }).click()
+  const response = await loginResponse
+  expect(response.ok(), await response.text()).toBeTruthy()
   await expect(page).not.toHaveURL(/\/login$/)
 }
 async function capture(page: Page, suffix: string, action: () => Promise<unknown>) {
@@ -23,7 +30,7 @@ async function capture(page: Page, suffix: string, action: () => Promise<unknown
 }
 
 test('Fiber Post multi-tooth selection preserves individual treatment identity and staged billing', async ({ page }) => {
-  await page.clock.setFixedTime(new Date(process.env.TEST_NOW_ISO!))
+  await setHistoricalBusinessClock(page, new Date(process.env.TEST_NOW_ISO!))
   fs.mkdirSync(evidence, { recursive: true })
   const tokens: Record<string, string> = {}
   for (const [role,password] of [['reception',process.env.DEV_RECEPTION_PASSWORD!],['dr.belal',process.env.DEV_TEAM_PASSWORD!]]) {

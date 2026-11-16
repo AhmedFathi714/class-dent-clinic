@@ -7,8 +7,9 @@ import { Button } from '../../../shared/components/ui/Button'
 import { Card } from '../../../shared/components/ui/Card'
 import { Input } from '../../../shared/components/ui/Input'
 import { confirmAction, showActionError } from '../../../shared/lib/confirmAction'
+import { doctorAvailabilityConflictMessage } from '../../../shared/lib/doctorAvailabilityConflict'
 import { showSuccess } from '../../../shared/lib/notifications'
-import { authApi, type AccountReferenceData, type ActiveSession, type ManagedUser } from '../../auth/api/authApi'
+import { AuthApiError, authApi, type AccountReferenceData, type ActiveSession, type ManagedUser } from '../../auth/api/authApi'
 import { useAuth } from '../../auth/hooks/useAuth'
 import { doctorApi, employeeApi, TeamApiError } from '../api/teamApi'
 import { calculateAge } from '../model/teamPresentation'
@@ -31,16 +32,104 @@ export function TeamProfilePage() {
     <div className="flex flex-wrap gap-2">{item.employmentStatus === 'ACTIVE' && can('employees.deactivate') ? <Button className="bg-danger hover:bg-danger/90" onClick={() => void employmentAction(false)}>تعطيل الموظف</Button> : item.employmentStatus === 'INACTIVE' && can('employees.reactivate') ? <Button onClick={() => void employmentAction(true)}>إعادة تفعيل الموظف</Button> : null}</div>
   </div>
 
-  async function employmentAction(active: boolean) { const ok = await confirmAction({ title: active ? 'إعادة تفعيل الموظف؟' : 'تعطيل الموظف؟', description: active ? 'لن يتم تفعيل حساب النظام تلقائيًا.' : 'سيتم تعطيل حساب النظام وإلغاء جلساته الحالية.', confirmLabel: active ? 'إعادة التفعيل' : 'تعطيل الموظف', tone: active ? 'warning' : 'danger' }); if (!ok) return; try { if (active) await employeeApi.reactivate(accessToken!, employeeId); else await employeeApi.deactivate(accessToken!, employeeId); await refresh(); await showSuccess('تم تحديث حالة الموظف') } catch (error) { await showActionError(error instanceof TeamApiError && error.code === 'EMPLOYEE_LAST_OWNER_PROTECTED' ? 'لا يمكن تعطيل آخر مالك نشط للنظام.' : 'تعذر تحديث حالة الموظف.') } }
+  async function employmentAction(active: boolean) { const ok = await confirmAction({ title: active ? 'إعادة تفعيل الموظف؟' : 'تعطيل الموظف؟', description: active ? 'لن يتم تفعيل حساب النظام تلقائيًا.' : 'سيتم تعطيل حساب النظام وإلغاء جلساته الحالية.', confirmLabel: active ? 'إعادة التفعيل' : 'تعطيل الموظف', tone: active ? 'warning' : 'danger' }); if (!ok) return; try { if (active) await employeeApi.reactivate(accessToken!, employeeId); else await employeeApi.deactivate(accessToken!, employeeId); await refresh(); await showSuccess('تم تحديث حالة الموظف') } catch (error) { await showActionError(doctorAvailabilityConflictMessage(error) ?? (error instanceof TeamApiError && error.code === 'EMPLOYEE_LAST_OWNER_PROTECTED' ? 'لا يمكن تعطيل آخر مالك نشط للنظام.' : 'تعذر تحديث حالة الموظف.')) } }
 }
 
 function EmployeeEdit({ employee, reference, onSaved }: { employee: Employee; reference?: AccountReferenceData; onSaved: () => Promise<void> }) { const { accessToken } = useAuth(); const [form, setForm] = useState({ fullName: employee.fullName, phone: employee.phone ?? '', dateOfBirth: employee.dateOfBirth ?? '', hireDate: employee.hireDate ?? '', jobTitle: employee.jobTitle ?? '', department: employee.department ?? '', workBranchIds: employee.workBranches.map((b) => b.id) }); const [message, setMessage] = useState(''); const mutation = useMutation({ mutationFn: () => employeeApi.update(accessToken!, employee.id, { ...form, expectedVersion: employee.version }), onSuccess: async () => { await showSuccess('تم حفظ بيانات الموظف'); await onSaved() }, onError: (error) => setMessage(error instanceof TeamApiError && error.code === 'EMPLOYEE_VERSION_CONFLICT' ? 'تم تعديل بيانات الموظف من مستخدم آخر. حدّث الصفحة وحاول مرة أخرى.' : 'تعذر حفظ التغييرات.') }); return <Card className="p-5"><form onSubmit={(e: FormEvent) => { e.preventDefault(); mutation.mutate() }} className="grid gap-4 sm:grid-cols-2"><Input label="الاسم" value={form.fullName} onChange={(e) => setForm({ ...form, fullName: e.target.value })} /><Input label="الهاتف" value={form.phone} onChange={(e) => setForm({ ...form, phone: e.target.value })} /><Input label="تاريخ الميلاد" type="date" value={form.dateOfBirth} onChange={(e) => setForm({ ...form, dateOfBirth: e.target.value })} /><Input label="تاريخ التعيين" type="date" value={form.hireDate} onChange={(e) => setForm({ ...form, hireDate: e.target.value })} /><Input label="المسمى الوظيفي" value={form.jobTitle} onChange={(e) => setForm({ ...form, jobTitle: e.target.value })} /><Input label="القسم" value={form.department} onChange={(e) => setForm({ ...form, department: e.target.value })} />{reference && <div className="sm:col-span-2"><Selection title="فروع العمل" options={reference.branches} selected={form.workBranchIds} setSelected={(workBranchIds) => setForm({ ...form, workBranchIds })} /></div>}{message && <p role="alert" className="text-sm text-danger sm:col-span-2">{message}</p>}<div className="sm:col-span-2"><Button type="submit" disabled={mutation.isPending || !form.workBranchIds.length}>حفظ التغييرات</Button></div></form></Card> }
 
-function AccountSection({ employee, reference, onUpdated }: { employee: Employee; reference?: AccountReferenceData; onUpdated: () => Promise<void> }) { const { accessToken, can } = useAuth(); const account = employee.account!; const [roles, setRoles] = useState(account.roles.map((r) => r.id)); const [branches, setBranches] = useState(account.branches.map((b) => b.id)); useEffect(() => { setRoles(account.roles.map((r) => r.id)); setBranches(account.branches.map((b) => b.id)) }, [account]); const action = async (kind: 'status' | 'invite' | 'reset') => { const copy = kind === 'status' ? { title: account.status === 'DISABLED' ? 'تفعيل حساب النظام؟' : 'تعطيل حساب النظام؟', description: account.status === 'DISABLED' ? 'سيتمكن الموظف من تسجيل الدخول من جديد.' : 'سيتم إلغاء الجلسات الحالية ولن يتمكن الموظف من تسجيل الدخول.', confirmLabel: account.status === 'DISABLED' ? 'تفعيل الحساب' : 'تعطيل الحساب', tone: account.status === 'DISABLED' ? 'warning' as const : 'danger' as const } : kind === 'reset' ? { title: 'إرسال رابط إعادة تعيين كلمة المرور؟', description: 'سيصل للموظف رابط آمن لاختيار كلمة مرور جديدة.', confirmLabel: 'إرسال الرابط', tone: 'warning' as const } : { title: 'إعادة إرسال الدعوة؟', description: 'سيتم إلغاء الدعوة السابقة وإرسال رابط دعوة جديد.', confirmLabel: 'إرسال الدعوة', tone: 'warning' as const }; if (!await confirmAction(copy)) return; try { if (kind === 'status') await authApi.setUserStatus(accessToken!, account.id, account.status === 'DISABLED'); if (kind === 'invite') await authApi.resendInvitation(accessToken!, account.id); if (kind === 'reset') await authApi.adminRequestPasswordReset(accessToken!, account.id); await onUpdated(); await showSuccess('تم تنفيذ الإجراء') } catch { await showActionError('تعذر تنفيذ الإجراء على الحساب.') } }; return <Section icon={<ShieldCheck />} title="حساب النظام"><Details items={[["اسم المستخدم", account.username], ["البريد الإلكتروني", account.email], ["حالة الحساب", account.status], ["الأدوار", account.roles.map((r) => r.code).join('، ')], ["فروع الدخول", account.branches.map((b) => b.name).join('، ')]]} />{can('users.manage') && <div className="mt-5 space-y-4 border-t border-black/10 pt-4"><div className="flex flex-wrap gap-2">{account.status === 'INVITED' && <Button size="sm" variant="secondary" onClick={() => void action('invite')}>إعادة إرسال الدعوة</Button>}{['ACTIVE', 'LOCKED'].includes(account.status) && <Button size="sm" variant="secondary" icon={<KeyRound className="size-4" />} onClick={() => void action('reset')}>إعادة تعيين كلمة المرور</Button>}<Button size="sm" variant="secondary" onClick={() => void action('status')}>{account.status === 'DISABLED' ? 'تفعيل حساب النظام' : 'تعطيل حساب النظام'}</Button></div>{reference && <><Selection title="الأدوار" options={reference.roles.map((r) => ({ id: r.id, name: r.name }))} selected={roles} setSelected={setRoles} /><Button size="sm" disabled={!roles.length} onClick={() => void saveAccountAccess('الأدوار', () => authApi.setUserRoles(accessToken!, account.id, roles), onUpdated)}>حفظ الأدوار</Button><Selection title="فروع الدخول للنظام" options={reference.branches} selected={branches} setSelected={setBranches} /><Button size="sm" disabled={!branches.length} onClick={() => void saveAccountAccess('فروع الدخول', () => authApi.setUserBranches(accessToken!, account.id, branches), onUpdated)}>حفظ فروع الدخول</Button></>}<SessionManager user={account} token={accessToken!} /></div>}</Section> }
+function AccountSection({ employee, reference, onUpdated }: { employee: Employee; reference?: AccountReferenceData; onUpdated: () => Promise<void> }) {
+  const { accessToken, can } = useAuth()
+  const account = employee.account!
+  const [roles, setRoles] = useState(account.roles.map((role) => role.id))
+  const [branches, setBranches] = useState(account.branches.map((branch) => branch.id))
+  useEffect(() => {
+    setRoles(account.roles.map((role) => role.id))
+    setBranches(account.branches.map((branch) => branch.id))
+  }, [account])
+
+  const action = async (kind: 'status' | 'invite' | 'reset') => {
+    const copy = kind === 'status'
+      ? {
+          title: account.status === 'DISABLED' ? 'تفعيل حساب النظام؟' : 'تعطيل حساب النظام؟',
+          description: account.status === 'DISABLED' ? 'سيتمكن الموظف من تسجيل الدخول من جديد.' : 'سيتم إلغاء الجلسات الحالية ولن يتمكن الموظف من تسجيل الدخول.',
+          confirmLabel: account.status === 'DISABLED' ? 'تفعيل الحساب' : 'تعطيل الحساب',
+          tone: account.status === 'DISABLED' ? 'warning' as const : 'danger' as const,
+        }
+      : kind === 'reset'
+        ? { title: 'إرسال رابط إعادة تعيين كلمة المرور؟', description: 'سيصل للموظف رابط آمن لاختيار كلمة مرور جديدة.', confirmLabel: 'إرسال الرابط', tone: 'warning' as const }
+        : { title: 'إعادة إرسال الدعوة؟', description: 'سيتم إلغاء الدعوة السابقة وإرسال رابط دعوة جديد.', confirmLabel: 'إرسال الدعوة', tone: 'warning' as const }
+    if (!await confirmAction(copy)) return
+    try {
+      if (kind === 'status') await authApi.setUserStatus(accessToken!, account.id, account.status === 'DISABLED')
+      if (kind === 'invite') await authApi.resendInvitation(accessToken!, account.id)
+      if (kind === 'reset') await authApi.adminRequestPasswordReset(accessToken!, account.id)
+      await onUpdated()
+      await showSuccess('تم تنفيذ الإجراء')
+    } catch {
+      await showActionError('تعذر تنفيذ الإجراء على الحساب.')
+    }
+  }
+
+  return <Section icon={<ShieldCheck />} title="حساب النظام">
+    <Details items={[["اسم المستخدم", account.username], ["البريد الإلكتروني", account.email], ["حالة الحساب", account.status], ["الأدوار", account.roles.map((role) => role.code).join('، ')], ["فروع الدخول", account.branches.map((branch) => branch.name).join('، ')]]} />
+    {can('users.manage') && <div className="mt-5 space-y-4 border-t border-black/10 pt-4">
+      {account.status === 'INVITED' && <InvitedIdentityCorrection account={account} accessToken={accessToken!} onUpdated={onUpdated} />}
+      <div className="flex flex-wrap gap-2">
+        {account.status === 'INVITED' && <Button size="sm" variant="secondary" onClick={() => void action('invite')}>إعادة إرسال الدعوة</Button>}
+        {['ACTIVE', 'LOCKED'].includes(account.status) && <Button size="sm" variant="secondary" icon={<KeyRound className="size-4" />} onClick={() => void action('reset')}>إعادة تعيين كلمة المرور</Button>}
+        <Button size="sm" variant="secondary" onClick={() => void action('status')}>{account.status === 'DISABLED' ? 'تفعيل حساب النظام' : 'تعطيل حساب النظام'}</Button>
+      </div>
+      {reference && <>
+        <Selection title="الأدوار" options={reference.roles.map((role) => ({ id: role.id, name: role.name }))} selected={roles} setSelected={setRoles} />
+        <Button size="sm" disabled={!roles.length} onClick={() => void saveAccountAccess('الأدوار', () => authApi.setUserRoles(accessToken!, account.id, roles), onUpdated)}>حفظ الأدوار</Button>
+        <Selection title="فروع الدخول للنظام" options={reference.branches} selected={branches} setSelected={setBranches} />
+        <Button size="sm" disabled={!branches.length} onClick={() => void saveAccountAccess('فروع الدخول', () => authApi.setUserBranches(accessToken!, account.id, branches), onUpdated)}>حفظ فروع الدخول</Button>
+      </>}
+      <SessionManager user={account} token={accessToken!} />
+    </div>}
+  </Section>
+}
+
+function InvitedIdentityCorrection({ account, accessToken, onUpdated }: { account: ManagedUser; accessToken: string; onUpdated: () => Promise<void> }) {
+  const [form, setForm] = useState({ email: account.email, username: account.username })
+  const [message, setMessage] = useState('')
+  useEffect(() => setForm({ email: account.email, username: account.username }), [account.email, account.username])
+  const mutation = useMutation({
+    mutationFn: () => authApi.correctInvitedIdentity(accessToken, account.id, form),
+    onSuccess: async () => {
+      setMessage('')
+      await onUpdated()
+      await showSuccess('تم تصحيح بيانات الحساب وإرسال دعوة جديدة')
+    },
+    onError: async (error) => {
+      if (error instanceof AuthApiError && error.code === 'AUTH_INVITATION_DELIVERY_FAILED') {
+        await onUpdated()
+        setMessage('تم حفظ التصحيح وإلغاء الروابط القديمة، لكن تعذر إرسال الدعوة. استخدم «إعادة إرسال الدعوة» للمحاولة بأمان.')
+        return
+      }
+      setMessage(error instanceof AuthApiError && error.code === 'AUTH_USER_EXISTS'
+        ? 'البريد الإلكتروني أو اسم المستخدم مستخدم بالفعل في حساب آخر.'
+        : 'تعذر تصحيح بيانات الحساب. راجع القيم وحاول مرة أخرى.')
+    },
+  })
+
+  return <form className="rounded-xl border border-amber-300/60 bg-amber-50/70 p-4" onSubmit={(event: FormEvent) => { event.preventDefault(); mutation.mutate() }}>
+    <h3 className="text-sm font-bold text-ink-950">تصحيح بيانات الحساب قبل التفعيل</h3>
+    <p className="mt-1 text-xs leading-5 text-ink-600">سيتم إلغاء كل روابط الدعوة وإعادة تعيين كلمة المرور السابقة، ثم إرسال دعوة جديدة للعنوان المصحح.</p>
+    <div className="mt-4 grid gap-3 sm:grid-cols-2">
+      <Input id="invited-account-email" label="البريد الإلكتروني المصحح" type="email" autoComplete="off" required value={form.email} onChange={(event) => setForm({ ...form, email: event.target.value })} />
+      <Input id="invited-account-username" label="اسم المستخدم المصحح" autoComplete="off" required value={form.username} onChange={(event) => setForm({ ...form, username: event.target.value })} />
+    </div>
+    {message && <p className="mt-3 text-sm font-semibold text-danger" role="alert">{message}</p>}
+    <Button className="mt-4" size="sm" type="submit" disabled={mutation.isPending || (form.email === account.email && form.username === account.username)}>
+      {mutation.isPending ? 'جاري الحفظ…' : 'حفظ التصحيح وإرسال دعوة جديدة'}
+    </Button>
+  </form>
+}
 
 function DoctorActivationAction({ employee, onUpdated }: { employee: Employee; onUpdated: () => Promise<void> }) { const { accessToken } = useAuth(); const [specialty, setSpecialty] = useState(''); const activate = async () => { if (!await confirmAction({ title: 'تفعيل الموظف كطبيب؟', description: 'سيتم إنشاء DoctorProfile مستقل مرتبط بملف الموظف.', confirmLabel: 'تفعيل كطبيب' })) return; try { await doctorApi.create(accessToken!, employee.id, specialty); await onUpdated(); await showSuccess('تم تفعيل الموظف كطبيب') } catch { await showActionError('تعذر تفعيل الموظف كطبيب. يجب أن يكون الموظف نشطًا وله حساب نظام.') } }; return <Card className="p-5 sm:p-6"><div className="flex items-center gap-2"><Stethoscope className="size-5" /><h2 className="font-bold">تفعيل صفة الطبيب</h2></div><p className="mt-2 text-sm text-ink-500">هذا الإجراء ينشئ DoctorProfile بعد اكتمال ملف الموظف وحسابه.</p><div className="mt-4 flex flex-col gap-3 sm:flex-row sm:items-end"><Input label="التخصص" value={specialty} onChange={(e) => setSpecialty(e.target.value)} /><Button onClick={() => void activate()}>تفعيل كطبيب</Button></div></Card> }
 
-function DoctorSection({ doctor, onUpdated }: { doctor: Awaited<ReturnType<typeof doctorApi.create>>; onUpdated: () => Promise<void> }) { const { accessToken, can } = useAuth(); const [specialty, setSpecialty] = useState(doctor.specialty ?? ''); useEffect(() => setSpecialty(doctor.specialty ?? ''), [doctor]); const save = async () => { try { await doctorApi.update(accessToken!, doctor.id, specialty); await onUpdated(); await showSuccess('تم تحديث بيانات الطبيب') } catch { await showActionError('تعذر حفظ بيانات الطبيب.') } }; const updateStatus = async () => { const active = doctor.status === 'ACTIVE'; if (!await confirmAction({ title: active ? 'تعطيل صفة الطبيب؟' : 'إعادة تفعيل الطبيب؟', description: active ? 'لن يظهر الطبيب ضمن القوائم النشطة للأعمال الجديدة.' : 'سيعود الطبيب للقوائم النشطة إذا كان الموظف نفسه نشطًا.', confirmLabel: active ? 'تعطيل صفة الطبيب' : 'إعادة التفعيل', tone: active ? 'danger' : 'warning' })) return; try { if (active) await doctorApi.deactivate(accessToken!, doctor.id); else await doctorApi.reactivate(accessToken!, doctor.id); await onUpdated(); await showSuccess('تم تحديث حالة الطبيب') } catch { await showActionError('تعذر تحديث حالة الطبيب.') } }; return <Section icon={<Stethoscope />} title="معلومات الطبيب"><Details items={[["التخصص", doctor.specialty || '—'], ["حالة الطبيب", doctor.status]]} />{can('doctors.manage') && <div className="mt-4 flex flex-col gap-3 sm:flex-row sm:items-end"><Input label="التخصص" value={specialty} onChange={(e) => setSpecialty(e.target.value)} /><Button onClick={() => void save()}>حفظ التخصص</Button><Button variant="secondary" onClick={() => void updateStatus()}>{doctor.status === 'ACTIVE' ? 'تعطيل صفة الطبيب' : 'إعادة تفعيل الطبيب'}</Button></div>}</Section> }
+function DoctorSection({ doctor, onUpdated }: { doctor: Awaited<ReturnType<typeof doctorApi.create>>; onUpdated: () => Promise<void> }) { const { accessToken, can } = useAuth(); const [specialty, setSpecialty] = useState(doctor.specialty ?? ''); useEffect(() => setSpecialty(doctor.specialty ?? ''), [doctor]); const save = async () => { try { await doctorApi.update(accessToken!, doctor.id, specialty); await onUpdated(); await showSuccess('تم تحديث بيانات الطبيب') } catch { await showActionError('تعذر حفظ بيانات الطبيب.') } }; const updateStatus = async () => { const active = doctor.status === 'ACTIVE'; if (!await confirmAction({ title: active ? 'تعطيل صفة الطبيب؟' : 'إعادة تفعيل الطبيب؟', description: active ? 'لن يظهر الطبيب ضمن القوائم النشطة للأعمال الجديدة.' : 'سيعود الطبيب للقوائم النشطة إذا كان الموظف نفسه نشطًا.', confirmLabel: active ? 'تعطيل صفة الطبيب' : 'إعادة التفعيل', tone: active ? 'danger' : 'warning' })) return; try { if (active) await doctorApi.deactivate(accessToken!, doctor.id); else await doctorApi.reactivate(accessToken!, doctor.id); await onUpdated(); await showSuccess('تم تحديث حالة الطبيب') } catch (error) { await showActionError(doctorAvailabilityConflictMessage(error) ?? 'تعذر تحديث حالة الطبيب.') } }; return <Section icon={<Stethoscope />} title="معلومات الطبيب"><Details items={[["التخصص", doctor.specialty || '—'], ["حالة الطبيب", doctor.status]]} />{can('doctors.manage') && <div className="mt-4 flex flex-col gap-3 sm:flex-row sm:items-end"><Input label="التخصص" value={specialty} onChange={(e) => setSpecialty(e.target.value)} /><Button onClick={() => void save()}>حفظ التخصص</Button><Button variant="secondary" onClick={() => void updateStatus()}>{doctor.status === 'ACTIVE' ? 'تعطيل صفة الطبيب' : 'إعادة تفعيل الطبيب'}</Button></div>}</Section> }
 
 async function saveAccountAccess(label: string, save: () => Promise<unknown>, onUpdated: () => Promise<void>) { if (!await confirmAction({ title: `حفظ ${label}؟`, description: 'التغيير سيؤثر على صلاحيات وصول الموظف للنظام.', confirmLabel: 'حفظ التغيير' })) return; try { await save(); await onUpdated(); await showSuccess(`تم حفظ ${label}`) } catch { await showActionError(label === 'فروع الدخول' ? 'فروع الدخول يجب أن تكون ضمن فروع العمل للموظف.' : 'تعذر حفظ الأدوار.') } }
 function SessionManager({ user, token }: { user: ManagedUser; token: string }) { const [open, setOpen] = useState(false); const [sessions, setSessions] = useState<ActiveSession[]>([]); const [loading, setLoading] = useState(false); const load = async () => { setLoading(true); try { setSessions(await authApi.listActiveSessions(token, user.id)) } catch { await showActionError('تعذر تحميل الجلسات النشطة لهذا الموظف.') } finally { setLoading(false) } }; const toggle = async () => { const next = !open; setOpen(next); if (next) await load() }; const terminate = async (session: ActiveSession) => { if (!await confirmAction({ title: 'إنهاء هذه الجلسة؟', description: `سيتم تسجيل خروج ${user.name} من ${session.device} — ${session.browser} فقط.`, confirmLabel: 'إنهاء الجلسة', tone: 'danger' })) return; try { await authApi.terminateSession(token, user.id, session.id); await load() } catch { await showActionError('تعذر إنهاء هذه الجلسة. ربما انتهت بالفعل.') } }; return <div className="border-t border-black/10 pt-4"><Button size="sm" variant="ghost" icon={<Laptop className="size-4" />} onClick={() => void toggle()}>{open ? 'إخفاء الجلسات النشطة' : 'عرض الجلسات النشطة'}</Button>{open && <div className="mt-3 rounded-xl border border-black/10 bg-white/60 p-3"><p className="text-xs font-bold">الجلسات النشطة</p>{loading ? <p className="mt-3 text-xs text-ink-500">جاري التحميل…</p> : sessions.length === 0 ? <p className="mt-3 text-xs text-ink-500">لا توجد جلسات نشطة.</p> : <div className="mt-2 divide-y divide-black/10">{sessions.map((session) => <div key={session.id} className="flex flex-wrap items-center justify-between gap-3 py-3"><div><p className="text-sm font-semibold">{session.device} — {session.browser}</p><p className="mt-1 text-xs text-ink-500">آخر نشاط: {lastActiveLabel(session.lastActiveAt)}</p></div><Button size="sm" variant="secondary" className="text-danger" onClick={() => void terminate(session)}>إنهاء الجلسة</Button></div>)}</div>}</div>}</div> }

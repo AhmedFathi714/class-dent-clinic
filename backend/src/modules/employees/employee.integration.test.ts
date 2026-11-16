@@ -9,7 +9,7 @@ import { runWithRequestContext } from "../../shared/observability/request-contex
 import type { RequestAuthenticator } from "../../shared/middleware/auth.middleware";
 import { AccountAdminService } from "../auth/application/account-admin.service";
 import type { AuthContext } from "../auth/auth.types";
-import type { EmailSender } from "../auth/contracts/email-sender";
+import { EmailDeliveryError, type EmailSender } from "../auth/contracts/email-sender";
 import type { OneTimeTokenService } from "../auth/contracts/one-time-token-service";
 import type { SecurityAuditEvent, SecurityAuditWriter } from "../auth/contracts/security-audit-writer";
 import { KnexAuthRepository } from "../auth/infrastructure/knex-auth.repository";
@@ -35,7 +35,7 @@ class TestEmail implements EmailSender {
   invitations: Array<{ email: string; name: string; token: string }> = [];
   fail = false;
   async sendInvitation(input: { email: string; name: string; token: string }) {
-    if (this.fail) throw new Error("simulated delivery failure");
+    if (this.fail) throw new EmailDeliveryError("CONNECTION", true);
     this.invitations.push(input);
   }
   async sendPasswordReset() {}
@@ -248,6 +248,15 @@ describe.skipIf(!runDatabaseTests)("Employee PostgreSQL integration", () => {
     expect(user?.status).toBe("INVITED");
     expect(await db("employees").where({ user_id: user.id }).first()).toBeTruthy();
     expect(await db("auth_invitations").where({ user_id: user.id }).whereNull("used_at").first()).toBeTruthy();
+    expect(securityAudit.events.find((event) => event.targetUserId === user.id && event.action === "INVITATION_DELIVERY_FAILED")).toMatchObject({
+      actorUserId,
+      metadata: {
+        deliveryPurpose: "INVITATION",
+        deliveryAttempt: "INITIAL",
+        failureClass: "CONNECTION",
+        retryable: true,
+      },
+    });
   });
 
   it("deactivation disables the linked account, revokes sessions, and reactivation does not enable login", async () => {

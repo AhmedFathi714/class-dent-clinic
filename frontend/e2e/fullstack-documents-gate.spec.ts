@@ -9,6 +9,9 @@ const receptionPassword=process.env.DEV_RECEPTION_PASSWORD!
 const teamPassword=process.env.DEV_TEAM_PASSWORD!
 const pngBytes=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=','base64')
 const pdfBytes=Buffer.from('%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF\n')
+// Valid PDF whose uncompressed content stream contains the harmless EICAR antivirus fixture.
+// It must pass the PDF signature check and reach the configured malware scanner.
+const eicarPdfBytes=Buffer.from('JVBERi0xLjQKMSAwIG9iago8PCAvVHlwZSAvQ2F0YWxvZyAvUGFnZXMgMiAwIFIgPj4KZW5kb2JqCjIgMCBvYmoKPDwgL1R5cGUgL1BhZ2VzIC9LaWRzIFszIDAgUl0gL0NvdW50IDEgPj4KZW5kb2JqCjMgMCBvYmoKPDwgL1R5cGUgL1BhZ2UgL1BhcmVudCAyIDAgUiAvTWVkaWFCb3ggWzAgMCAxMDAgMTAwXSAvQ29udGVudHMgNCAwIFIgPj4KZW5kb2JqCjQgMCBvYmoKPDwgL0xlbmd0aCA2OCA+PgpzdHJlYW0KWDVPIVAlQEFQWzRcUFpYNTQoUF4pN0NDKTd9JEVJQ0FSLVNUQU5EQVJELUFOVElWSVJVUy1URVNULUZJTEUhJEgrSCoKZW5kc3RyZWFtCmVuZG9iagp4cmVmCjAgNQowMDAwMDAwMDAwIDY1NTM1IGYgCjAwMDAwMDAwMDkgMDAwMDAgbiAKMDAwMDAwMDA1OCAwMDAwMCBuIAowMDAwMDAwMTE1IDAwMDAwIG4gCjAwMDAwMDAyMDIgMDAwMDAgbiAKdHJhaWxlcgo8PCAvUm9vdCAxIDAgUiAvU2l6ZSA1ID4+CnN0YXJ0eHJlZgozMjAKJSVFT0YK','base64')
 test.skip(!process.env.FULLSTACK_PHASE,'runs only through the guarded isolated full-stack runner')
 
 async function login(request:APIRequestContext,identifier:string,password:string){const response=await request.post('/api/auth/login',{data:{identifier,password}});expect(response.ok(),await response.text()).toBeTruthy();return(await response.json()).data.accessToken as string}
@@ -63,6 +66,10 @@ test('private patient documents and A4 output survive a real restart',async({pag
     const bad=await page.request.post(`/api/documents/patients/${fixture.patientId}/attachments`,{headers:{Authorization:`Bearer ${doctor}`,'Content-Type':'application/octet-stream','X-Document-Metadata':metadata({branchId:fixture.branchId,category:'RADIOGRAPH',title:'ملف غير صالح',originalFilename:'bad.jpg',idempotencyKey:'documents-gate-bad'})},data:Buffer.from('not-an-image')});expect(bad.status()).toBe(415)
     const mismatch=await page.request.post(`/api/documents/patients/${fixture.patientId}/attachments`,{headers:{Authorization:`Bearer ${doctor}`,'Content-Type':'application/octet-stream','X-Document-Metadata':metadata({branchId:fixture.branchId,category:'RADIOGRAPH',title:'امتداد غير مطابق',originalFilename:'mismatch.pdf',idempotencyKey:'documents-gate-mismatch'})},data:pngBytes});expect(mismatch.status()).toBe(415)
     const oversize=await page.request.post(`/api/documents/patients/${fixture.patientId}/attachments`,{headers:{Authorization:`Bearer ${doctor}`,'Content-Type':'application/octet-stream','X-Document-Metadata':metadata({branchId:fixture.branchId,category:'RADIOGRAPH',title:'ملف أكبر من الحد',originalFilename:'oversize.png',idempotencyKey:'documents-gate-oversize'})},data:Buffer.concat([pngBytes,Buffer.alloc(20*1024*1024)])});expect(oversize.status()).toBe(413)
+    const infected=await page.request.post(`/api/documents/patients/${fixture.patientId}/attachments`,{headers:{Authorization:`Bearer ${doctor}`,'Content-Type':'application/octet-stream','X-Document-Metadata':metadata({branchId:fixture.branchId,category:'RADIOGRAPH',title:'ملف EICAR تجريبي',originalFilename:'eicar-fixture.pdf',idempotencyKey:'documents-gate-eicar'})},data:eicarPdfBytes})
+    const infectedBody=await infected.json()
+    expect(infected.status(),JSON.stringify(infectedBody)).toBe(422)
+    expect(infectedBody.error.code).toBe('DOCUMENT_MALWARE_DETECTED')
     const uiSession=await contextFor(browser,'dr.belal',teamPassword)
     await uiSession.page.goto(`/patients/${fixture.patientId}`);await uiSession.page.getByRole('tab',{name:'المستندات'}).click();await uiSession.page.getByRole('button',{name:'إضافة مستند'}).click()
     await uiSession.page.getByLabel('التصنيف').selectOption('CLINICAL_PHOTO');await uiSession.page.getByLabel('العنوان').fill('صورة إكلينيكية مرفوعة من الواجهة');await uiSession.page.getByLabel('الملف',{exact:true}).setInputFiles({name:'synthetic-ui-photo.png',mimeType:'image/png',buffer:pngBytes});await uiSession.page.getByRole('button',{name:'رفع المستند'}).click()
@@ -113,7 +120,10 @@ test('normal-token live authorization revocation clears every Patient 360 sensit
   }
   const restore=async()=>{
     await setBranches([fixture.branchId,fixture.safeBranchId])
+    const restoredAuthorization=page.waitForResponse(response=>response.url().endsWith('/api/auth/status'))
     await page.evaluate(()=>window.dispatchEvent(new Event('focus')))
+    await restoredAuthorization
+    await page.goto(`/patients/${fixture.patientId}?tab=documents`)
     await expect(page.getByRole('heading',{name:'مريض تجريبي للمستندات'})).toBeVisible({timeout:3_000})
   }
   const revoke=async(label:string,marker:()=>Locator,attachmentId?:string)=>{

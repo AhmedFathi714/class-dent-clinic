@@ -2,6 +2,7 @@ import { useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Button } from '../../../shared/components/ui/Button'
 import { Card } from '../../../shared/components/ui/Card'
+import { Dialog, DialogActions } from '../../../shared/components/ui/Dialog'
 import { showSuccess } from '../../../shared/lib/notifications'
 import { useAuth } from '../../auth/hooks/useAuth'
 import { journeyApi, type ClinicalServiceFinanceItem } from '../../journey/api/journeyApi'
@@ -55,5 +56,5 @@ function OwnerPriceDialog({item,pending,error,close,save}:{item:ClinicalServiceF
   const[amount,setAmount]=useState('')
   const[reason,setReason]=useState('')
   const valid=Number(amount)>0&&Boolean(reason.trim())
-  return <div className="fixed inset-0 z-50 grid place-items-center bg-black/45 p-4" role="dialog" aria-modal="true"><Card className="w-full max-w-md p-5"><h2 className="text-lg font-bold">اعتماد سعر استثنائي</h2><p className="mt-1 text-xs text-ink-500">{item.serviceName} · السجل الإكلينيكي لن يتغير.</p><label className="mt-4 block text-xs font-bold">السعر المعتمد<input className="field mt-1" inputMode="decimal" value={amount} onChange={event=>setAmount(event.target.value)}/></label><label className="mt-3 block text-xs font-bold">سبب الاستثناء<textarea className="field mt-1 min-h-20" value={reason} onChange={event=>setReason(event.target.value)}/></label>{error&&<p className="mt-3 text-sm text-danger">{error}</p>}<div className="mt-5 flex justify-end gap-2"><Button variant="secondary" onClick={close}>إلغاء</Button><Button variant="gold" disabled={!valid||pending} onClick={()=>save(amount,reason)}>{pending?'جاري الحفظ…':'اعتماد وإنشاء الاستحقاق'}</Button></div></Card></div>
+  return <Dialog title="اعتماد سعر استثنائي" description={`${item.serviceName} · السجل الإكلينيكي لن يتغير.`} onClose={close} busy={pending} size="sm" footer={<DialogActions><Button variant="secondary" disabled={pending} onClick={close}>إلغاء</Button><Button variant="gold" disabled={!valid||pending} onClick={()=>save(amount,reason)}>{pending?'جاري الحفظ…':'اعتماد وإنشاء الاستحقاق'}</Button></DialogActions>}><label className="block text-xs font-bold">السعر المعتمد<input className="field mt-1" inputMode="decimal" value={amount} onChange={event=>setAmount(event.target.value)}/></label><label className="mt-3 block text-xs font-bold">سبب الاستثناء<textarea className="field mt-1 min-h-20" value={reason} onChange={event=>setReason(event.target.value)}/></label>{error&&<p className="mt-3 text-sm text-danger">{error}</p>}</Dialog>
 }

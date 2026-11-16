@@ -171,7 +171,25 @@ export class KnexEmployeeRepository implements EmployeeRepository {
     const employee = await this.connection<EmployeeRow>("employees").where({ clinic_id: clinicId, id: employeeId }).forUpdate().first();
     if (!employee) return null;
     const doctor = await this.connection("doctor_profiles").where({ clinic_id: clinicId, employee_id: employeeId }).forUpdate().first();
-    if (doctor && await this.hasFutureDoctorAppointments(clinicId, employeeId, now)) return { blockedReason: "FUTURE_APPOINTMENTS" };
+    if (doctor) {
+      const appointments = await this.connection("appointments")
+        .select("appointments.branch_id", "appointments.planned_start_at", "appointments.planned_end_at")
+        .where({ "appointments.clinic_id": clinicId, "appointments.doctor_id": doctor.id })
+        .whereNull("appointments.outcome")
+        .andWhere("appointments.planned_end_at", ">", now)
+        .orderBy("appointments.planned_start_at");
+      if (appointments.length) {
+        const intervals = appointments.slice(0, 10).map((row) => ({
+          branchId: String(row.branch_id),
+          startsAt: new Date(row.planned_start_at).toISOString(),
+          endsAt: new Date(row.planned_end_at).toISOString(),
+        }));
+        return {
+          blockedReason: "FUTURE_APPOINTMENTS",
+          conflictDetails: { affectedCount: appointments.length, affectedIntervals: intervals, remainingCount: Math.max(0, appointments.length - intervals.length) },
+        };
+      }
+    }
 
     let accountChanged = false;
     if (employee.user_id) {

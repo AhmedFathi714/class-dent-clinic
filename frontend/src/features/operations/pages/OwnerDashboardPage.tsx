@@ -49,13 +49,14 @@ export function OwnerDashboardPage() {
   const firstName = currentUser?.name.split(' ')[0] ?? 'مدير العيادة'
   const businessDate = new Date(`${data.date}T12:00:00`).toLocaleDateString('ar-EG', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' })
   const clinic = [
-    ['لم يصل', data.appointments.NOT_STARTED ?? 0, Clock3],
-    ['وصل', data.appointments.ARRIVED ?? 0, CalendarCheck2],
-    ['انتظار', data.appointments.WAITING ?? 0, Clock3],
-    ['مع الطبيب', data.appointments.WITH_DOCTOR ?? 0, Stethoscope],
-    ['جاهز للحساب', data.appointments.READY_FOR_CHECKOUT ?? 0, CreditCard],
-    ['اكتمل', data.appointments.COMPLETED ?? 0, CircleCheckBig],
-    ['لم يحضر', data.appointments.NO_SHOW ?? 0, UserX],
+    ['لم يصل', data.appointments.NOT_STARTED ?? 0, Clock3, 'NOT_STARTED'],
+    ['وصل', data.appointments.ARRIVED ?? 0, CalendarCheck2, 'ARRIVED'],
+    ['انتظار', data.appointments.WAITING ?? 0, Clock3, 'WAITING'],
+    ['مع الطبيب', data.appointments.WITH_DOCTOR ?? 0, Stethoscope, 'WITH_DOCTOR'],
+    ['جاهز للحساب', data.appointments.READY_FOR_CHECKOUT ?? 0, CreditCard, 'READY_FOR_CHECKOUT'],
+    ['اكتمل', data.appointments.COMPLETED ?? 0, CircleCheckBig, 'COMPLETED'],
+    ['ملغي', data.appointments.CANCELLED ?? 0, UserX, 'CANCELLED'],
+    ['لم يحضر', data.appointments.NO_SHOW ?? 0, UserX, 'NO_SHOW'],
   ] as const
   const attention = [
     ['انتظار أكثر من 30 دقيقة', data.alerts.waitingTooLong, '/reception/appointments?date=today&state=WAITING'],
@@ -109,8 +110,8 @@ export function OwnerDashboardPage() {
         <h2 className="section-title">العيادة اليوم</h2>
         <Card className="mt-3 overflow-x-auto p-0">
           <div className="flex min-w-max divide-x divide-x-reverse divide-black/[0.06]">
-          {clinic.map(([label, value, Icon], index) => (
-            <Link className="flex min-w-28 flex-1 items-center gap-3 px-4 py-3 transition hover:bg-gold-400/[0.06]" key={label} to={`/reception/appointments?date=today&state=${['NOT_STARTED','ARRIVED','WAITING','WITH_DOCTOR','READY_FOR_CHECKOUT','COMPLETED','NO_SHOW'][index]}`}>
+          {clinic.map(([label, value, Icon, state]) => (
+            <Link className="flex min-w-28 flex-1 items-center gap-3 px-4 py-3 transition hover:bg-gold-400/[0.06]" key={state} to={`/reception/appointments?date=today&state=${state}`}>
               <Icon className="size-4 text-gold-500" /><span><b className="block text-lg"><AnimatedNumber value={value}/></b><span className="text-[11px] text-ink-500">{label}</span></span>
             </Link>
           ))}

@@ -22,7 +22,9 @@ describe.skipIf(!enabled)("Settings and compensation PostgreSQL integration", ()
   let bookingWindowId = "";
   const settings = new SettingsService();
   const bookingWindow = new BookingWindowService();
-  const compensation = new CompensationService();
+  // Historical/deferred compensation behavior remains covered independently
+  // of the disabled V1 API and service defaults.
+  const compensation = new CompensationService(undefined, () => undefined);
   const context = (): AuthContext => ({
     user: { id: ownerId, username: "owner", email: "owner@example.invalid", name: "Owner", initials: "O", status: "ACTIVE" },
     clinic: { id: clinicId, name: "Class Dent" },

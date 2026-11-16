@@ -7,11 +7,14 @@ import type {
   AdminUserSummary,
   AuthContext,
   AuthUserRecord,
+  CorrectInvitedIdentityInput,
+  InvitedIdentityCorrectionResult,
   OneTimeTokenRecord,
   RefreshSessionRecord,
   UserStatus,
 } from "../auth.types";
 import type { AuthRepository } from "../contracts/auth.repository";
+import { AuthIdentityConflictError } from "../contracts/auth-identity-conflict.error";
 import { setAccountStatus } from "./knex-account-status";
 
 interface UserRow {
@@ -306,6 +309,92 @@ export class KnexAuthRepository implements AuthRepository {
     return Boolean(row);
   }
 
+  async correctInvitedIdentity(input: CorrectInvitedIdentityInput): Promise<InvitedIdentityCorrectionResult | null> {
+    try {
+      return await db.transaction(async (transaction) => {
+        await this.lockClinicAccountChanges(transaction, input.clinicId);
+        const targetEmployees = await transaction("employees")
+          .select("id")
+          .where({ clinic_id: input.clinicId, user_id: input.userId });
+        if (targetEmployees.length !== 1) return null;
+        const targetEmployee = await transaction("employees")
+          .select("id")
+          .where({ clinic_id: input.clinicId, id: targetEmployees[0].id })
+          .forUpdate()
+          .first();
+        if (!targetEmployee) return null;
+        const lockedUsers = await transaction<UserRow>("users")
+          .where({ clinic_id: input.clinicId })
+          .whereIn("id", [...new Set([input.createdByUserId, input.userId])].sort())
+          .orderBy("id")
+          .forUpdate();
+        const actor = lockedUsers.find((row) => row.id === input.createdByUserId);
+        const user = lockedUsers.find((row) => row.id === input.userId);
+        if (!actor || actor.status !== "ACTIVE" || !user) return null;
+        if (!await this.canManageInvitedIdentity(transaction, input.clinicId, actor.id, user.id, String(targetEmployee.id))) return null;
+        if (user.status !== "INVITED") return { blockedReason: "NOT_INVITED" } as const;
+
+        const username = input.username ?? user.username;
+        const email = input.email ?? String(user.email ?? "");
+        const changedFields: Array<"username" | "email"> = [];
+        if (username !== user.username) changedFields.push("username");
+        if (email !== String(user.email ?? "")) changedFields.push("email");
+        if (changedFields.length === 0) return { blockedReason: "UNCHANGED" } as const;
+
+        const conflictingIdentity = await transaction("users")
+          .select("id")
+          .whereNot({ id: input.userId })
+          .andWhere((builder) => builder
+            .where((usernameBuilder) => usernameBuilder
+              .where({ clinic_id: input.clinicId })
+              .andWhereRaw("LOWER(username) = ?", [username]))
+            .orWhereRaw("LOWER(email) = ?", [email]))
+          .first();
+        if (conflictingIdentity) throw new AuthIdentityConflictError();
+
+        await transaction("users").where({ id: input.userId }).update({
+          username,
+          email,
+          updated_at: input.now,
+        });
+        await transaction("auth_invitations")
+          .where({ user_id: input.userId })
+          .whereNull("used_at")
+          .update({ used_at: input.now });
+        await transaction("password_reset_tokens")
+          .where({ user_id: input.userId })
+          .whereNull("used_at")
+          .update({ used_at: input.now });
+        await transaction("auth_invitations").insert({
+          user_id: input.userId,
+          created_by_user_id: input.createdByUserId,
+          token_hash: input.invitation.tokenHash,
+          expires_at: input.invitation.expiresAt,
+          used_at: null,
+        });
+        return {
+          value: await this.findAdminUserById(input.userId, input.clinicId, transaction),
+          changedFields,
+        };
+      });
+    } catch (error) {
+      const constraint = typeof error === "object" && error !== null && "constraint" in error
+        ? String(error.constraint)
+        : "";
+      const code = typeof error === "object" && error !== null && "code" in error
+        ? String(error.code)
+        : "";
+      if (code === "23505" && [
+        "users_email_global_unique_idx",
+        "users_clinic_email_unique_idx",
+        "users_clinic_username_unique",
+      ].includes(constraint)) {
+        throw new AuthIdentityConflictError();
+      }
+      throw error;
+    }
+  }
+
   async createInvitation(record: OneTimeTokenRecord & { createdByUserId: string }): Promise<void> {
     await db.transaction(async (transaction) => {
       const now = new Date();
@@ -435,6 +524,7 @@ export class KnexAuthRepository implements AuthRepository {
 
   async setUserBranches(userId: string, clinicId: string, branchIds: string[]): Promise<AccountMutationResult<AdminUserSummary> | null> {
     return db.transaction(async (transaction) => {
+      await this.lockClinicAccountChanges(transaction, clinicId);
       const user = await transaction<UserRow>("users").where({ id: userId, clinic_id: clinicId }).forUpdate().first();
       if (!user) return null;
       const owner = await transaction("user_roles").join("roles", "roles.id", "user_roles.role_id")
@@ -486,6 +576,54 @@ export class KnexAuthRepository implements AuthRepository {
   private async lockClinicAccountChanges(transaction: Knex.Transaction, clinicId: string): Promise<void> {
     // Serializing security mutations per clinic closes the race where two Owners could remove each other concurrently.
     await transaction.raw("SELECT pg_advisory_xact_lock(hashtext(?))", [clinicId]);
+  }
+
+  private async canManageInvitedIdentity(
+    transaction: Knex.Transaction,
+    clinicId: string,
+    actorUserId: string,
+    targetUserId: string,
+    targetEmployeeId: string,
+  ): Promise<boolean> {
+    const permission = await transaction("user_roles as user_role")
+      .join("roles as role", function joinRole() {
+        this.on("role.id", "=", "user_role.role_id")
+          .andOn("role.clinic_id", "=", "user_role.clinic_id");
+      })
+      .join("role_permissions as role_permission", function joinRolePermission() {
+        this.on("role_permission.role_id", "=", "role.id")
+          .andOn("role_permission.clinic_id", "=", "role.clinic_id");
+      })
+      .join("permissions as permission", "permission.id", "role_permission.permission_id")
+      .where({
+        "user_role.clinic_id": clinicId,
+        "user_role.user_id": actorUserId,
+        "role.is_active": true,
+        "permission.code": "users.manage",
+        "permission.is_active": true,
+      })
+      .forUpdate(["user_role", "role", "role_permission", "permission"])
+      .first("permission.id");
+    if (!permission) return false;
+
+    const targetUserBranches = await transaction("user_branches")
+      .select("branch_id").where({ clinic_id: clinicId, user_id: targetUserId });
+    const targetEmployeeBranches = await transaction("employee_branches")
+      .select("branch_id").where({ clinic_id: clinicId, employee_id: targetEmployeeId });
+    const actorBranches = await transaction("user_branches")
+      .select("branch_id").where({ clinic_id: clinicId, user_id: actorUserId });
+    const activeBranches = await transaction("branches")
+      .select("id").where({ clinic_id: clinicId, is_active: true });
+    if (targetUserBranches.length === 0 || targetEmployeeBranches.length === 0 || actorBranches.length === 0) return false;
+
+    const activeBranchIds = new Set(activeBranches.map((row) => String(row.id)));
+    const targetBranchIds = new Set([
+      ...targetUserBranches.map((row) => String(row.branch_id)),
+      ...targetEmployeeBranches.map((row) => String(row.branch_id)),
+    ]);
+    if ([...targetBranchIds].some((branchId) => !activeBranchIds.has(branchId))) return false;
+    const actorBranchIds = new Set(actorBranches.map((row) => String(row.branch_id)));
+    return [...targetBranchIds].every((branchId) => actorBranchIds.has(branchId));
   }
 
   private async findAdminUserById(userId: string, clinicId: string, connection: Knex | Knex.Transaction): Promise<AdminUserSummary> {

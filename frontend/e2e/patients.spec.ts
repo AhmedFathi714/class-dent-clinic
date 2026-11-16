@@ -170,14 +170,14 @@ test('Patient Account keeps prepaid credit separate and supports wallet receipt 
   await page.getByRole('button',{name:'مراجعة العملية'}).click()
   await page.getByRole('button',{name:'تأكيد وتسجيل العملية'}).click()
   await expect.poll(()=>receipt).toMatchObject({patientId:basePatient.id,branchId:'branch-1',amount:'500',method:'ELECTRONIC_WALLET',externalReference:'SYNTHETIC-WALLET-500'})
-  await page.getByRole('button',{name:'إغلاق'}).click()
+  await page.getByRole('dialog').locator('[data-dialog-footer]').getByRole('button',{name:'إغلاق',exact:true}).click()
   await page.getByRole('button',{name:'استخدام الرصيد في الاستحقاقات'}).click()
   await expect(page.getByRole('dialog').getByRole('button',{name:'استخدام رصيد مقدم'})).toBeVisible()
   await page.getByLabel('المبلغ').fill('1000')
   await page.getByRole('button',{name:'مراجعة العملية'}).click()
   await page.getByRole('button',{name:'تأكيد وتسجيل العملية'}).click()
   await expect.poll(()=>application).toMatchObject({patientId:basePatient.id,branchId:'branch-1',amount:'1000',sources:[{creditId,amount:'1000.00'}],allocations:[{chargeId,amount:'1000.00'}]})
-  await page.getByRole('button',{name:'إغلاق'}).click()
+  await page.getByRole('dialog').locator('[data-dialog-footer]').getByRole('button',{name:'إغلاق',exact:true}).click()
   await page.getByRole('button',{name:'استرداد رصيد مقدم'}).click()
   const refundDialog=page.getByRole('dialog')
   await expect(refundDialog.getByRole('button',{name:'نقدي',exact:true})).toBeVisible()
@@ -222,7 +222,7 @@ test('patient document upload protects the selected patient draft and keeps fail
   await expect(page.getByLabel('العنوان')).toHaveValue('أشعة تجريبية')
   await page.getByRole('button',{name:'رفع المستند'}).click()
   await expect.poll(()=>uploadAttempts).toBe(2)
-  await expect(page.getByText('تم حفظ المستند الخاص بنجاح')).toBeVisible()
+  await expect(page.getByText('تم فحص المستند وحفظه بنجاح')).toBeVisible()
 })
 
 test('live authorization reduction removes cached documents and finance UI, then reloads restored access', async ({ page }) => {
@@ -275,14 +275,17 @@ test('live authorization reduction removes cached documents and finance UI, then
   await expect(page.getByText(privateDocument.title)).toHaveCount(0, { timeout: 3_000 })
   await expect(page.getByRole('button', { name: 'تنزيل' })).toHaveCount(0)
   await expect(page.getByRole('tab', { name: 'الحساب والدفع' })).toHaveCount(0)
-  await expect(page.getByText('لا توجد مستندات في هذا التصنيف.')).toBeVisible()
+  await expect(page).toHaveURL(/\/unauthorized$/)
   await expect.poll(() => preview.isClosed()).toBe(true)
 
   authorizationState = 'broad'
+  const restoredAuthorization = page.waitForResponse(response => response.url().endsWith('/api/auth/status'))
   await page.evaluate(() => window.dispatchEvent(new Event('focus')))
+  await restoredAuthorization
+  await page.goto(`/patients/${basePatient.id}?tab=documents`)
   await expect(page.getByText(privateDocument.title)).toBeVisible({ timeout: 2_000 })
   await expect(page.getByRole('tab', { name: 'الحساب والدفع' })).toBeVisible()
-  expect(documentRequests).toBeGreaterThanOrEqual(3)
+  expect(documentRequests).toBeGreaterThanOrEqual(2)
 
   delayDownload = true
   const pagesBeforeDelayedDownload = page.context().pages().length
@@ -455,7 +458,7 @@ test('disabled session fails closed during live authorization validation', async
   await expect(page.getByRole('heading', { name: basePatient.fullName })).toHaveCount(0)
 })
 
-test('a brief authorization outage keeps the verified workspace visible and recovers without logout', async ({ page }) => {
+test('a brief authorization outage hides private content without destroying the session and recovers after verification', async ({ page }) => {
   const active = scopedSession({ branches: [{ id: 'branch-1', name: 'فيصل' }], roles: ['OWNER'], permissions: ['patients.view'], expiresInMs: 15 * 60_000 })
   let remainingFailures = 2
   await page.route('**/api/auth/refresh', route => fulfill(route, active))
@@ -472,10 +475,11 @@ test('a brief authorization outage keeps the verified workspace visible and reco
 
   await page.goto(`/patients/${basePatient.id}`)
   await expect(page.getByRole('heading', { name: basePatient.fullName })).toBeVisible()
-  await page.waitForTimeout(4_500)
-  await expect(page.getByRole('heading', { name: basePatient.fullName })).toBeVisible()
-  await expect(page).not.toHaveURL(/\/login$/)
+  await expect(page.getByRole('heading', { name: 'تعذر التحقق من صلاحية الجلسة' })).toBeVisible({ timeout: 3_000 })
+  await expect(page.getByRole('heading', { name: basePatient.fullName })).toBeHidden()
   await expect.poll(() => remainingFailures).toBe(0)
+  await expect(page.getByRole('heading', { name: basePatient.fullName })).toBeVisible({ timeout: 3_000 })
+  await expect(page).not.toHaveURL(/\/login$/)
 })
 
 test('a prolonged authorization outage blocks private content after eight seconds and recovers only after verification', async ({ page }) => {
@@ -568,11 +572,11 @@ test('an in-flight response from a revoked branch cannot repopulate Patient 360'
     return fulfill(route, [])
   })
   await page.goto(`/patients/${basePatient.id}?tab=documents`)
-  await expect(page.getByText('لا توجد مستندات في هذا التصنيف.')).toBeVisible({ timeout: 4_500 })
+  await expect(page).toHaveURL(/\/unauthorized$/, { timeout: 4_500 })
   await page.waitForTimeout(1_000)
   await expect(page.getByText(staleTitle)).toHaveCount(0)
   await expect(page.getByRole('button', { name: 'تنزيل' })).toHaveCount(0)
-  expect(documentRequests).toBeGreaterThanOrEqual(2)
+  expect(documentRequests).toBeGreaterThanOrEqual(1)
 })
 
 test('logout and login as another user never reuses the previous user document cache', async ({ page }) => {

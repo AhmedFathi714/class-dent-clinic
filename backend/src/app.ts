@@ -45,8 +45,7 @@ import { createTreatmentBillingRouter } from "./modules/finance/treatment-billin
 import { createClinicAccessMiddleware } from "./shared/middleware/clinic-access.middleware";
 import { requestObservabilityMiddleware } from "./shared/middleware/request-observability.middleware";
 import metricsRouter from "./modules/health/metrics.routes";
-import { createCrmModule } from "./modules/crm/crm.factory";
-import { createCrmRouter } from "./modules/crm/crm.routes";
+import { createRetiredCrmRouter } from "./modules/crm/crm-retirement.routes";
 import { createFinanceViewerModule } from "./modules/finance/viewer/finance-viewer.factory";
 import { createFinanceViewerRouter } from "./modules/finance/viewer/finance-viewer.routes";
 import { createFormDraftRouter } from "./modules/form-drafts/form-draft.routes";
@@ -70,7 +69,7 @@ app.use("/api/auth", authRouter);
 app.use("/api/finance", createFinanceRouter(authModule.authService, financeModule));
 app.use("/api/finance-viewer", createFinanceViewerRouter(authModule.authService, createFinanceViewerModule()));
 app.use("/api/form-drafts", createFormDraftRouter(authModule.authService));
-app.use("/api/financial-recovery-envelopes", createFinancialRecoveryRouter(authModule.authService, createFinancialRecoveryModule(financeModule, supplierModule)));
+app.use("/api/financial-recovery-envelopes", createFinancialRecoveryRouter(authModule.authService, createFinancialRecoveryModule(financeModule, supplierModule, journeyModule)));
 app.use('/api/orthodontic-agreements', createAgreementRouter(authModule.authService, createAgreementModule()));
 app.use('/api/treatment-billing', createTreatmentBillingRouter(authModule.authService));
 app.use('/api/documents', createDocumentRouter(authModule.authService, createDocumentModule()));
@@ -78,7 +77,7 @@ app.use('/api/payment-gateway', createPaymentGatewayRouter(authModule.authServic
 app.use("/api", createJourneyRouter(authModule.authService, journeyModule));
 app.use("/api/operations", createOperationsRouter(authModule.authService, createOperationsModule()));
 app.use("/api/communications", createCommunicationRouter(authModule.authService, createCommunicationModule()));
-app.use("/api/crm", createCrmRouter(authModule.authService, createCrmModule()));
+app.use("/api/crm", createRetiredCrmRouter());
 app.use("/api/waitlist", createWaitlistRouter(authModule.authService, createWaitlistModule(journeyModule)));
 app.use("/api/laboratory", createLaboratoryRouter());
 app.use("/api/patient-links", createPatientLinkRouter(authModule.authService, authModule.rateLimiter, createPatientLinkModule()));

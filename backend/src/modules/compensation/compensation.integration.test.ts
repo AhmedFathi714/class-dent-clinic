@@ -7,8 +7,10 @@ import { CompensationService } from "./compensation.service";
 
 const enabled = process.env.RUN_DB_INTEGRATION === "true";
 
-describe.skipIf(!enabled)("Compensation PostgreSQL integration", () => {
-  const service = new CompensationService();
+describe.skipIf(!enabled)("Deferred Compensation PostgreSQL contract", () => {
+  // Deferred-domain contract suite: exercises the preserved implementation
+  // explicitly without opening the V1 runtime feature gate.
+  const service = new CompensationService(undefined, () => undefined);
   let clinicId = "";
   let branchId = "";
   let ownerId = "";

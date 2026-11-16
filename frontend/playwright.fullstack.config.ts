@@ -12,5 +12,6 @@ export default defineConfig({
     locale: 'ar-EG',
     trace: 'retain-on-failure',
     screenshot: 'only-on-failure',
+    video: process.env.FULLSTACK_RECORD_VIDEO === 'true' ? 'on' : 'off',
   },
 })

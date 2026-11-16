@@ -24,6 +24,9 @@ describe('team APIs', () => {
     expect(fetchMock.mock.calls[0][0]).toBe('/api/employees')
     expect(fetchMock.mock.calls[0][0]).not.toBe('/api/auth/users')
     expect(fetchMock.mock.calls[0][1]).toMatchObject({ method: 'POST' })
+    const headers = new Headers(fetchMock.mock.calls[0][1]?.headers)
+    expect(headers.get('Content-Type')).toBe('application/json')
+    expect(headers.get('Authorization')).toBe('Bearer token')
   })
 
   it('uses an explicit DoctorProfile action after an Employee exists', async () => {
@@ -34,5 +37,18 @@ describe('team APIs', () => {
 
     expect(fetchMock.mock.calls[0][0]).toBe('/api/doctors')
     expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toEqual({ employeeId: 'employee-1', specialty: 'تقويم الأسنان' })
+  })
+
+  it('keeps JSON and authentication headers when updating an employee account', async () => {
+    const fetchMock = vi.fn<typeof fetch>(() => response({ id: 'employee-1' }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await employeeApi.update('token', 'employee-1', { fullName: 'موظف محدث' })
+
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/employees/employee-1')
+    expect(fetchMock.mock.calls[0][1]).toMatchObject({ method: 'PATCH' })
+    const headers = new Headers(fetchMock.mock.calls[0][1]?.headers)
+    expect(headers.get('Content-Type')).toBe('application/json')
+    expect(headers.get('Authorization')).toBe('Bearer token')
   })
 })

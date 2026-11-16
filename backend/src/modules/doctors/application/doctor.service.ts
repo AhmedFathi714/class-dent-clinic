@@ -1,10 +1,10 @@
 import { AppError } from "../../../shared/errors/appError";
 import type { AuthContext } from "../../auth/auth.types";
 import type { DoctorRepository } from "../contracts/doctor.repository";
-import { DoctorProfileConflictError } from "../infrastructure/knex-doctor.repository";
+import { DoctorFutureAppointmentsConflictError, DoctorProfileConflictError } from "../infrastructure/knex-doctor.repository";
 
 export class DoctorService {
-  constructor(private readonly repository: DoctorRepository) {}
+  constructor(private readonly repository: DoctorRepository, private readonly now: () => Date = () => new Date()) {}
 
   list(context: AuthContext, activeOnly: boolean, employeeId?: string) {
     if (employeeId) this.uuid(employeeId);
@@ -39,7 +39,15 @@ export class DoctorService {
 
   private async status(context: AuthContext, id: string, status: "ACTIVE" | "INACTIVE") {
     this.uuid(id);
-    const doctor = await this.repository.setStatus(context.clinic.id, id, status, context.user.id);
+    let doctor;
+    try {
+      doctor = await this.repository.setStatus(context.clinic.id, id, status, context.user.id, this.now());
+    } catch (error) {
+      if (error instanceof DoctorFutureAppointmentsConflictError) {
+        throw new AppError("Doctor has future appointments", 409, "DOCTOR_HAS_FUTURE_APPOINTMENTS", error.details);
+      }
+      throw error;
+    }
     if (!doctor) throw new AppError("Doctor was not found", 404, "DOCTOR_NOT_FOUND");
     return doctor;
   }

@@ -44,6 +44,25 @@ describe.skipIf(!enabled)('Financial recovery envelopes PostgreSQL integration',
     execute: async () => { executeCount += 1; return { status: 'RECORDED', result: { id: randomUUID() } } },
     verify: async () => ({ status: 'UNKNOWN' }),
   }
+  const branchAdapter: FinancialRecoveryCommandAdapter = {
+    prepare: async (auth, input) => {
+      const branchCommand = input.command as Record<string, unknown>
+      if (!auth.permissions.includes('expenses.create')) throw Object.assign(new Error('Forbidden'), { statusCode: 403, code: 'AUTH_FORBIDDEN' })
+      if (!auth.branches.some((branch) => branch.id === branchCommand.branchId)) throw Object.assign(new Error('Forbidden'), { statusCode: 403, code: 'AUTH_FORBIDDEN' })
+      return {
+        resourceType: 'BRANCH',
+        resourceId: String(branchCommand.branchId),
+        branchId: String(branchCommand.branchId),
+        operationType: 'EXPENSE',
+        idempotencyKey: String(branchCommand.idempotencyKey),
+        canonicalVersion: 1,
+        commandFingerprint: String(branchCommand.commandFingerprint),
+        summary: { amount: String(branchCommand.amount), method: String(branchCommand.method) },
+      }
+    },
+    execute: async () => ({ status: 'RECORDED', result: { id: randomUUID() } }),
+    verify: async () => ({ status: 'UNKNOWN' }),
+  }
   const service = new FinancialRecoveryService(new FinancialRecoveryRepository(db), { PATIENT: adapter }, () => now)
   const command = (overrides: Record<string, unknown> = {}) => ({
     patientId: randomUUID(),
@@ -126,5 +145,24 @@ describe.skipIf(!enabled)('Financial recovery envelopes PostgreSQL integration',
     expect(result.outcome.status).toBe('RECORDED')
     expect(executeCount).toBe(0)
     expect(await db('financial_recovery_envelopes').where({ id: created.id, status: 'COMPLETED' }).first()).toBeTruthy()
+  })
+
+  it('supports a branch-scoped expense intent and revalidates live branch permission', async () => {
+    const branchService = new FinancialRecoveryService(new FinancialRecoveryRepository(db), { BRANCH: branchAdapter }, () => now)
+    const expenseCommand = {
+      branchId,
+      categoryId: randomUUID(),
+      amount: '125.00',
+      method: 'CASH',
+      idempotencyKey: randomUUID(),
+      commandFingerprint: randomUUID().replaceAll('-', ''),
+    }
+    const created = await branchService.create(
+      context(receptionId, [branchId], ['expenses.create']),
+      { recoveryId: randomUUID(), resourceType: 'BRANCH', resourceId: branchId, operationType: 'EXPENSE', command: expenseCommand },
+    )
+
+    expect(created).toMatchObject({ resourceType: 'BRANCH', resourceId: branchId, operationType: 'EXPENSE', status: 'OPEN' })
+    await expect(branchService.get(context(receptionId, [otherBranchId], ['expenses.create']), created.id)).rejects.toMatchObject({ statusCode: 403 })
   })
 })

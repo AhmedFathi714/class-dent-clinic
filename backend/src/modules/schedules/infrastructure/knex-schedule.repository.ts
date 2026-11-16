@@ -91,9 +91,9 @@ export class KnexScheduleRepository implements ScheduleRepository {
   }
 
   async listActiveAppointments(clinicId: string, doctorId: string, startsAt: Date, endsBefore?: Date): Promise<Array<{ branchId: string; startsAt: Date; endsAt: Date }>> {
-    const query = this.connection("appointments").select("branch_id", "planned_start_at", "planned_end_at").where({ clinic_id: clinicId, doctor_id: doctorId }).whereNull("outcome").andWhere("planned_start_at", ">=", startsAt);
+    const query = this.connection("appointments").select("branch_id", "planned_start_at", "planned_end_at").where({ clinic_id: clinicId, doctor_id: doctorId }).whereNull("outcome").andWhere("planned_end_at", ">", startsAt);
     if (endsBefore) query.andWhere("planned_start_at", "<", endsBefore);
-    const rows = await query;
+    const rows = await query.orderBy("planned_start_at");
     return rows.map((row) => ({ branchId: String(row.branch_id), startsAt: row.planned_start_at as Date, endsAt: row.planned_end_at as Date }));
   }
 

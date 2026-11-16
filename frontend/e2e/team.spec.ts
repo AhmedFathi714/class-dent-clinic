@@ -79,89 +79,95 @@ test('unauthorized Team actions stay hidden on mobile', async ({ page }) => {
   await expect(page.getByRole('button', { name: 'إضافة موظف' })).toHaveCount(0)
 })
 
-test('Payroll projects real roles and keeps inactive accounts behind the status filter', async ({ page }) => {
-  await setup(page)
-  const row = (employeeId: string, employeeName: string, role: string, accountStatus = 'ACTIVE') => ({
-    employeeId, employeeName, employmentStatus: 'ACTIVE', accountStatus, roles: [role], history: [], adjustments: [],
-  })
-  await page.route('**/api/compensation', (route) => json(route, [
-    row('doctor-employee', 'د. أحمد', 'DOCTOR'),
-    row('call-center-employee', 'منى خدمة العملاء', 'CALL_CENTER'),
-    row('invited-employee', 'موظف مدعو', 'RECEPTION', 'INVITED'),
-  ]))
-  await page.goto('/compensation')
-  await expect(page.getByRole('table').getByText('طبيب أسنان', { exact: true })).toBeVisible()
-  await expect(page.getByRole('table').getByText('كول سنتر', { exact: true })).toBeVisible()
-  await expect(page.getByText('موظف مدعو', { exact: true })).toHaveCount(0)
-  await page.getByLabel('حالة الموظف').selectOption('INVITED')
-  await expect(page.getByText('موظف مدعو', { exact: true })).toBeVisible()
-  await expect(page.getByText('موظف', { exact: true })).toHaveCount(0)
-})
-
-test('Payroll reviews monthly calculation before one idempotent salary payment', async ({ page }) => {
-  await setup(page)
-  const today = new Date().toLocaleDateString('en-CA', { timeZone: 'Africa/Cairo' })
-  const month = today.slice(0, 7)
-  const row = {
-    employeeId: 'doctor-employee', employeeName: 'د. بلال سيد', employmentStatus: 'ACTIVE', accountStatus: 'ACTIVE', roles: ['DOCTOR'],
-    history: [{ id: 'salary-1', amount: '10000.00', currency: 'EGP', effectiveFrom: `${month}-01`, effectiveTo: null }],
-    adjustments: [
-      { id: 'bonus-1', type: 'BONUS', amount: '500.00', businessDate: today, reason: 'مكافأة', actorName: 'المالك' },
-      { id: 'overtime-1', type: 'OVERTIME_ADJUSTMENT', amount: '400.00', businessDate: today, reason: 'إضافي يدوي', actorName: 'المالك' },
-      { id: 'deduction-1', type: 'DEDUCTION', amount: '300.00', businessDate: today, reason: 'خصم', actorName: 'المالك' },
-      { id: 'advance-1', type: 'ADVANCE', amount: '2000.00', businessDate: today, reason: 'سلفة منفصلة', actorName: 'المالك' },
-      { id: 'paid-1', type: 'SALARY_PAYMENT', amount: '3000.00', businessDate: today, reason: 'دفعة سابقة', actorName: 'المالك', paymentMethod: 'BANK_TRANSFER' },
-    ],
+test('Owner corrects an invited account identity and receives an explicit replacement-invitation warning', async ({ page }) => {
+  const invitedEmployee = {
+    ...employee,
+    account: {
+      ...employee.account,
+      status: 'INVITED' as const,
+      username: 'sara.old',
+      email: 'old-sara@example.test',
+    },
   }
-  let paymentBody: Record<string, unknown> | null = null
-  let postCount = 0
-  await page.route('**/api/compensation/monthly?*', (route) => json(route, [{ employeeId: row.employeeId, base: '10000.00', bonus: '500.00', overtime: '400.00', corrections: '0.00', deductions: '300.00', advanceRecovery: '0.00', advancesIssued: '2000.00', payable: '10600.00', paid: '3000.00', remaining: '7600.00', sourceLedgerIds: row.adjustments.map((item) => item.id), label: 'بيان راتب الشهر — محسوب حتى الآن' }]))
-  await page.route('**/api/compensation', (route) => json(route, [row]))
-  await page.route('**/api/compensation/adjustments', async (route) => { postCount += 1; paymentBody = route.request().postDataJSON(); return json(route, { id: 'payment-2' }, 201) })
-  await page.goto('/compensation')
-  await page.getByRole('button', { name: 'المزيد' }).click()
-  await page.getByRole('button', { name: 'دفع الراتب' }).click()
-  await expect(page.getByRole('heading', { name: new RegExp(`ملخص راتب ${month}`) })).toBeVisible()
-  await expect(page.getByText('السلف المصروفة 2,000 EGP مستقلة، ولا تخصم إلا بحركة استرداد سلفة صريحة.')).toBeVisible()
-  await expect(page.locator('form').getByText('10,600 EGP', { exact: true })).toBeVisible()
-  await expect(page.locator('form').getByText('7,600 EGP', { exact: true })).toBeVisible()
-  await page.getByRole('button', { name: 'دفع 7,600 EGP' }).click()
-  await expect(page.getByText('أنت على وشك تسجيل دفعة راتب')).toBeVisible()
-  await expect(page.getByText('وسيلة الدفع: نقدي')).toBeVisible()
-  await page.getByRole('button', { name: 'تأكيد دفع الراتب' }).click()
-  await expect.poll(() => postCount).toBe(1)
-  expect(paymentBody).toMatchObject({ employeeId: 'doctor-employee', type: 'SALARY_PAYMENT', amount: '7600.00', businessDate: today, method: 'CASH', branchId: 'branch-1' })
-  expect(typeof paymentBody?.idempotencyKey).toBe('string')
+  await setup(page)
+  await page.route('**/api/employees/employee-1', route => json(route, invitedEmployee))
+  let submitted: Record<string, unknown> | null = null
+  await page.route('**/api/auth/users/user-1/invited-identity', async (route) => {
+    submitted = route.request().postDataJSON()
+    await json(route, {
+      ...invitedEmployee.account,
+      username: 'sara.corrected',
+      email: 'corrected-sara@example.test',
+    })
+  })
+
+  await page.goto('/team/employee-1')
+  await expect(page.getByText('سيتم إلغاء كل روابط الدعوة وإعادة تعيين كلمة المرور السابقة')).toBeVisible()
+  await page.getByLabel('البريد الإلكتروني المصحح').fill('corrected-sara@example.test')
+  await page.getByLabel('اسم المستخدم المصحح').fill('sara.corrected')
+  await page.getByRole('button', { name: 'حفظ التصحيح وإرسال دعوة جديدة' }).click()
+
+  await expect.poll(() => submitted).toEqual({
+    email: 'corrected-sara@example.test',
+    username: 'sara.corrected',
+  })
 })
 
-test('Owner saves a valid effective-dated salary and sees the refreshed history', async ({ page }) => {
+test('active accounts do not expose direct identity reassignment controls', async ({ page }) => {
+  const activeEmployee = {
+    ...employee,
+    account: { ...employee.account, status: 'ACTIVE' as const },
+  }
   await setup(page)
-  const effectiveFrom = new Date().toLocaleDateString('en-CA', { timeZone: 'Africa/Cairo' })
-  const priorEnd = new Date(`${effectiveFrom}T00:00:00Z`); priorEnd.setUTCDate(priorEnd.getUTCDate() - 1)
-  let savedBody: Record<string, unknown> | null = null
-  let saved = false
-  const row = () => ({
-    employeeId: 'doctor-employee', employeeName: 'د. بلال سيد', employmentStatus: 'ACTIVE', accountStatus: 'ACTIVE', roles: ['DOCTOR'], adjustments: [],
-    history: saved
-      ? [{ id: 'salary-new', amount: '10000.00', currency: 'EGP', effectiveFrom, effectiveTo: null }, { id: 'salary-old', amount: '9000.00', currency: 'EGP', effectiveFrom: '2026-01-01', effectiveTo: priorEnd.toISOString().slice(0, 10) }]
-      : [{ id: 'salary-old', amount: '9000.00', currency: 'EGP', effectiveFrom: '2026-01-01', effectiveTo: null }],
-  })
-  await page.route('**/api/compensation', async (route) => {
-    if (route.request().method() === 'POST') { savedBody = route.request().postDataJSON(); saved = true; return json(route, { id: 'salary-new' }, 201) }
-    return json(route, [row()])
+  await page.route('**/api/employees/employee-1', route => json(route, activeEmployee))
+
+  await page.goto('/team/employee-1')
+
+  await expect(page.getByLabel('البريد الإلكتروني المصحح')).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'حفظ التصحيح وإرسال دعوة جديدة' })).toHaveCount(0)
+})
+
+test('a live role and branch transition clears the old Team view and routes to the new authorized workspace', async ({ page }) => {
+  let authorizationState: 'owner' | 'confirmation' = 'owner'
+  const confirmationSession = {
+    ...ownerSession,
+    user: { ...ownerSession.user, name: 'موظف تأكيد تجريبي' },
+    branches: [{ id: 'branch-2', name: 'فرع تجريبي ثانٍ' }],
+    roles: ['CONFIRMATION_AGENT'],
+    permissions: ['appointments.communication.manage'],
+  }
+  await page.route('**/api/auth/refresh', route => json(route, ownerSession))
+  await page.route('**/api/auth/me', route => json(route, ownerSession))
+  await page.route('**/api/auth/status', route => json(route, authorizationState === 'owner' ? ownerSession : confirmationSession))
+  await page.route('**/api/employees?*', route => json(route, { items: [employee], page: 1, limit: 100, total: 1, totalPages: 1 }))
+  await page.route('**/api/journey/appointments*', route => json(route, { items: [], page: 1, limit: 100, total: 0, totalPages: 0 }))
+  await page.route('**/api/communications/**', route => json(route, []))
+
+  await page.goto('/team')
+  await expect(page.getByText('سارة محمد')).toBeVisible()
+  authorizationState = 'confirmation'
+
+  await expect(page).toHaveURL(/\/call-center\?section=confirmations$/, { timeout: 3_000 })
+  await expect(page.getByText('سارة محمد')).toHaveCount(0)
+  await expect(page.getByRole('link', { name: 'الفريق' })).toHaveCount(0)
+})
+
+test('V1 keeps deferred Payroll unavailable while authorized Team remains operational', async ({ page }) => {
+  await setup(page)
+  let compensationRequests = 0
+  page.on('request', (request) => {
+    if (new URL(request.url()).pathname.startsWith('/api/compensation')) compensationRequests += 1
   })
 
+  await page.goto('/team')
+  await expect(page.getByRole('heading', { name: 'الفريق' })).toBeVisible()
+  await expect(page.getByRole('link', { name: 'الرواتب' })).toHaveCount(0)
+
   await page.goto('/compensation')
-  await page.getByRole('button', { name: 'المزيد' }).click()
-  await page.getByRole('button', { name: 'تعديل الراتب' }).click()
-  const dialog = page.getByRole('heading', { name: /راتب شهري جديد/ }).locator('..').locator('..')
-  await dialog.getByLabel('المبلغ EGP').fill('10000')
-  await dialog.getByLabel('ساري من').fill(effectiveFrom)
-  await dialog.getByRole('button', { name: 'حفظ', exact: true }).click()
-  await expect.poll(() => savedBody).toMatchObject({ employeeId: 'doctor-employee', amount: '10000', effectiveFrom })
-  await expect(page.getByText('تم حفظ الراتب الجديد')).toBeVisible()
-  await page.getByRole('button', { name: 'د. بلال سيد' }).click()
-  await expect(page.getByText(`${effectiveFrom} — حتى الآن`)).toBeVisible()
+  await expect(page).toHaveURL(/\/unauthorized$/)
+  await expect(page.getByRole('heading', { name: 'غير مصرح لك بالدخول' })).toBeVisible()
+  await expect(page.getByRole('heading', { name: /الرواتب|تعويضات/ })).toHaveCount(0)
+  expect(compensationRequests).toBe(0)
 })
 
 test('Owner sends a complete role-targeted management announcement with success feedback', async ({ page }) => {
@@ -189,4 +195,130 @@ test('Owner sends a complete role-targeted management announcement with success 
   await dialog.getByRole('button', { name: 'إرسال الإعلان' }).click()
   await expect.poll(() => announcement).toMatchObject({ title: 'إعلان اختبار تشغيلي', body: 'رسالة synthetic كاملة للتحقق من مسار الإرسال.', targets: { all: false, roles: ['CALL_CENTER'], branchIds: [], userIds: [] } })
   await expect(page.getByText('تم إرسال الإعلان')).toBeVisible()
+})
+
+test('announcement dialog remains viewport-bound with reachable header and footer after page scrolling', async ({ page }, testInfo) => {
+  await page.setViewportSize({ width: 1280, height: 600 })
+  const manyEmployees = Array.from({ length: 24 }, (_, index) => ({
+    ...employee,
+    id: `employee-${index + 1}`,
+    userId: `user-${index + 1}`,
+    fullName: `موظف تجريبي باسم عربي طويل ${index + 1}`,
+    account: { ...employee.account, id: `user-${index + 1}` },
+  }))
+  await page.route('**/api/employees?*', route => json(route, { items: manyEmployees, page: 1, limit: 100, total: manyEmployees.length, totalPages: 1 }))
+  const administrator = { ...ownerSession, permissions: [...ownerSession.permissions, 'settings.manage', 'announcements.send', 'notifications.view'] }
+  await page.route('**/api/auth/refresh', (route) => json(route, administrator))
+  await page.route('**/api/auth/{me,status}', (route) => json(route, administrator))
+  await page.route('**/api/settings', (route) => json(route, {
+    clinic: { id: 'clinic-1', name: 'Class Dent', code: 'CLASS_DENT', timezone: 'Africa/Cairo' },
+    branches: [{ id: 'branch-1', name: 'فيصل', code: 'MAIN', isActive: true }],
+    services: [], expenseCategories: [], roles: [], permissionGroups: {}, paymentMethods: [], system: { version: 'test', lastUpdate: 'test' },
+  }))
+  await page.route('**/api/notifications*', (route) => json(route, []))
+
+  await page.goto('/settings?tab=notifications')
+  await expect.poll(() => page.locator('.page-container').evaluate((element) => getComputedStyle(element).transform)).toBe('none')
+  await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight))
+  const trigger = page.getByRole('button', { name: 'إعلان الإدارة' })
+  await trigger.click()
+  const dialog = page.getByRole('dialog', { name: 'إعلان الإدارة' })
+  const overlay = page.locator('[data-dialog-overlay]')
+  await expect(overlay).toHaveCount(1)
+  await expect(dialog.locator('[data-dialog-header]')).toBeVisible()
+  await expect(dialog.locator('[data-dialog-footer]')).toBeVisible()
+  expect(await overlay.evaluate((element) => {
+    const box = element.getBoundingClientRect()
+    return box.top === 0 && box.left === 0 && box.right === window.innerWidth && box.bottom === window.innerHeight
+  })).toBe(true)
+  expect(await dialog.evaluate((element) => {
+    const box = element.getBoundingClientRect()
+    return box.top >= 0 && box.bottom <= window.innerHeight
+  })).toBe(true)
+
+  await dialog.getByRole('button', { name: 'اختيار مجموعات محددة' }).click()
+  const body = dialog.locator('[data-dialog-body]')
+  await body.evaluate((element) => { element.scrollTop = element.scrollHeight })
+  await expect(dialog.getByLabel('الرسالة')).toBeVisible()
+  await expect(dialog.getByRole('button', { name: 'إرسال الإعلان' })).toBeVisible()
+  await page.screenshot({ path: testInfo.outputPath('announcement-dialog-scrolled-1280x600.png') })
+
+  await page.keyboard.press('Escape')
+  await expect(dialog).toHaveCount(0)
+  await expect(trigger).toBeFocused()
+  expect(await page.evaluate(() => document.body.style.overflow)).not.toBe('hidden')
+})
+
+test('announcement dialog survives the release viewport matrix, validation growth, reduced motion and repeated reopening', async ({ page }) => {
+  const manyEmployees = Array.from({ length: 24 }, (_, index) => ({
+    ...employee,
+    id: `matrix-employee-${index + 1}`,
+    userId: `matrix-user-${index + 1}`,
+    fullName: `موظف تجريبي باسم عربي طويل لاختبار التمرير ${index + 1}`,
+    account: { ...employee.account, id: `matrix-user-${index + 1}` },
+  }))
+  await page.route('**/api/employees?*', route => json(route, { items: manyEmployees, page: 1, limit: 100, total: manyEmployees.length, totalPages: 1 }))
+  const administrator = { ...ownerSession, permissions: [...ownerSession.permissions, 'settings.manage', 'announcements.send', 'notifications.view'] }
+  await page.route('**/api/auth/refresh', (route) => json(route, administrator))
+  await page.route('**/api/auth/{me,status}', (route) => json(route, administrator))
+  await page.route('**/api/settings', (route) => json(route, {
+    clinic: { id: 'clinic-1', name: 'Class Dent', code: 'CLASS_DENT', timezone: 'Africa/Cairo' },
+    branches: [{ id: 'branch-1', name: 'فيصل', code: 'MAIN', isActive: true }],
+    services: [], expenseCategories: [], roles: [], permissionGroups: {}, paymentMethods: [], system: { version: 'test', lastUpdate: 'test' },
+  }))
+  await page.route('**/api/notifications*', (route) => json(route, []))
+  await page.route('**/api/notifications/announcements', (route) => json(route, { message: 'تعذر إرسال الإعلان التجريبي.' }, 422))
+  await page.emulateMedia({ reducedMotion: 'reduce' })
+  await page.goto('/settings?tab=notifications')
+
+  const trigger = page.getByRole('button', { name: 'إعلان الإدارة' })
+  const viewports = [
+    { width: 1440, height: 900 },
+    { width: 1366, height: 768 },
+    { width: 1280, height: 600 },
+    { width: 390, height: 844 },
+    { width: 360, height: 640 },
+  ]
+  for (const [index, viewport] of viewports.entries()) {
+    await page.setViewportSize(viewport)
+    await page.evaluate((position) => {
+      const maximum = Math.max(0, document.documentElement.scrollHeight - window.innerHeight)
+      window.scrollTo(0, position === 0 ? 0 : position === 1 ? maximum / 2 : maximum)
+    }, index % 3)
+    await trigger.click()
+    const dialog = page.getByRole('dialog', { name: 'إعلان الإدارة' })
+    const overlay = page.locator('[data-dialog-overlay]')
+    await expect(dialog.locator('[data-dialog-header]')).toBeVisible()
+    await expect(dialog.locator('[data-dialog-footer]')).toBeVisible()
+    expect(await overlay.evaluate((element) => {
+      const box = element.getBoundingClientRect()
+      return box.top === 0 && box.left === 0 && box.right === window.innerWidth && box.bottom === window.innerHeight
+    })).toBe(true)
+    expect(await dialog.evaluate((element) => {
+      const box = element.getBoundingClientRect()
+      return box.top >= 0 && box.left >= 0 && box.right <= window.innerWidth && box.bottom <= window.innerHeight
+    })).toBe(true)
+    expect(await page.evaluate(() => document.body.style.overflow)).toBe('hidden')
+
+    await dialog.getByRole('button', { name: 'اختيار مجموعات محددة' }).click()
+    await dialog.getByRole('checkbox', { name: manyEmployees[0].fullName, exact: true }).check()
+    await dialog.getByLabel('العنوان').fill(`عنوان إعلان تجريبي طويل ${index + 1}`)
+    await dialog.getByLabel('الرسالة').fill('رسالة عربية تجريبية طويلة. '.repeat(30))
+    const body = dialog.locator('[data-dialog-body]')
+    await body.evaluate((element) => { element.scrollTop = element.scrollHeight })
+    await expect(dialog.getByRole('button', { name: 'إرسال الإعلان' })).toBeVisible()
+    await dialog.getByRole('button', { name: 'إرسال الإعلان' }).click()
+    await expect(dialog.locator('.text-danger')).toBeVisible()
+    await expect(dialog.locator('[data-dialog-footer]')).toBeVisible()
+    await page.keyboard.press('Escape')
+    await expect(dialog).toHaveCount(0)
+    await expect(trigger).toBeFocused()
+    expect(await page.evaluate(() => document.body.style.overflow)).not.toBe('hidden')
+
+    await trigger.click()
+    await expect(page.getByRole('dialog', { name: 'إعلان الإدارة' })).toBeVisible()
+    await page.getByRole('dialog', { name: 'إعلان الإدارة' }).getByRole('button', { name: 'إلغاء' }).click()
+    await expect(page.getByRole('dialog', { name: 'إعلان الإدارة' })).toHaveCount(0)
+    expect(await page.evaluate(() => document.body.style.overflow)).not.toBe('hidden')
+  }
 })

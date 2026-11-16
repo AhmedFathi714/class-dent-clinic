@@ -46,6 +46,7 @@ export function createAuthRouter(dependencies: AuthRouterDependencies): Router {
   router.delete("/users/:userId/sessions/:sessionId", authenticated, manageUsers, accounts.terminateSession);
   router.get("/account-reference-data", authenticated, manageUsers, accounts.referenceData);
   router.post("/users/:userId/invitation", authenticated, manageUsers, accounts.resendInvitation);
+  router.patch("/users/:userId/invited-identity", authenticated, manageUsers, accounts.correctInvitedIdentity);
   router.post("/users/:userId/password-reset", authenticated, manageUsers, accounts.adminRequestPasswordReset);
   router.patch("/users/:userId/status", authenticated, manageUsers, accounts.setAccountStatus);
   router.put("/users/:userId/roles", authenticated, manageUsers, accounts.setRoles);

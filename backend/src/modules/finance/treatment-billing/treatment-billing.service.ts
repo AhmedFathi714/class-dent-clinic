@@ -178,7 +178,10 @@ export class TreatmentBillingService {
   }
 
   async get(context: AuthContext, itemId: string) {
-    this.requireAny(context, ["treatment_plans.view", "treatment_plans.manage", "patient_accounts.view"]);
+    this.require(context, "patient_accounts.view");
+    if (!context.roles.some((role) => role === "OWNER" || role === "RECEPTION")) {
+      throw new AppError("Permission denied", 403, "AUTH_FORBIDDEN");
+    }
     const id = this.uuid(itemId, "treatmentPlanItemId");
     const item = await this.repository.planItemScope(context.clinic.id, id);
     if (!item) throw new AppError("Treatment plan item not found", 404, "TREATMENT_PLAN_ITEM_NOT_FOUND");

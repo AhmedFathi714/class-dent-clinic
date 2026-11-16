@@ -146,7 +146,7 @@ class MemoryPatients implements PatientRepository {
   async createHealthIntake() { return null; }
   async lockHealthIntake() { return null; }
   async confirmHealthIntake() { return null; }
-  blockers = { inProgressVisits: 0, futureAppointments: 0, activeTreatmentPlans: 0, financialBalance: "0.00", openFollowUps: 0 };
+  blockers = { inProgressVisits: 0, futureAppointments: 0, activeTreatmentPlans: 0, financialBalance: "0.00", availableCredit: "0.00", openFollowUps: 0 };
   medical = new Map<string, { allergies: string | null; chronicConditions: string | null; currentMedications: string | null; importantMedicalNotes: string | null; questionnaire: Record<string, { answer: "YES" | "NO" | "NOT_RECORDED"; details: string | null }>; version: number; updatedAt: Date; lastReviewedAt: Date; reviewedBy: string; history: Array<{ version: number; reviewedAt: Date; reviewedBy: string }> }>();
   async deactivationBlockers() { return this.blockers; }
   async medicalSafety(clinicId: string, patientId: string) { return this.medical.get(`${clinicId}:${patientId}`) ?? null; }
@@ -556,9 +556,18 @@ describe("Patient core API", () => {
   });
 
   it("blocks deactivation while operational obligations remain", async () => {
-    const patient = (await create()).body.data.patient; repository.blockers = { inProgressVisits: 0, futureAppointments: 2, activeTreatmentPlans: 1, financialBalance: "400.00", openFollowUps: 1 };
+    const patient = (await create()).body.data.patient; repository.blockers = { inProgressVisits: 0, futureAppointments: 2, activeTreatmentPlans: 1, financialBalance: "400.00", availableCredit: "0.00", openFollowUps: 1 };
     const response = await api().post(`/api/patients/${patient.id}/deactivate`).set(auth()).send({ reason: "requested" });
     expect(response.status).toBe(409); expect(response.body.error.code).toBe("PATIENT_DEACTIVATION_BLOCKED"); expect(response.body.error.details.blockers).toMatchObject({ futureAppointments: 2, financialBalance: "400.00" }); expect(repository.patients[0].status).toBe("ACTIVE");
+  });
+
+  it("blocks deactivation while authoritative prepaid credit remains available", async () => {
+    const patient = (await create()).body.data.patient;
+    repository.blockers = { inProgressVisits: 0, futureAppointments: 0, activeTreatmentPlans: 0, financialBalance: "0.00", availableCredit: "250.00", openFollowUps: 0 };
+    const response = await api().post(`/api/patients/${patient.id}/deactivate`).set(auth()).send({ reason: "requested" });
+    expect(response.status).toBe(409);
+    expect(response.body.error).toMatchObject({ code: "PATIENT_DEACTIVATION_BLOCKED", details: { blockers: { financialBalance: "0.00", availableCredit: "250.00" } } });
+    expect(repository.patients[0].status).toBe("ACTIVE");
   });
 
   it("reactivates an inactive patient", async () => {
@@ -668,6 +677,48 @@ describe("Patient core API", () => {
     const response = await api().get(`/api/patients/${patient.id}/history`).set(auth("call-center"));
     expect(response.status).toBe(200);
     expect(response.body.data.items.map((item: { type: string }) => item.type)).toEqual(["PATIENT_CREATED"]);
+  });
+
+  it("projects historical patient changes to the minimal Call Center field allowlist", async () => {
+    const patient = (await create(validPatient({
+      email: "old-private@example.invalid",
+      address: "Old private address",
+      emergencyContactName: "Old private contact",
+      emergencyContactPhone: "01222222222",
+      emergencyContactRelationship: "Relative",
+    }))).body.data.patient;
+    await api().patch(`/api/patients/${patient.id}`).set(auth()).send({
+      phone: "01099999999",
+      email: "new-private@example.invalid",
+      address: "New private address",
+      emergencyContactName: "New private contact",
+      emergencyContactPhone: "01111111111",
+      emergencyContactRelationship: "Guardian",
+    });
+
+    const response = await api().get(`/api/patients/${patient.id}/history`).set(auth("call-center"));
+
+    expect(response.status).toBe(200);
+    expect(response.body.data.items[0]).toMatchObject({
+      type: "PATIENT_UPDATED",
+      changes: [{ field: "phone", from: "0101 234 5678", to: "01099999999" }],
+    });
+    const serialized = JSON.stringify(response.body.data);
+    for (const forbidden of [
+      "old-private@example.invalid",
+      "new-private@example.invalid",
+      "Old private address",
+      "New private address",
+      "Old private contact",
+      "New private contact",
+      "01222222222",
+      "01111111111",
+      "emergencyContactName",
+      "emergencyContactPhone",
+      "emergencyContactRelationship",
+      "address",
+      "email",
+    ]) expect(serialized).not.toContain(forbidden);
   });
 
   it("filters contact-bearing administrative audit events out of Doctor history", async () => {

@@ -1,4 +1,6 @@
-# CRM Leads and Call Center — V1 Product Contract
+# CRM Leads and Call Center — Historical / Deferred beyond V1
+
+> Standalone Leads management is not part of the active V1 product surface. Historical schema and audit records remain preserved, while `/api/crm/*` returns `410 CRM_LEADS_RETIRED` and the frontend exposes no Leads route or navigation entry. Patient search, registration, appointments, confirmations and follow-ups continue through their canonical modules. The contract below is retained as historical design context only.
 
 ## Intent
 

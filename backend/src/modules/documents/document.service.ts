@@ -8,6 +8,7 @@ import type { FinanceService } from "../finance/application/finance.service";
 import type { AgreementService } from "../finance/agreements/agreement.service";
 import { calculateAgreementSchedule } from "../finance/agreements/agreement-schedule";
 import type { PrivateObjectStorage } from "./contracts/private-object-storage";
+import type { MalwareScanner } from "./contracts/malware-scanner";
 import { DocumentRepository } from "./document.repository";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -34,13 +35,15 @@ export class DocumentService {
     private readonly agreements: AgreementService,
     private readonly maxBytes = 20 * 1024 * 1024,
     private readonly now = () => new Date(),
-    private readonly unscannedUploadsAllowed = true,
+    _unscannedUploadsAllowed = false,
+    private readonly malwareScanner?: MalwareScanner,
   ) {}
 
   capabilities() {
+    const malwareScanningConfigured = this.malwareScanner?.configured === true;
     return {
-      uploadEnabled: this.unscannedUploadsAllowed,
-      malwareScanningConfigured: false,
+      uploadEnabled: malwareScanningConfigured,
+      malwareScanningConfigured,
     };
   }
 
@@ -88,7 +91,7 @@ export class DocumentService {
     this.requireAnyUploadCapability(context);
     const category = this.oneOf(metadataInput.category, CATEGORIES, "category");
     this.requireCategoryUploadCapability(context, category);
-    if (!this.unscannedUploadsAllowed) throw new AppError("Document upload is unavailable until malware scanning is configured", 503, "DOCUMENT_UPLOAD_NOT_CONFIGURED");
+    if (!this.malwareScanner?.configured) throw new AppError("Document upload is unavailable until malware scanning is configured", 503, "DOCUMENT_UPLOAD_NOT_CONFIGURED");
     const patientId = this.uuid(patientValue, "patientId");
     if (!(await this.repository.patient(context.clinic.id, patientId))) throw this.notFound("PATIENT_NOT_FOUND");
     if (!(await this.repository.patientHasBranchRelationship(
@@ -112,7 +115,7 @@ export class DocumentService {
       if (["FAILED", "QUARANTINED"].includes(row.availability_status)) throw this.conflict("DOCUMENT_UPLOAD_NOT_RETRYABLE");
     } else {
       const id = randomUUID();
-      row = await this.repository.createAttachment({ id, clinic_id: context.clinic.id, branch_id: branchId, patient_id: patientId, ...links, category, title, original_filename: originalFilename, storage_key: `${id.slice(0, 2)}/${id}`, document_date: documentDate, availability_status: "UPLOADING", malware_scan_status: "NOT_CONFIGURED", idempotency_key: idempotencyKey, uploaded_by: context.user.id });
+      row = await this.repository.createAttachment({ id, clinic_id: context.clinic.id, branch_id: branchId, patient_id: patientId, ...links, category, title, original_filename: originalFilename, storage_key: `${id.slice(0, 2)}/${id}`, document_date: documentDate, availability_status: "UPLOADING", malware_scan_status: this.malwareScanner?.configured ? "PENDING" : "NOT_CONFIGURED", idempotency_key: idempotencyKey, uploaded_by: context.user.id });
     }
 
     let detected: { mime: string; checksum: string };
@@ -120,8 +123,43 @@ export class DocumentService {
       detected = this.validateFile(bytes, originalFilename);
     } catch (error) {
       const appError = error instanceof AppError ? error : this.invalid("file");
-      await this.repository.updateAttachment(context.clinic.id, row.id, { availability_status: appError.code === "DOCUMENT_FILE_TOO_LARGE" ? "FAILED" : "QUARANTINED", failure_code: appError.code, ...(appError.code !== "DOCUMENT_FILE_TOO_LARGE" ? { quarantined_by: context.user.id, quarantined_at: this.now(), quarantine_reason: "Upload validation failed" } : {}) });
+      if (appError.code === "DOCUMENT_FILE_TOO_LARGE") {
+        await this.repository.updateAttachment(context.clinic.id, row.id, { availability_status: "FAILED", failure_code: appError.code });
+      } else {
+        await this.quarantineUploadOperation(context, row, {
+          expectedStatus: "UPLOADING",
+          expectedScanStatus: "PENDING",
+          expectedChecksum: null,
+          reason: "VALIDATION_FAILED",
+          trigger: "UPLOAD_VALIDATION",
+          failureCode: appError.code,
+        });
+      }
       throw appError;
+    }
+
+    const validating = await this.repository.beginAttachmentValidation(context.clinic.id, row.id, { availability_status: "VALIDATING", malware_scan_status: "PENDING", detected_mime_type: detected.mime, byte_size: bytes.length, sha256_checksum: detected.checksum });
+    if (!validating) throw this.conflict("DOCUMENT_UPLOAD_STALE_FINALIZATION");
+    try {
+      const result = await this.malwareScanner.scan(bytes);
+      if (result.status === "INFECTED") {
+        await this.quarantineUploadOperation(context, row, {
+          expectedStatus: "VALIDATING",
+          expectedScanStatus: "PENDING",
+          expectedChecksum: detected.checksum,
+          reason: "MALWARE_DETECTED",
+          trigger: "AUTOMATED_MALWARE_SCAN",
+          failureCode: "DOCUMENT_MALWARE_DETECTED",
+        });
+        throw new AppError("The uploaded file did not pass malware scanning", 422, "DOCUMENT_MALWARE_DETECTED");
+      }
+      if (result.status !== "CLEAN") throw new AppError("Malware scanner returned an invalid result", 503, "DOCUMENT_MALWARE_SCAN_FAILED");
+      const scanned = await this.repository.updateCurrentAttachmentOperation(context.clinic.id, row.id, detected.checksum, "PENDING", { malware_scan_status: "PASSED", failure_code: null });
+      if (!scanned) throw this.conflict("DOCUMENT_UPLOAD_STALE_FINALIZATION");
+    } catch (error) {
+      if (error instanceof AppError && ["DOCUMENT_MALWARE_DETECTED", "DOCUMENT_UPLOAD_STALE_FINALIZATION", "DOCUMENT_QUARANTINE_AUDIT_FAILED"].includes(error.code)) throw error;
+      await this.repository.updateCurrentAttachmentOperation(context.clinic.id, row.id, detected.checksum, "PENDING", { availability_status: "FAILED", malware_scan_status: "FAILED", failure_code: "DOCUMENT_MALWARE_SCAN_FAILED" });
+      throw new AppError("Malware scanning failed; the document was not stored", 503, "DOCUMENT_MALWARE_SCAN_FAILED");
     }
 
     try {
@@ -131,12 +169,12 @@ export class DocumentService {
       } else {
         await this.storage.discardStage(row.id);
         await this.storage.stage(row.id, bytes);
-        await this.repository.updateAttachment(context.clinic.id, row.id, { availability_status: "VALIDATING", detected_mime_type: detected.mime, byte_size: bytes.length, sha256_checksum: detected.checksum });
         await this.storage.commit(row.id, row.storage_key, detected.checksum);
       }
       const available = await this.repository.transaction(async (repo) => {
-        const updated = await repo.updateAttachment(context.clinic.id, row.id, { availability_status: "AVAILABLE", detected_mime_type: detected.mime, byte_size: bytes.length, sha256_checksum: detected.checksum, available_at: this.now(), failure_code: null });
-        await repo.audit(context.clinic.id, context.user.id, "PATIENT_ATTACHMENT_UPLOADED", "PATIENT_ATTACHMENT", row.id, { patientId, category, byteSize: bytes.length, checksum: detected.checksum, scanStatus: "NOT_CONFIGURED", agreementVersionId: links.agreement_version_id ?? null, supersedesAttachmentId: links.supersedes_attachment_id ?? null });
+        const updated = await repo.finalizeAttachmentAvailable(context.clinic.id, row.id, row.storage_key, detected.checksum, { availability_status: "AVAILABLE", detected_mime_type: detected.mime, byte_size: bytes.length, available_at: this.now(), failure_code: null });
+        if (!updated) throw this.conflict("DOCUMENT_UPLOAD_STALE_FINALIZATION");
+        await repo.audit(context.clinic.id, context.user.id, "PATIENT_ATTACHMENT_UPLOADED", "PATIENT_ATTACHMENT", row.id, { patientId, category, byteSize: bytes.length, checksum: detected.checksum, scanStatus: "PASSED", agreementVersionId: links.agreement_version_id ?? null, supersedesAttachmentId: links.supersedes_attachment_id ?? null });
         if (links.supersedes_attachment_id) await repo.audit(context.clinic.id, context.user.id, "PATIENT_ATTACHMENT_SUPERSEDED", "PATIENT_ATTACHMENT", links.supersedes_attachment_id, { patientId, replacementAttachmentId: row.id, reason: links.supersession_reason });
         return updated;
       });
@@ -306,6 +344,67 @@ export class DocumentService {
       || !context.branches.some((branch) => branch.id === row.branch_id)
       || !(await repository.patientHasBranchRelationship(context.clinic.id, row.patient_id, context.branches.map((branch) => branch.id)))) {
       throw this.notFound("DOCUMENT_NOT_FOUND");
+    }
+  }
+  private async quarantineUploadOperation(
+    context: AuthContext,
+    row: Row,
+    operation: {
+      expectedStatus: "UPLOADING" | "VALIDATING";
+      expectedScanStatus: "PENDING";
+      expectedChecksum: string | null;
+      reason: "VALIDATION_FAILED" | "MALWARE_DETECTED";
+      trigger: "UPLOAD_VALIDATION" | "AUTOMATED_MALWARE_SCAN";
+      failureCode: string;
+    },
+  ) {
+    try {
+      return await this.repository.transaction(async (repo) => {
+        const updated = await repo.quarantineCurrentUploadOperation(
+          context.clinic.id,
+          row.id,
+          row.storage_key,
+          operation.expectedStatus,
+          operation.expectedScanStatus,
+          operation.expectedChecksum,
+          {
+            availability_status: "QUARANTINED",
+            malware_scan_status: "FAILED",
+            failure_code: operation.failureCode,
+            quarantined_by: context.user.id,
+            quarantined_at: this.now(),
+            quarantine_reason: operation.reason,
+          },
+        );
+        if (!updated) {
+          const current = await repo.attachment(context.clinic.id, row.id);
+          if (current?.availability_status === "QUARANTINED" && current.storage_key === row.storage_key) return current;
+          throw this.conflict("DOCUMENT_UPLOAD_STALE_FINALIZATION");
+        }
+        try {
+          await repo.audit(
+            context.clinic.id,
+            context.user.id,
+            "PATIENT_ATTACHMENT_QUARANTINED",
+            "PATIENT_ATTACHMENT",
+            row.id,
+            {
+              patientId: row.patient_id,
+              visitId: row.visit_id ?? null,
+              orthodonticCaseId: row.orthodontic_case_id ?? null,
+              category: row.category,
+              reason: operation.reason,
+              trigger: operation.trigger,
+            },
+          );
+        } catch {
+          throw new AppError("Mandatory document quarantine audit failed", 503, "DOCUMENT_QUARANTINE_AUDIT_FAILED");
+        }
+        return updated;
+      });
+    } catch (error) {
+      if (error instanceof AppError) throw error;
+      throw new AppError("Document quarantine transaction failed", 503, "DOCUMENT_QUARANTINE_FAILED");
     }
   }
   private project(row: Row) { return { id: row.id, patientId: row.patient_id, branchId: row.branch_id, visitId: row.visit_id, relatedVisitAt: row.related_visit_at ?? null, orthodonticCaseId: row.orthodontic_case_id, relatedCaseStage: row.related_case_stage ?? null, agreementId: row.agreement_id, agreementVersionId: row.agreement_version_id, relatedAgreementNumber: row.related_agreement_number ?? null, relatedAgreementVersion: row.related_agreement_version == null ? null : Number(row.related_agreement_version), category: row.category, title: row.title, originalFilename: row.original_filename, detectedMimeType: row.detected_mime_type, byteSize: row.byte_size == null ? null : Number(row.byte_size), checksum: row.sha256_checksum, documentDate: row.document_date ? this.dateOnly(row.document_date) : null, status: row.availability_status, scanStatus: row.malware_scan_status, uploadedBy: row.uploaded_by, uploadedByName: row.uploaded_by_name ?? null, uploadedAt: row.uploaded_at, availableAt: row.available_at, supersedesAttachmentId: row.supersedes_attachment_id, supersessionReason: row.supersession_reason, failureCode: row.failure_code }; }

@@ -12,7 +12,7 @@ interface ApiErrorEnvelope {
   error?: {
     code?: string
     message?: string
-    details?: { duplicateCandidates?: DuplicateCandidate[]; field?: string; blockers?: { inProgressVisits:number;futureAppointments:number;activeTreatmentPlans:number;financialBalance:string;openFollowUps:number } }
+    details?: { duplicateCandidates?: DuplicateCandidate[]; field?: string; blockers?: { inProgressVisits:number;futureAppointments:number;activeTreatmentPlans:number;financialBalance:string;availableCredit:string;openFollowUps:number } }
   }
 }
 

@@ -95,3 +95,17 @@ export interface AccountReferenceData {
 export type AccountMutationResult<T> =
   | { value: T; blockedReason?: never }
   | { value?: never; blockedReason: "LAST_ACTIVE_OWNER" | "EMPLOYEE_INACTIVE" | "BRANCH_ACCESS_OUTSIDE_WORK" };
+
+export interface CorrectInvitedIdentityInput {
+  userId: string;
+  clinicId: string;
+  username?: string;
+  email?: string;
+  createdByUserId: string;
+  invitation: Omit<OneTimeTokenRecord, "userId">;
+  now: Date;
+}
+
+export type InvitedIdentityCorrectionResult =
+  | { value: AdminUserSummary; changedFields: Array<"username" | "email">; blockedReason?: never }
+  | { value?: never; changedFields?: never; blockedReason: "NOT_INVITED" | "UNCHANGED" };

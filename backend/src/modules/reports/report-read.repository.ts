@@ -1,6 +1,7 @@
 import type { Knex } from 'knex'
 import { db } from '../../shared/database/knex'
 import { centsToMoney, moneyToCents, normalizeMoney } from '../../shared/money'
+import { applyFinancialAdjustmentBranchScope } from './financial-adjustment-branch-scope'
 
 export type ReportScope = {
   clinicId: string
@@ -33,7 +34,7 @@ export class ReportReadRepository {
       ordinaryReceipts, prepaymentReceipts, paymentReversals, creditApplications, refunds, creditRefunds,
       availableCredit, agreementTotals, overdueAgreementCount, initialExamSnapshot, agreementSettlementSnapshot,
       unassignedTasks, exhaustedTasks, callbackTasks,
-      compensationRows, currentSalaryRows, obligationAdjustments, grossExpenses, expenseReversals, approvedUnexecuted,
+      obligationAdjustments, grossExpenses, expenseReversals, approvedUnexecuted,
     ] = await Promise.all([
       c('patients').where({ clinic_id: clinicId }).andWhere('created_at', '>=', start).andWhere('created_at', '<', end).countDistinct({ count: 'id' }).first(),
       c('patients').where({ clinic_id: clinicId }).andWhere('file_number_issued_at', '>=', start).andWhere('file_number_issued_at', '<', end).countDistinct({ count: 'id' }).first(),
@@ -69,9 +70,7 @@ export class ReportReadRepository {
       c('follow_up_tasks').where({ clinic_id: clinicId }).whereIn('branch_id', branchIds).whereIn('status', ['OPEN', 'IN_PROGRESS']).whereNull('assigned_employee_id').count({ count: 'id' }).first(),
       c('follow_up_tasks as task').where({ 'task.clinic_id': clinicId }).whereIn('task.branch_id', branchIds).whereIn('task.status', ['OPEN', 'IN_PROGRESS']).whereExists(function exhausted() { this.select(c.raw('1')).from('contact_attempts as attempt').whereRaw('attempt.follow_up_task_id = task.id').groupBy('attempt.follow_up_task_id').havingRaw('count(*) >= 3') }).modify((query) => { if (employeeId) query.where('task.assigned_employee_id', employeeId) }).count({ count: 'task.id' }).first(),
       c('contact_attempts').where({ clinic_id: clinicId, result: 'CALL_BACK_LATER' }).andWhere('occurred_at', '>=', start).andWhere('occurred_at', '<', end).modify((query) => { if (employeeId) query.where('employee_id', employeeId) }).count({ count: 'id' }).first(),
-      c('employee_compensation_adjustments').where({ clinic_id: clinicId }).andWhere('business_date', '>=', from).andWhere('business_date', '<=', to).select('adjustment_type as type').sum({ total: 'amount' }).groupBy('adjustment_type'),
-      c('employee_compensation as compensation').join('employees as employee', function joinEmployee() { this.on('employee.id', '=', 'compensation.employee_id').andOn('employee.clinic_id', '=', 'compensation.clinic_id') }).where({ 'compensation.clinic_id': clinicId, 'employee.employment_status': 'ACTIVE' }).andWhere('compensation.effective_from', '<=', to).andWhere((query) => query.whereNull('compensation.effective_to').orWhere('compensation.effective_to', '>=', to)).select('compensation.amount'),
-      c('financial_adjustments as adjustment').join('charges as charge',function(){this.on('charge.id','=','adjustment.charge_id').andOn('charge.clinic_id','=','adjustment.clinic_id')}).leftJoin('visits as visit',function(){this.on('visit.id','=','charge.visit_id').andOn('visit.clinic_id','=','charge.clinic_id')}).leftJoin('patient_initial_examinations as exam',function(){this.on('exam.id','=','charge.initial_examination_id').andOn('exam.clinic_id','=','charge.clinic_id')}).leftJoin('appointments as appointment',function(){this.on('appointment.id','=','exam.appointment_id').andOn('appointment.clinic_id','=','exam.clinic_id')}).leftJoin('treatment_payment_terms as treatmentTerm',function(){this.on('treatmentTerm.id','=','charge.treatment_payment_term_id').andOn('treatmentTerm.clinic_id','=','charge.clinic_id')}).leftJoin('treatment_billing_units as treatmentUnit',function(){this.on('treatmentUnit.id','=','treatmentTerm.billing_unit_id').andOn('treatmentUnit.clinic_id','=','treatmentTerm.clinic_id')}).where({'adjustment.clinic_id':clinicId}).andWhere(function branchScope(){this.whereIn('visit.branch_id',branchIds).orWhereIn('appointment.branch_id',branchIds).orWhereIn('treatmentUnit.branch_id',branchIds)}).andWhere('adjustment.created_at','>=',start).andWhere('adjustment.created_at','<',end).select('adjustment.adjustment_type as type').sum({total:'adjustment.delta_amount'}).groupBy('adjustment.adjustment_type'),
+      c('financial_adjustments as adjustment').join('charges as charge',function(){this.on('charge.id','=','adjustment.charge_id').andOn('charge.clinic_id','=','adjustment.clinic_id')}).leftJoin('visits as visit',function(){this.on('visit.id','=','charge.visit_id').andOn('visit.clinic_id','=','charge.clinic_id')}).leftJoin('patient_initial_examinations as exam',function(){this.on('exam.id','=','charge.initial_examination_id').andOn('exam.clinic_id','=','charge.clinic_id')}).leftJoin('appointments as appointment',function(){this.on('appointment.id','=','exam.appointment_id').andOn('appointment.clinic_id','=','exam.clinic_id')}).leftJoin('treatment_payment_terms as treatmentTerm',function(){this.on('treatmentTerm.id','=','charge.treatment_payment_term_id').andOn('treatmentTerm.clinic_id','=','charge.clinic_id')}).leftJoin('treatment_billing_units as treatmentUnit',function(){this.on('treatmentUnit.id','=','treatmentTerm.billing_unit_id').andOn('treatmentUnit.clinic_id','=','treatmentTerm.clinic_id')}).where({'adjustment.clinic_id':clinicId}).modify((query) => applyFinancialAdjustmentBranchScope(query, branchIds)).andWhere('adjustment.created_at','>=',start).andWhere('adjustment.created_at','<',end).select('adjustment.adjustment_type as type').sum({total:'adjustment.delta_amount'}).groupBy('adjustment.adjustment_type'),
       c('expenses').where({clinic_id:clinicId}).whereIn('branch_id',branchIds).andWhere('occurred_at','>=',start).andWhere('occurred_at','<',end).sum({total:'amount'}).first(),
       c('expense_reversals as reversal').join('expenses as expense',function(){this.on('expense.id','=','reversal.expense_id').andOn('expense.clinic_id','=','reversal.clinic_id')}).where({'reversal.clinic_id':clinicId}).whereIn('expense.branch_id',branchIds).andWhere('reversal.reversed_at','>=',start).andWhere('reversal.reversed_at','<',end).sum({total:'expense.amount'}).first(),
       c('finance_approval_requests').where({clinic_id:clinicId}).whereIn('branch_id',branchIds).whereIn('status',['APPROVED','READY_TO_EXECUTE']).select(c.raw('count(*) as count'),c.raw('coalesce(sum(amount),0) as total')).first(),
@@ -84,7 +83,6 @@ export class ReportReadRepository {
     for (const row of [...ordinaryReceipts as Row[], ...prepaymentReceipts as Row[]]) receiptMethods.set(row.method, (receiptMethods.get(row.method) ?? 0n) + moneyToCents(row.total ?? 0))
     const agreement = agreementTotals ?? {}
     const settlementByType = Object.fromEntries((agreementSettlementSnapshot as Row[]).map((row) => [row.type, money(row.settled)]))
-    const compensation = Object.fromEntries((compensationRows as Row[]).map((row) => [row.type, money(row.total)]))
 
     return {
       patientEvents: { registered: count(registered), filesIssued: count(filesIssued), firstVisitPatients: count(firstVisitPatients), returningPatients: count(returningPatients) },
@@ -118,8 +116,8 @@ export class ReportReadRepository {
       callCenterQueue: { unassigned: count(unassignedTasks), exhausted: count(exhaustedTasks), callbacksRecorded: count(callbackTasks) },
       payroll: {
         supported: false,
-        currentMonthlyBase: sumMoney(currentSalaryRows as Row[], 'amount'),
-        periodLedger: compensation,
+        status: 'DEFERRED',
+        reason: 'نظام الرواتب والتعويضات مؤجل خارج نطاق إصدار V1 الحالي.',
       },
     }
   }

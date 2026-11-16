@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { expect, test, type Page, type Response } from '@playwright/test'
+import { setHistoricalBusinessClock } from './support/historicalBusinessClock'
 
 test.skip(process.env.ORTHO_E2E !== 'true', 'Runs only through the guarded isolated ORTHO-E2E-001 runner')
 
@@ -84,7 +85,7 @@ test('daily supplies request, partial issue and unused return use visible role w
 test('ORTHO-E2E-001 runs diagnostic proposal and fail-closed agreement review through visible UI actions', async ({ page }, testInfo) => {
   const teamPassword = process.env.DEV_TEAM_PASSWORD!
   const receptionPassword = process.env.DEV_RECEPTION_PASSWORD!
-  await page.clock.setFixedTime(new Date(process.env.TEST_NOW_ISO!))
+  await setHistoricalBusinessClock(page, new Date(process.env.TEST_NOW_ISO!))
 
   await login(page, 'callcenter@classdent.local', teamPassword)
   await page.goto('/call-center/patients')

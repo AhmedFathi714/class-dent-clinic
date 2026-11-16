@@ -57,6 +57,7 @@ export class ScheduleService {
       if (effectiveFrom < localDateAt(this.now(), timezone)) throw this.invalid("effectiveFrom");
       if (latestRevision !== expectedCurrentRevision) throw new AppError("Schedule revision is stale", 409, "SCHEDULE_VERSION_CONFLICT");
       if (existingAtDate?.effectiveFrom === effectiveFrom) throw new AppError("An active schedule already starts on this date", 409, "SCHEDULE_VERSION_CONFLICT");
+      this.assertManageableBranches(context, doctor, doctor.workBranches.filter((branch) => branch.isActive).map((branch) => branch.id));
       this.assertManageableBranches(context, doctor, intervals.map((interval) => interval.branchId));
       this.assertNoOverlap(intervals);
       const window = await this.window(context.clinic.id, effectiveFrom, repository);
@@ -66,11 +67,9 @@ export class ScheduleService {
       const nextDate = await repository.findNextEffectiveDate(context.clinic.id, doctorId, effectiveFrom);
       const startsAt = zonedLocalDateTimeToUtc(`${effectiveFrom}T00:00`, timezone);
       const endsBefore = nextDate ? zonedLocalDateTimeToUtc(`${nextDate}T00:00`, timezone) : undefined;
-      const appointments = await repository.listActiveAppointments(context.clinic.id, doctorId, startsAt, endsBefore);
-      if (appointments.some((appointment) => !this.appointmentFitsWeeklySchedule(appointment, intervals, timezone))) {
-        throw new AppError("Schedule change conflicts with future appointments", 409, "SCHEDULE_HAS_FUTURE_APPOINTMENTS");
-      }
-      return repository.createScheduleVersion({ clinicId: context.clinic.id, doctorId, effectiveFrom, revision: latestRevision + 1, actorUserId: context.user.id, intervals });
+      const created = await repository.createScheduleVersion({ clinicId: context.clinic.id, doctorId, effectiveFrom, revision: latestRevision + 1, actorUserId: context.user.id, intervals });
+      await this.assertAppointmentsRemainAvailable(repository, context.clinic.id, doctorId, timezone, startsAt, endsBefore);
+      return created;
     });
   }
 
@@ -79,18 +78,19 @@ export class ScheduleService {
     const expectedCurrentRevision = this.nonNegativeInteger(input.expectedCurrentRevision, "expectedCurrentRevision");
     return this.repository.transaction(async (repository) => {
       await repository.lockDoctor(context.clinic.id, doctorId);
-      await this.doctor(context.clinic.id, doctorId, repository);
+      const doctor = await this.doctor(context.clinic.id, doctorId, repository);
       const timezone = await repository.findClinicTimezone(context.clinic.id);
       const latestRevision = await repository.findLatestRevision(context.clinic.id, doctorId);
       const version = await repository.findScheduleVersion(context.clinic.id, doctorId, versionId);
       if (!timezone) throw this.invalid("timezone");
       if (latestRevision !== expectedCurrentRevision) throw new AppError("Schedule revision is stale", 409, "SCHEDULE_VERSION_CONFLICT");
       if (!version || version.cancelledAt || version.effectiveFrom <= localDateAt(this.now(), timezone)) throw new AppError("Schedule version cannot be cancelled", 409, "SCHEDULE_VERSION_NOT_CANCELLABLE");
+      this.assertManageableBranches(context, doctor, doctor.workBranches.filter((branch) => branch.isActive).map((branch) => branch.id));
       const startsAt = zonedLocalDateTimeToUtc(`${version.effectiveFrom}T00:00`, timezone);
       const nextDate = await repository.findNextEffectiveDate(context.clinic.id, doctorId, version.effectiveFrom);
-      if ((await repository.listActiveAppointments(context.clinic.id, doctorId, startsAt, nextDate ? zonedLocalDateTimeToUtc(`${nextDate}T00:00`, timezone) : undefined)).length) throw new AppError("Schedule version has future appointments", 409, "SCHEDULE_HAS_FUTURE_APPOINTMENTS");
       const cancelled = await repository.cancelScheduleVersion({ clinicId: context.clinic.id, doctorId, versionId, actorUserId: context.user.id, cancelledAt: this.now() });
       if (!cancelled) throw new AppError("Schedule version cannot be cancelled", 409, "SCHEDULE_VERSION_NOT_CANCELLABLE");
+      await this.assertAppointmentsRemainAvailable(repository, context.clinic.id, doctorId, timezone, startsAt, nextDate ? zonedLocalDateTimeToUtc(`${nextDate}T00:00`, timezone) : undefined);
       return cancelled;
     });
   }
@@ -104,8 +104,9 @@ export class ScheduleService {
       this.activeDoctor(doctor); if (!timezone) throw this.invalid("timezone");
       const exception = await this.exceptionInput(context, doctor, timezone, input, undefined, repository);
       if (exception.endsAt <= this.now()) throw this.exceptionInvalid("endsLocal");
-      if (exception.exceptionType === "UNAVAILABLE" && await repository.countOverlappingAppointments(context.clinic.id, doctorId, exception.branchId, exception.startsAt, exception.endsAt)) throw new AppError("Schedule exception conflicts with future appointments", 409, "SCHEDULE_HAS_FUTURE_APPOINTMENTS");
-      return repository.createException({ clinicId: context.clinic.id, doctorId, actorUserId: context.user.id, exception });
+      const created = await repository.createException({ clinicId: context.clinic.id, doctorId, actorUserId: context.user.id, exception });
+      await this.assertAppointmentsRemainAvailable(repository, context.clinic.id, doctorId, timezone, exception.startsAt, exception.endsAt);
+      return created;
     });
   }
 
@@ -122,10 +123,17 @@ export class ScheduleService {
       if (existing.status !== "ACTIVE" || existing.startsAt <= this.now()) throw this.exceptionInvalid("exceptionId");
       const exception = await this.exceptionInput(context, doctor, timezone, input, existing, repository);
       if (exception.startsAt <= this.now()) throw this.exceptionInvalid("startsLocal");
-      if (exception.exceptionType === "UNAVAILABLE" && await repository.countOverlappingAppointments(context.clinic.id, doctorId, exception.branchId, exception.startsAt, exception.endsAt)) throw new AppError("Schedule exception conflicts with future appointments", 409, "SCHEDULE_HAS_FUTURE_APPOINTMENTS");
       const updated = await repository.updateException({ clinicId: context.clinic.id, doctorId, exceptionId, expectedVersion, actorUserId: context.user.id, exception });
       if (updated === "VERSION_CONFLICT") throw new AppError("Schedule exception revision is stale", 409, "SCHEDULE_EXCEPTION_VERSION_CONFLICT");
       if (!updated) throw new AppError("Schedule exception was not found", 404, "SCHEDULE_EXCEPTION_NOT_FOUND");
+      await this.assertAppointmentsRemainAvailable(
+        repository,
+        context.clinic.id,
+        doctorId,
+        timezone,
+        new Date(Math.min(existing.startsAt.getTime(), exception.startsAt.getTime())),
+        new Date(Math.max(existing.endsAt.getTime(), exception.endsAt.getTime())),
+      );
       return updated;
     });
   }
@@ -135,12 +143,15 @@ export class ScheduleService {
     const expectedVersion = this.positiveInteger(input.expectedVersion, "expectedVersion");
     return this.repository.transaction(async (repository) => {
       await repository.lockDoctor(context.clinic.id, doctorId);
+      const timezone = await repository.findClinicTimezone(context.clinic.id);
       const existing = await repository.findException(context.clinic.id, doctorId, exceptionId);
+      if (!timezone) throw this.exceptionInvalid("timezone");
       if (!existing) throw new AppError("Schedule exception was not found", 404, "SCHEDULE_EXCEPTION_NOT_FOUND");
       if (existing.status !== "ACTIVE" || existing.startsAt <= this.now()) throw this.exceptionInvalid("exceptionId");
       const cancelled = await repository.cancelException({ clinicId: context.clinic.id, doctorId, exceptionId, expectedVersion, actorUserId: context.user.id, cancelledAt: this.now() });
       if (cancelled === "VERSION_CONFLICT") throw new AppError("Schedule exception revision is stale", 409, "SCHEDULE_EXCEPTION_VERSION_CONFLICT");
       if (!cancelled) throw new AppError("Schedule exception was not found", 404, "SCHEDULE_EXCEPTION_NOT_FOUND");
+      await this.assertAppointmentsRemainAvailable(repository, context.clinic.id, doctorId, timezone, existing.startsAt, existing.endsAt);
       return cancelled;
     });
   }
@@ -196,6 +207,7 @@ export class ScheduleService {
     const branchId = "branchId" in input ? this.optionalUuid(input.branchId, "branchId") : existing?.branchId ?? null;
     if (exceptionType === "AVAILABLE_OVERRIDE" && !branchId) throw this.exceptionInvalid("branchId");
     if (branchId) this.assertManageableBranches(context, doctor, [branchId]);
+    else this.assertManageableBranches(context, doctor, doctor.workBranches.filter((branch) => branch.isActive).map((branch) => branch.id));
     let startsAt = existing?.startsAt; let endsAt = existing?.endsAt;
     try {
       if ("startsLocal" in input) startsAt = zonedLocalDateTimeToUtc(String(input.startsLocal), timezone);
@@ -220,14 +232,39 @@ export class ScheduleService {
   private assertViewScope(context: AuthContext, doctor: ScheduleDoctorContext) { if (context.permissions.includes("doctor_schedules.view")) return; if (context.permissions.includes("doctor_schedules.view_own") && doctor.userId === context.user.id) return; throw new AppError("You do not have permission to view this schedule", 403, "AUTH_FORBIDDEN"); }
   private requirePermission(context: AuthContext, permission: string) { if (!context.permissions.includes(permission)) throw new AppError("You do not have permission to perform this action", 403, "AUTH_FORBIDDEN"); }
   private visibleBranches(context: AuthContext, doctor: ScheduleDoctorContext) { if (context.permissions.includes("doctor_schedules.view_own") && doctor.userId === context.user.id && !context.permissions.includes("doctor_schedules.view")) return new Set(doctor.workBranches.map((branch) => branch.id)); return new Set(context.branches.map((branch) => branch.id)); }
-  private assertManageableBranches(context: AuthContext, doctor: ScheduleDoctorContext, ids: string[]) { const assigned = new Set(doctor.workBranches.filter((branch) => branch.isActive).map((branch) => branch.id)); const accessible = new Set(context.branches.map((branch) => branch.id)); for (const id of new Set(ids)) { if (!assigned.has(id) || !accessible.has(id)) throw new AppError("Doctor is not assigned to this active branch", 400, "DOCTOR_BRANCH_NOT_ASSIGNED"); } }
+  private assertManageableBranches(context: AuthContext, doctor: ScheduleDoctorContext, ids: string[]) { const assigned = new Set(doctor.workBranches.filter((branch) => branch.isActive).map((branch) => branch.id)); const accessible = new Set(context.branches.map((branch) => branch.id)); for (const id of new Set(ids)) { if (!assigned.has(id)) throw new AppError("Doctor is not assigned to this active branch", 400, "DOCTOR_BRANCH_NOT_ASSIGNED"); if (!accessible.has(id)) throw new AppError("Branch access is forbidden", 403, "AUTH_FORBIDDEN"); } }
   private intervals(value: unknown): NewWeeklyInterval[] { if (!Array.isArray(value) || value.length > 50) throw this.invalid("intervals"); return value.map((item) => { if (!item || typeof item !== "object" || Array.isArray(item)) throw this.invalid("intervals"); const row = item as Record<string, unknown>; const allowed = ["branchId", "weekdayIso", "startMinute", "endMinute"]; if (Object.keys(row).some((key) => !allowed.includes(key))) throw this.invalid("intervals"); const branchId = String(row.branchId ?? ""); this.uuid(branchId); const weekdayIso = this.integer(row.weekdayIso, "weekdayIso"); const startMinute = this.integer(row.startMinute, "startMinute"); const endMinute = this.integer(row.endMinute, "endMinute"); if (weekdayIso < 1 || weekdayIso > 7 || startMinute < 0 || endMinute > 1440 || startMinute >= endMinute) throw new AppError("Doctor hours must form a valid local-day interval", 400, "SCHEDULE_INTERVAL_INVALID"); return { branchId, weekdayIso, startMinute, endMinute }; }); }
   private assertNoOverlap(intervals: NewWeeklyInterval[]) { for (let day = 1; day <= 7; day += 1) { const rows = intervals.filter((item) => item.weekdayIso === day).sort((a, b) => a.startMinute - b.startMinute); for (let index = 1; index < rows.length; index += 1) if (rows[index].startMinute < rows[index - 1].endMinute) throw new AppError("Schedule intervals overlap", 409, "SCHEDULE_INTERVAL_OVERLAP"); } }
-  private appointmentFitsWeeklySchedule(appointment: { branchId: string; startsAt: Date; endsAt: Date }, intervals: NewWeeklyInterval[], timezone: string) {
-    const parts = (date: Date) => Object.fromEntries(new Intl.DateTimeFormat("en-GB", { timeZone: timezone, weekday: "short", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).formatToParts(date).map((part) => [part.type, part.value]));
-    const start = parts(appointment.startsAt); const end = parts(appointment.endsAt); const weekdays: Record<string, number> = { Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6, Sun: 7 };
-    const weekday = weekdays[start.weekday]; const startMinute = Number(start.hour) * 60 + Number(start.minute); const endMinute = Number(end.hour) * 60 + Number(end.minute);
-    return start.weekday === end.weekday && intervals.some((interval) => interval.branchId === appointment.branchId && interval.weekdayIso === weekday && interval.startMinute <= startMinute && interval.endMinute >= endMinute);
+  private async assertAppointmentsRemainAvailable(repository: ScheduleRepository, clinicId: string, doctorId: string, timezone: string, startsAt: Date, endsBefore?: Date) {
+    const appointments = await repository.listActiveAppointments(clinicId, doctorId, startsAt, endsBefore);
+    const affected: Array<{ branchId: string; startsAt: string; endsAt: string }> = [];
+    for (const appointment of appointments) {
+      const date = localDateAt(appointment.startsAt, timezone);
+      const window = await this.window(clinicId, date, repository);
+      const range = this.windowRange(date, timezone, window.startMinute, window.endMinute);
+      const [version, exceptions] = await Promise.all([
+        repository.findEffectiveSchedule(clinicId, doctorId, date),
+        repository.listActiveExceptions(clinicId, doctorId, range.end, range.start),
+      ]);
+      const intervals = this.calculator.calculate({
+        branchId: appointment.branchId,
+        localDate: date,
+        timezone,
+        bookingWindow: window,
+        weeklyIntervals: version?.intervals ?? [],
+        exceptions,
+      });
+      if (!intervals.some((interval) => interval.start <= appointment.startsAt && interval.end >= appointment.endsAt)) {
+        affected.push({ branchId: appointment.branchId, startsAt: appointment.startsAt.toISOString(), endsAt: appointment.endsAt.toISOString() });
+      }
+    }
+    if (affected.length) {
+      throw new AppError("Schedule change conflicts with future appointments", 409, "SCHEDULE_HAS_FUTURE_APPOINTMENTS", {
+        affectedCount: affected.length,
+        affectedIntervals: affected.slice(0, 10),
+        remainingCount: Math.max(0, affected.length - 10),
+      });
+    }
   }
   private date(value: unknown) { try { if (typeof value !== "string") throw new Error(); return assertLocalDate(value); } catch { throw this.invalid("date"); } }
   private integer(value: unknown, field: string) { if (typeof value !== "number" || !Number.isInteger(value)) throw this.invalid(field); return value; }

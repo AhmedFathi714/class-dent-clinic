@@ -588,6 +588,7 @@ exports.seed = async function seed(knex) {
   });
 
   await require('../fixtures/retire-legacy-doctor').retireLegacyDoctor(knex, clinic.id, userId.owner);
+  await require('../fixtures/retire-legacy-doctor').retireDepartedDoctor(knex, clinic.id, userId.owner);
 
   const initialServices = [
     "كشف",

@@ -36,6 +36,10 @@ export function isToothSpecificService(category?: string) {
   return TOOTH_SPECIFIC_SERVICE_CATEGORIES.has(category ?? '')
 }
 
+export function supportsVariableServiceQuantity(pricingUnit?: string | null) {
+  return pricingUnit === 'PER_UNIT'
+}
+
 export function conditionSupportsSurfaces(condition: DentalChartEvent['condition'] | '') {
   return condition !== '' && SURFACE_RELEVANT_CONDITIONS.has(condition)
 }

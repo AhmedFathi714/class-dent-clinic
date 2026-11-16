@@ -10,6 +10,7 @@ import { UnauthorizedPage } from '../../features/auth/pages/UnauthorizedPage'
 import { AppShell } from '../layout/AppShell'
 import { useAuth } from '../../features/auth/hooks/useAuth'
 import { defaultWorkspace } from '../../features/auth/model/workspaceRouting'
+import { AuthorizationTransitionRedirect } from '../../features/auth/guards/AuthorizationTransitionRedirect'
 
 const ReceptionAccountsPage=lazy(()=>import('../../features/reception/pages/ReceptionAccountsPage').then(module=>({default:module.ReceptionAccountsPage})))
 const ReceptionAppointmentsPage=lazy(()=>import('../../features/reception/pages/ReceptionAppointmentsPage').then(module=>({default:module.ReceptionAppointmentsPage})))
@@ -21,14 +22,12 @@ const DoctorVisitPage=lazy(()=>import('../../features/clinical/pages/DoctorVisit
 const OrthodonticCasePage=lazy(()=>import('../../features/clinical/pages/OrthodonticCasePage').then(module=>({default:module.OrthodonticCasePage})))
 const OwnerDashboardPage=lazy(()=>import('../../features/operations/pages/OwnerDashboardPage').then(module=>({default:module.OwnerDashboardPage})))
 const OwnerDoctorTodayPage=lazy(()=>import('../../features/operations/pages/OwnerDoctorTodayPage').then(module=>({default:module.OwnerDoctorTodayPage})))
-const WorkCenterPage=lazy(()=>import('../../features/operations/pages/WorkCenterPage').then(module=>({default:module.WorkCenterPage})))
 const CallCenterWorkspacePage=lazy(()=>import('../../features/call-center/pages/CallCenterWorkspacePage').then(module=>({default:module.CallCenterWorkspacePage})))
 const CallCenterSchedulePage=lazy(()=>import('../../features/call-center/pages/CallCenterSchedulePage').then(module=>({default:module.CallCenterSchedulePage})))
 const CallCenterAppointmentsPage=lazy(()=>import('../../features/call-center/pages/CallCenterAppointmentsPage').then(module=>({default:module.CallCenterAppointmentsPage})))
 const BookingWorkspacePage=lazy(()=>import('../../features/call-center/pages/BookingWorkspacePage').then(module=>({default:module.BookingWorkspacePage})))
 const WaitlistPage=lazy(()=>import('../../features/call-center/pages/WaitlistPage').then(module=>({default:module.WaitlistPage})))
 const CallCenterPatientsPage=lazy(()=>import('../../features/call-center/pages/CallCenterPatientsPage').then(module=>({default:module.CallCenterPatientsPage})))
-const CallCenterLeadsPage=lazy(()=>import('../../features/call-center/pages/CallCenterLeadsPage').then(module=>({default:module.CallCenterLeadsPage})))
 const DoctorSchedulePage=lazy(()=>import('../../features/clinical/pages/DoctorSchedulePage').then(module=>({default:module.DoctorSchedulePage})))
 const SuppliersPage=lazy(()=>import('../../features/suppliers/pages/SuppliersPage').then(module=>({default:module.SuppliersPage})))
 const ReportsPage=lazy(()=>import('../../features/reports/ReportsPage').then(module=>({default:module.ReportsPage})))
@@ -60,10 +59,10 @@ export function AppRouter() {
       <Route path="accept-invitation" element={<SetPasswordPage mode="invitation" />} />
       <Route path="patient-action/:token" element={<PatientActionPage />} />
       <Route path="patients/:patientId/print" element={<RequireAuth><PatientDocumentPrintPage /></RequireAuth>} />
-      <Route element={<RequireAuth><AppShell /></RequireAuth>}>
+      <Route element={<RequireAuth><AuthorizationTransitionRedirect><AppShell /></AuthorizationTransitionRedirect></RequireAuth>}>
         <Route index element={<DefaultWorkspaceRoute />} />
         <Route path="dashboard" element={<RequirePermission permissions={['reports.view']}><OwnerDashboardPage /></RequirePermission>} />
-        <Route path="operations/work-center" element={<RequirePermission permissions={['operations.work.view']}><WorkCenterPage /></RequirePermission>} />
+        <Route path="operations/work-center" element={<DefaultWorkspaceRoute />} />
         <Route path="doctors" element={<RequirePermission permissions={['doctors.view']}><DoctorsPage /></RequirePermission>} />
         <Route path="doctors/:doctorId" element={<RequirePermission permissions={['doctor_schedules.view', 'appointments.view']} requireAll><OwnerDoctorTodayPage /></RequirePermission>} />
         <Route path="doctors/:doctorId/today" element={<LegacyDoctorTodayRoute />} />
@@ -85,7 +84,6 @@ export function AppRouter() {
         <Route path="call-center/followups" element={<RequirePermission permissions={['followups.manage']}><CallCenterWorkspacePage view="followups" /></RequirePermission>} />
         <Route path="call-center/confirmations" element={<RequirePermission permissions={['appointments.communication.manage']}><Navigate to="/call-center?section=confirmations" replace /></RequirePermission>} />
         <Route path="call-center/patients" element={<RequirePermission permissions={['patients.view', 'patients.search']} requireAll><CallCenterPatientsPage /></RequirePermission>} />
-        <Route path="call-center/leads" element={<RequirePermission permissions={['leads.view']}><CallCenterLeadsPage /></RequirePermission>} />
         <Route path="call-center/booking" element={<RequirePermission permissions={['appointments.create']}><BookingWorkspacePage /></RequirePermission>} />
         <Route path="call-center/waitlist" element={<RequirePermission permissions={['waitlist.view']}><WaitlistPage /></RequirePermission>} />
         <Route path="call-center/schedule" element={<RequirePermission permissions={['doctor_schedules.view']}><CallCenterSchedulePage /></RequirePermission>} />

@@ -55,4 +55,26 @@ describe('financial recovery API', () => {
     ])
     expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith('/execute'))).toBe(false)
   })
+
+  it('drops only an explicitly missing locator while preserving other server recovery evidence', async () => {
+    const recoveryId = '4ecabfc3-6f42-45c6-9f4d-9bcd35a0cf62'
+    const openEnvelope = { id: '6f5c4261-9322-44dd-b57b-a26e48e2d5cc', status: 'OPEN' }
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ success: true, data: [openEnvelope] }), { status: 200, headers: { 'Content-Type': 'application/json' } }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ success: false, error: { code: 'FINANCIAL_RECOVERY_NOT_FOUND' } }), { status: 404, headers: { 'Content-Type': 'application/json' } }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(financialRecoveryApi.restore('token', [recoveryId])).resolves.toEqual([openEnvelope])
+  })
+
+  it('fails closed when a locator cannot be checked because the network is unavailable', async () => {
+    const recoveryId = '4ecabfc3-6f42-45c6-9f4d-9bcd35a0cf62'
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ success: true, data: [] }), { status: 200, headers: { 'Content-Type': 'application/json' } }))
+      .mockRejectedValueOnce(new TypeError('synthetic network outage'))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(financialRecoveryApi.restore('token', [recoveryId])).rejects.toThrow('synthetic network outage')
+    expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith('/execute'))).toBe(false)
+  })
 })

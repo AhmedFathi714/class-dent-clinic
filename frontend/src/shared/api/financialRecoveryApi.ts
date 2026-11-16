@@ -1,4 +1,4 @@
-export type FinancialRecoveryResourceType = 'PATIENT' | 'SUPPLIER'
+export type FinancialRecoveryResourceType = 'PATIENT' | 'SUPPLIER' | 'BRANCH'
 export type FinancialRecoveryStatus = 'OPEN' | 'COMPLETED' | 'DISCARDED'
 
 export interface FinancialRecoveryEnvelope {
@@ -50,7 +50,10 @@ export const financialRecoveryApi = {
   restore: async (token: string, locatorIds: string[]) => {
     const [open, located] = await Promise.all([
       request<FinancialRecoveryEnvelope[]>(token, ''),
-      Promise.all(locatorIds.map((id) => request<FinancialRecoveryEnvelope>(token, `/${encodeURIComponent(id)}`).catch(() => null))),
+      Promise.all(locatorIds.map((id) => request<FinancialRecoveryEnvelope>(token, `/${encodeURIComponent(id)}`).catch((error) => {
+        if (error instanceof FinancialRecoveryApiError && error.status === 404) return null
+        throw error
+      }))),
     ])
     return [...new Map([...open, ...located.filter((row): row is FinancialRecoveryEnvelope => Boolean(row))].map((row) => [row.id, row])).values()]
   },

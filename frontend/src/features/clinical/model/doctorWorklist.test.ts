@@ -19,8 +19,10 @@ describe('doctor worklist lifecycle grouping', () => {
     expect(isDoctorReadOnlyAppointment(appointment('READY_FOR_CHECKOUT'))).toBe(true)
   })
 
-  it('keeps completed and outcome appointments read-only', () => {
+  it('keeps clinically completed appointments read-only without mixing cancelled outcomes into Doctor completion', () => {
     expect(isDoctorReadOnlyAppointment(appointment('COMPLETED'))).toBe(true)
-    expect(isDoctorReadOnlyAppointment(appointment('NOT_STARTED', 'CANCELLED'))).toBe(true)
+    expect(isDoctorReadOnlyAppointment(appointment('NOT_STARTED', 'CANCELLED'))).toBe(false)
+    expect(isDoctorReadOnlyAppointment(appointment('NOT_STARTED', 'NO_SHOW'))).toBe(false)
+    expect(isDoctorReadOnlyAppointment(appointment('ARRIVED', 'LEFT_BEFORE_SEEN'))).toBe(false)
   })
 })

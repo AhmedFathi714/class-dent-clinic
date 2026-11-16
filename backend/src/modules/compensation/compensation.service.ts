@@ -5,20 +5,26 @@ import { localDateAt } from "../schedules/domain/clinic-time";
 import { MonthlyCompensationReadModel } from "./monthly-compensation.read-model";
 import { nextFinanceReference } from "../../shared/finance-reference";
 import { moneyToCents, normalizeMoney } from "../../shared/money";
+import { assertDeferredV1FeatureUnavailable } from "../../shared/features/v1-feature-gate";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const MONEY = /^(0|[1-9]\d{0,9})(\.\d{1,2})?$/;
 const ADJUSTMENT_TYPES = ["BONUS", "DEDUCTION", "ADVANCE", "ADVANCE_RECOVERY", "OVERTIME_ADJUSTMENT", "SALARY_PAYMENT", "MANUAL_ADJUSTMENT"] as const;
 
 export class CompensationService {
-  constructor(private readonly monthlyReadModel = new MonthlyCompensationReadModel()) {}
+  constructor(
+    private readonly monthlyReadModel = new MonthlyCompensationReadModel(),
+    private readonly assertAvailable: () => void = () => assertDeferredV1FeatureUnavailable("COMPENSATION"),
+  ) {}
 
   async monthly(context: AuthContext, monthValue: unknown) {
+    this.assertAvailable();
     this.require(context, "compensation.view");
     if (typeof monthValue !== "string" || !/^\d{4}-(0[1-9]|1[0-2])$/.test(monthValue)) throw this.bad("month");
     return this.monthlyReadModel.read(context.clinic.id, monthValue);
   }
   async list(context: AuthContext) {
+    this.assertAvailable();
     this.require(context, "compensation.view");
     const rows = await db("employees as employee")
       .leftJoin("employee_compensation as compensation", "compensation.employee_id", "employee.id")
@@ -42,6 +48,7 @@ export class CompensationService {
   }
 
   async create(context: AuthContext, input: Record<string, unknown>) {
+    this.assertAvailable();
     this.require(context, "compensation.manage");
     const employeeId = this.uuid(input.employeeId); const amount = this.money(input.amount); const effectiveFrom = this.date(input.effectiveFrom);
     const employee = await db("employees").where({ clinic_id: context.clinic.id, id: employeeId }).first();
@@ -67,6 +74,7 @@ export class CompensationService {
   }
 
   async createAdjustment(context: AuthContext, input: Record<string, unknown>) {
+    this.assertAvailable();
     this.require(context, "compensation.manage");
     const employeeId = this.uuid(input.employeeId); const amount = this.money(input.amount); const businessDate = this.date(input.businessDate); const reason = this.text(input.reason, 1000); const type = this.oneOf(input.type, ADJUSTMENT_TYPES);
     if (!(await db("employees").where({ clinic_id: context.clinic.id, id: employeeId }).first())) throw new AppError("Employee was not found", 404, "EMPLOYEE_NOT_FOUND");

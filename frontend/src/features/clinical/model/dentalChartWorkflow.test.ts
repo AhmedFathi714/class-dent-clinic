@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { appendIndependentClinicalService, canAutoSaveVisitDraft, clinicalSurfaces, conditionSupportsSurfaces, createContextualPerformedServiceDraft, EMPTY_FINDING_DRAFT, isToothSpecificService } from './dentalChartWorkflow'
+import { appendIndependentClinicalService, canAutoSaveVisitDraft, clinicalSurfaces, conditionSupportsSurfaces, createContextualPerformedServiceDraft, EMPTY_FINDING_DRAFT, isToothSpecificService, supportsVariableServiceQuantity } from './dentalChartWorkflow'
 
 describe('dental chart workflow rules', () => {
   it('does not assume a blank tooth is healthy', () => {
@@ -58,5 +58,12 @@ describe('dental chart workflow rules', () => {
       serviceLines: [{ serviceId: 'service-1', quantity: 1 }],
       treatmentPlanItems: [{ description: 'علاج محفوظ' }],
     })).toBe(true)
+  })
+
+  it('allows quantity editing only for catalog services explicitly priced per unit', () => {
+    expect(supportsVariableServiceQuantity('PER_UNIT')).toBe(true)
+    expect(supportsVariableServiceQuantity('PER_TOOTH')).toBe(false)
+    expect(supportsVariableServiceQuantity('PER_CASE')).toBe(false)
+    expect(supportsVariableServiceQuantity(undefined)).toBe(false)
   })
 })

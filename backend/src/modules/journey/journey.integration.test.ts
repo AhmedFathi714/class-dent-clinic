@@ -24,6 +24,8 @@ import { centsToMoney, moneyToCents } from "../../shared/money";
 import { SupplierService } from "../suppliers/application/supplier.service";
 import { KnexSupplierRepository } from "../suppliers/infrastructure/knex-supplier.repository";
 import app from "../../app";
+import { FinancialRecoveryRepository } from "../financial-recovery/financial-recovery.repository";
+import { FinancialRecoveryService } from "../financial-recovery/financial-recovery.service";
 
 const enabled = process.env.RUN_DB_INTEGRATION === "true";
 const { assertSafeTestDatabase } = require("../../../scripts/test-database-guard") as { assertSafeTestDatabase: () => string };
@@ -54,8 +56,21 @@ describe.skipIf(!enabled)("Patient Journey V1 PostgreSQL integration", () => {
       { clinic_id: clinicId, branch_id: branchId, specialization: "ORTHODONTICS", employee_id: callCenterEmployeeId, created_by: ownerId },
       { clinic_id: clinicId, branch_id: branchId, specialization: "PROSTHODONTICS_OTHER", employee_id: callCenterEmployeeId, created_by: ownerId },
     ]).onConflict(["clinic_id", "branch_id", "specialization"]).merge({ employee_id: callCenterEmployeeId });
-    const doctorUser = await db("users").where({ clinic_id: clinicId, username: "dr.safi" }).first(); doctorUserId = doctorUser.id;
-    doctorId = (await db("doctor_profiles").select("doctor_profiles.id").join("employees", "employees.id", "doctor_profiles.employee_id").where({ "employees.user_id": doctorUserId }).first()).id;
+    // This suite needs a stable Monday/Thursday Doctor fixture. It must not
+    // reuse a departed clinic identity merely because an old seed once did.
+    doctorUserId = randomUUID();
+    const fixtureEmployeeId = randomUUID();
+    doctorId = randomUUID();
+    const fixtureScheduleId = randomUUID();
+    await db("users").insert({ id: doctorUserId, clinic_id: clinicId, username: `journey.doctor.${doctorUserId.slice(0, 8)}`, email: `journey.doctor.${doctorUserId.slice(0, 8)}@example.invalid`, display_name: "Synthetic Journey Doctor", password_hash: "test-only", status: "ACTIVE" });
+    await db("employees").insert({ id: fixtureEmployeeId, clinic_id: clinicId, user_id: doctorUserId, full_name: "Synthetic Journey Doctor", employment_status: "ACTIVE" });
+    await db("employee_branches").insert({ clinic_id: clinicId, employee_id: fixtureEmployeeId, branch_id: branchId });
+    await db("user_branches").insert({ clinic_id: clinicId, user_id: doctorUserId, branch_id: branchId });
+    const fixtureDoctorRole = await db("roles").where({ clinic_id: clinicId, code: "DOCTOR" }).first();
+    await db("user_roles").insert({ clinic_id: clinicId, user_id: doctorUserId, role_id: fixtureDoctorRole.id });
+    await db("doctor_profiles").insert({ id: doctorId, clinic_id: clinicId, employee_id: fixtureEmployeeId, specialty: "SYNTHETIC_TEST_ONLY", status: "ACTIVE" });
+    await db("doctor_schedule_versions").insert({ id: fixtureScheduleId, clinic_id: clinicId, doctor_id: doctorId, effective_from: "2026-10-11", revision: 1, created_by: ownerId });
+    await db("doctor_weekly_intervals").insert([1, 4].map(weekday => ({ clinic_id: clinicId, schedule_version_id: fixtureScheduleId, branch_id: branchId, weekday_iso: weekday, start_minute: 960, end_minute: 1320 })));
     serviceId = (await db("services").insert({ clinic_id: clinicId, name: `Synthetic journey service ${randomUUID().slice(0,8)}`, category: "GENERAL", reference_price: "600.00", pricing_mode: "APPROVED_DEFAULT", pricing_unit: "PER_CASE", status: "ACTIVE" }).returning("id"))[0].id;
     expenseCategoryId = (await db("expense_categories").where({ clinic_id: clinicId, name: "مستلزمات طبية" }).first()).id;
     patientService = new PatientService(new KnexPatientRepository(db), new KnexPatientUnitOfWork(db), new PostgresPatientHistoryReader(db));
@@ -1469,10 +1484,12 @@ describe.skipIf(!enabled)("Patient Journey V1 PostgreSQL integration", () => {
     for (const line of completedLines) await clinicalBilling.activateClinicalService(ctx(receptionUserId, ["treatment_billing.activate", "patient_accounts.view"], ["RECEPTION"]), line.id, { branchId, idempotencyKey: `journey-clinical-${line.id}` });
     expect(await db("charges").where({ clinic_id: clinicId, visit_id: visit.id }).count<{ count: string }>("* as count").first()).toMatchObject({ count: "2" });
     expect(await db("follow_up_tasks").where({ clinic_id: clinicId, source_visit_id: visit.id }).count<{ count: string }>("* as count").first()).toMatchObject({ count: "1" });
-    const handoffs: any[] = await journey.receptionHandoffs(ctx(ownerId, ownerPermissions), { status: "PENDING" });
+    const handoffs: any[] = await journey.receptionHandoffs(ctx(ownerId, ownerPermissions, ["OWNER"]), { status: "PENDING" });
     const handoff = handoffs.find((item) => item.visit_id === visit.id);
-    expect(handoff).toMatchObject({ patient_id: patientId, amount_due: "0.00", follow_up_needed: true, status: "PENDING" });
-    expect(await journey.acknowledgeReceptionHandoff(ctx(ownerId, ownerPermissions), handoff.id)).toMatchObject({ status: "ACKNOWLEDGED" });
+    expect(handoff).toMatchObject({ patient_id: patientId, follow_up_needed: true, status: "PENDING" });
+    expect(handoff).not.toHaveProperty("amount_due");
+    expect(handoff).not.toHaveProperty("payment_notes");
+    expect(await journey.acknowledgeReceptionHandoff(ctx(ownerId, ownerPermissions, ["OWNER"]), handoff.id)).toMatchObject({ status: "ACKNOWLEDGED" });
     const receptionProjection: any = await journey.getVisit(ctx(ownerId, ["visits.view"]), appointment.id);
     expect(receptionProjection.diagnosis).toBeUndefined(); expect(receptionProjection.doctorNotes).toBeUndefined(); expect(receptionProjection.serviceLines).toHaveLength(2); expect(receptionProjection.serviceLines.every((line:any)=>line.actualCharge==="600.00")).toBe(true);
     const doctorProjection: any = await journey.getVisit(ctx(doctorUserId, doctorPermissions), appointment.id); expect(doctorProjection.diagnosis).toBe("Fixture diagnosis");
@@ -2072,6 +2089,182 @@ describe.skipIf(!enabled)("Patient Journey V1 PostgreSQL integration", () => {
     expect((await journey.checkout(ctx(ownerId, ownerPermissions), appointment.id, { expectedAppointmentVersion: current!.version, idempotencyKey: `checkout-${patientId}` }))?.id).toBe(appointment.id);
   });
 
+  it("blocks settled checkout while a completed standalone service still needs financial resolution", async () => {
+    const appointmentId = randomUUID();
+    const visitId = randomUUID();
+    const serviceLineId = randomUUID();
+    await db("appointments").insert({
+      id: appointmentId,
+      clinic_id: clinicId,
+      branch_id: branchId,
+      patient_id: patientId,
+      doctor_id: doctorId,
+      planned_start_at: "2026-10-12T19:00:00.000Z",
+      planned_end_at: "2026-10-12T19:30:00.000Z",
+      planned_duration_minutes: 30,
+      source: "RECEPTION",
+      purpose: "GENERAL_FOLLOW_UP",
+      journey_state: "READY_FOR_CHECKOUT",
+      idempotency_key: randomUUID(),
+      created_by: receptionUserId,
+    });
+    await db("visits").insert({
+      id: visitId,
+      clinic_id: clinicId,
+      branch_id: branchId,
+      patient_id: patientId,
+      appointment_id: appointmentId,
+      doctor_id: doctorId,
+      diagnosis: "Synthetic completed service awaiting finance",
+      outcome: "PERFORMED_SERVICES",
+      status: "COMPLETED",
+      started_at: "2026-10-12T19:00:00.000Z",
+      ended_at: "2026-10-12T19:20:00.000Z",
+    });
+    await db("visit_service_lines").insert({
+      id: serviceLineId,
+      clinic_id: clinicId,
+      visit_id: visitId,
+      service_id: serviceId,
+      service_name_snapshot: "Synthetic approved 4000 service",
+      reference_price: "4000.00",
+      actual_charge: null,
+      price_source: "MANUAL",
+      clinical_status: "COMPLETED",
+      quantity: 1,
+      tooth_numbers: [],
+      surfaces: [],
+    });
+
+    await expect(journey.checkout(
+      ctx(receptionUserId, ["checkout.complete"], ["RECEPTION"]),
+      appointmentId,
+      { expectedAppointmentVersion: 1, idempotencyKey: `unresolved-checkout-${appointmentId}` },
+    )).rejects.toMatchObject({ statusCode: 409, code: "CHECKOUT_UNRESOLVED_BILLING" });
+
+    expect(await db("appointments").where({ clinic_id: clinicId, id: appointmentId }).first())
+      .toMatchObject({ journey_state: "READY_FOR_CHECKOUT", checkout_idempotency_key: null });
+    expect(await db("review_invitation_jobs").where({ clinic_id: clinicId, appointment_id: appointmentId }))
+      .toHaveLength(0);
+  });
+
+  it("reconciles a paid 150 examination and one approved 4000 completed service without duplicate billing", async () => {
+    const walkthroughNow = new Date("2026-10-19T10:00:00.000Z");
+    const walkthroughJourney = new JourneyService(new KnexJourneyRepository(db), new ScheduleService(new KnexScheduleRepository(db)), () => walkthroughNow);
+    const walkthroughFinance = new FinanceService(new KnexFinanceRepository(db), () => walkthroughNow);
+    const patient = (await patientService.create(
+      ctx(receptionUserId, [...ownerPermissions, "patients.create"], ["RECEPTION"]),
+      { fullName: "Synthetic 4150 Walkthrough", phone: "01077004150" },
+    )).patient;
+    const [approvedService] = await db("services").insert({
+      clinic_id: clinicId,
+      name: "Synthetic Snap On approved 4000",
+      category: "GENERAL",
+      reference_price: "4000.00",
+      pricing_mode: "APPROVED_DEFAULT",
+      pricing_unit: "PER_CASE",
+      status: "ACTIVE",
+    }).returning("*");
+    await db("patient_medical_safety").insert({
+      clinic_id: clinicId,
+      patient_id: patient.id,
+      version: 1,
+      questionnaire: {},
+      updated_by: doctorUserId,
+      reviewed_by: doctorUserId,
+      reviewed_at: walkthroughNow,
+    });
+    const [booked] = await db("appointments").insert({
+      clinic_id: clinicId,
+      branch_id: branchId,
+      patient_id: patient.id,
+      doctor_id: doctorId,
+      planned_start_at: "2026-10-19T10:00:00.000Z",
+      planned_end_at: "2026-10-19T10:30:00.000Z",
+      planned_duration_minutes: 30,
+      source: "RECEPTION",
+      purpose: "DENTAL_EXAM",
+      journey_state: "NOT_STARTED",
+      idempotency_key: randomUUID(),
+      created_by: receptionUserId,
+    }).returning("*");
+    const reception = ctx(receptionUserId, [...ownerPermissions, "treatment_billing.activate"], ["RECEPTION"]);
+    await walkthroughJourney.openCashDay(reception, { branchId, date: "2026-10-19", openingCash: "0.00" });
+    let current: any = await walkthroughJourney.checkIn(reception, booked.id, {
+      expectedVersion: booked.version,
+      initialExamHistoryDecision: "NO_PRIOR_COMPLETED_EXAM",
+    });
+    await walkthroughFinance.postPayment(reception, {
+      patientId: patient.id,
+      branchId,
+      amount: "150.00",
+      method: "CARD",
+      idempotencyKey: `walkthrough-exam-${patient.id}`,
+    });
+    current = await walkthroughJourney.markWaiting(reception, booked.id, { expectedVersion: current.version });
+    let clinicalVisit: any = await walkthroughJourney.startVisit(
+      ctx(doctorUserId, doctorPermissions, ["DOCTOR"]),
+      booked.id,
+      { expectedVersion: current.version, healthHistoryChanged: false, medicalHistoryVersion: 1 },
+    );
+    const lineId = randomUUID();
+    clinicalVisit = await walkthroughJourney.saveVisit(ctx(doctorUserId, doctorPermissions, ["DOCTOR"]), clinicalVisit.id, {
+      expectedVersion: clinicalVisit.version,
+      reason: "Synthetic initial exam",
+      diagnosis: "Synthetic Snap On indication",
+      doctorNotes: null,
+      administrativeHandoffNote: "مراجعة الخدمة المكتملة ماليًا",
+      administrativeDiagnosisSummary: "خدمة مكتملة",
+      needsFollowUp: false,
+      outcome: "PERFORMED_SERVICES",
+      serviceLines: [{
+        clientLineId: lineId,
+        serviceId: approvedService.id,
+        clinicalStatus: "COMPLETED",
+        quantity: 1,
+        toothNumbers: [],
+        surfaces: [],
+        note: null,
+      }],
+    });
+    current = (await walkthroughJourney.listAppointments(reception, { date: "2026-10-19" })).items.find((item: any) => item.id === booked.id);
+    clinicalVisit = await walkthroughJourney.completeVisit(ctx(doctorUserId, doctorPermissions, ["DOCTOR"]), clinicalVisit.id, {
+      expectedVisitVersion: clinicalVisit.version,
+      expectedAppointmentVersion: current.version,
+    });
+    current = (await walkthroughJourney.listAppointments(reception, { date: "2026-10-19" })).items.find((item: any) => item.id === booked.id);
+    await expect(walkthroughJourney.checkout(reception, booked.id, {
+      expectedAppointmentVersion: current.version,
+      idempotencyKey: `walkthrough-early-checkout-${patient.id}`,
+    })).rejects.toMatchObject({ code: "CHECKOUT_UNRESOLVED_BILLING" });
+
+    const billing = new TreatmentBillingService(new TreatmentBillingRepository(db), () => now);
+    const [queued] = await billing.clinicalServices(reception, patient.id, branchId) as any[];
+    expect(queued).toMatchObject({ visitId: clinicalVisit.id, financialStatus: "PENDING", authorizedAmount: "4000.00" });
+    const activationKey = `walkthrough-activation-${patient.id}`;
+    await billing.activateClinicalService(reception, queued.id, { branchId, idempotencyKey: activationKey });
+    await billing.activateClinicalService(reception, queued.id, { branchId, idempotencyKey: activationKey });
+    expect(await db("charges").where({ clinic_id: clinicId, service_line_id: queued.id })).toHaveLength(1);
+    expect((await walkthroughFinance.patientAccount(reception, patient.id)).summary).toMatchObject({ charges: "4150.00", payments: "150.00", remaining: "4000.00" });
+
+    await walkthroughFinance.postPayment(reception, {
+      patientId: patient.id,
+      branchId,
+      visitId: clinicalVisit.id,
+      amount: "4000.00",
+      method: "CARD",
+      idempotencyKey: `walkthrough-treatment-payment-${patient.id}`,
+    });
+    expect((await walkthroughFinance.patientAccount(reception, patient.id)).summary).toMatchObject({ charges: "4150.00", payments: "4150.00", remaining: "0.00" });
+    const completed = await walkthroughJourney.checkout(reception, booked.id, {
+      expectedAppointmentVersion: current.version,
+      idempotencyKey: `walkthrough-final-checkout-${patient.id}`,
+    });
+    expect(completed?.journeyState).toBe("COMPLETED");
+    expect(await db("payments").where({ clinic_id: clinicId, patient_id: patient.id })).toHaveLength(2);
+    expect(await db("charges").where({ clinic_id: clinicId, patient_id: patient.id })).toHaveLength(2);
+  });
+
   it("enforces permissions and clinic-scopes Patient Journey reads", async () => {
     await expect(journey.listAppointments(ctx(ownerId, []), { date: "2026-10-12" })).rejects.toMatchObject({ statusCode: 403 });
     await expect(finance.postPayment(ctx(ownerId, []), { branchId, patientId, amount: "1.00", method: "CASH", idempotencyKey: `forbidden-${patientId}` })).rejects.toMatchObject({ statusCode: 403 });
@@ -2209,6 +2402,44 @@ describe.skipIf(!enabled)("Patient Journey V1 PostgreSQL integration", () => {
     const expense = await journey.postExpense(ctx(ownerId, ownerPermissions), expenseInput);
     expect((await journey.postExpense(ctx(ownerId, ownerPermissions), { ...expenseInput, amount: "300" })).id).toBe(expense.id);
     await expect(journey.postExpense(ctx(ownerId, ownerPermissions), { ...expenseInput, amount: "301.00" })).rejects.toMatchObject({ code: "IDEMPOTENCY_KEY_REUSE", statusCode: 409 });
+    const recovery = new FinancialRecoveryService(new FinancialRecoveryRepository(db), {
+      BRANCH: {
+        prepare: (actor, input) => journey.prepareRecoveryCommand(actor, input),
+        execute: (actor, input) => journey.executeRecoveryCommand(actor, input),
+        verify: (actor, input) => journey.verifyRecoveryCommand(actor, input),
+      },
+    }, () => new Date(now));
+    const recoveryId = randomUUID();
+    const recoveredExpenseCommand = { branchId, categoryId: expenseCategoryId, amount: "11.00", method: "CARD", description: "Lost response recovery fixture", idempotencyKey: recoveryId };
+    const recoveryRequest = { recoveryId, resourceType: "BRANCH", resourceId: branchId, operationType: "EXPENSE", command: recoveredExpenseCommand };
+    const [firstEnvelope, secondEnvelope] = await Promise.all([
+      recovery.create(ctx(ownerId, ownerPermissions, ["OWNER"]), recoveryRequest),
+      recovery.create(ctx(ownerId, ownerPermissions, ["OWNER"]), { ...recoveryRequest, recoveryId: randomUUID() }),
+    ]);
+    expect(secondEnvelope.id).toBe(firstEnvelope.id);
+    await expect(recovery.create(ctx(ownerId, ownerPermissions, ["OWNER"]), {
+      ...recoveryRequest,
+      recoveryId: randomUUID(),
+      command: { ...recoveredExpenseCommand, amount: "12.00" },
+    })).rejects.toMatchObject({ statusCode: 409, code: "FINANCIAL_RECOVERY_CONFLICT" });
+    await recovery.execute(ctx(ownerId, ownerPermissions, ["OWNER"]), firstEnvelope.id);
+    await expect(recovery.verify(ctx(ownerId, ownerPermissions, ["OWNER"]), firstEnvelope.id)).resolves.toMatchObject({ outcome: { status: "RECORDED" } });
+    const recoveredExpense = await db("expenses").where({ clinic_id: clinicId, idempotency_key: recoveryId }).first();
+    expect(recoveredExpense).toBeTruthy();
+    expect(await db("expenses").where({ clinic_id: clinicId, idempotency_key: recoveryId }).count({ count: "*" }).first()).toMatchObject({ count: "1" });
+    expect(await db("finance_idempotency_commands").where({ clinic_id: clinicId, operation_type: "EXPENSE", idempotency_key: recoveryId }).count({ count: "*" }).first()).toMatchObject({ count: "1" });
+    expect(await db("audit_logs").where({ clinic_id: clinicId, action: "EXPENSE_POSTED", entity_id: recoveredExpense.id }).count({ count: "*" }).first()).toMatchObject({ count: "1" });
+    const revokedRecoveryId = randomUUID();
+    const revokedEnvelope = await recovery.create(ctx(ownerId, ownerPermissions, ["OWNER"]), {
+      recoveryId: revokedRecoveryId,
+      resourceType: "BRANCH",
+      resourceId: branchId,
+      operationType: "CASH_MOVEMENT",
+      command: { branchId, amount: "13.00", direction: "IN", reason: "Revoked recovery fixture", idempotencyKey: revokedRecoveryId },
+    });
+    await expect(recovery.execute(ctx(ownerId, [], ["OWNER"]), revokedEnvelope.id)).rejects.toMatchObject({ statusCode: 403, code: "AUTH_FORBIDDEN" });
+    await expect(recovery.execute({ ...ctx(ownerId, ownerPermissions, ["OWNER"]), branches: [] }, revokedEnvelope.id)).rejects.toMatchObject({ statusCode: 403 });
+    expect(await db("cash_movements").where({ clinic_id: clinicId, idempotency_key: revokedRecoveryId }).count({ count: "*" }).first()).toMatchObject({ count: "0" });
     const cashMovementInput = { branchId, amount: "1000.00", direction: "IN", reason: "Opening support", idempotencyKey: `cash-in-${patientId}` };
     const cashMovement = await journey.postCashMovement(ctx(ownerId, ownerPermissions), cashMovementInput);
     expect((await journey.postCashMovement(ctx(ownerId, ownerPermissions), { ...cashMovementInput, amount: "1000" })).id).toBe(cashMovement.id);
@@ -2319,7 +2550,7 @@ describe.skipIf(!enabled)("Patient Journey V1 PostgreSQL integration", () => {
     );
     expect(summary).toMatchObject({
       payments: "950.00",
-      expenses: "310.00",
+      expenses: "321.00",
       openingCash: "100.00",
       paymentMethods: { CASH: "700.00" },
       cashPrepayments: "0.00",

@@ -1,11 +1,11 @@
 import type { CreateEmployeeInput, DoctorProfile, Employee, EmployeePage } from '../model/types'
 
 interface Envelope<T> { success: boolean; data: T }
-interface ErrorEnvelope { error?: { code?: string; message?: string } }
-export class TeamApiError extends Error { constructor(public status: number, public code: string, message: string) { super(message) } }
+interface ErrorEnvelope { error?: { code?: string; message?: string; details?: unknown } }
+export class TeamApiError extends Error { constructor(public status: number, public code: string, message: string, public details?: unknown) { super(message) } }
 async function request<T>(token: string, base: string, path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(`/api/${base}${path}`, { ...init, credentials: 'include', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}`, ...init?.headers } })
-  if (!response.ok) { const body = await response.json().catch(() => ({})) as ErrorEnvelope; throw new TeamApiError(response.status, body.error?.code ?? 'TEAM_REQUEST_FAILED', body.error?.message ?? 'تعذر إتمام الطلب') }
+  if (!response.ok) { const body = await response.json().catch(() => ({})) as ErrorEnvelope; throw new TeamApiError(response.status, body.error?.code ?? 'TEAM_REQUEST_FAILED', body.error?.message ?? 'تعذر إتمام الطلب', body.error?.details) }
   return ((await response.json()) as Envelope<T>).data
 }
 export const employeeApi = {

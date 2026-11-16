@@ -167,11 +167,36 @@ export class KnexJourneyRepository {
   async triggerAttendanceInstallment(input: { clinicId: string; patientId: string; appointmentId: string; actor: string; dueDate: string; now: Date }) {
     const existing = await this.connection("orthodontic_obligation_due_events").where({ clinic_id: input.clinicId, appointment_id: input.appointmentId }).first();
     if (existing) return existing;
-    const agreement = await this.connection("orthodontic_financial_agreements as agreement")
-      .select("agreement.id", "agreement.orthodontic_case_id", "version.id as version_id")
+    const appointment = await this.connection("appointments")
+      .select("id", "patient_id", "doctor_id", "branch_id", "purpose")
+      .where({ clinic_id: input.clinicId, id: input.appointmentId, patient_id: input.patientId, purpose: "ORTHODONTIC_FOLLOW_UP" })
+      .forUpdate()
+      .first();
+    if (!appointment) return null;
+    const agreements = await this.connection("orthodontic_financial_agreements as agreement")
+      .select("agreement.id", "agreement.orthodontic_case_id", "agreement.branch_id", "agreement.responsible_doctor_id", "version.id as version_id", "ortho_case.origin_branch_id", "ortho_case.responsible_doctor_id as case_doctor_id")
       .join("orthodontic_agreement_versions as version", function joinVersion(){this.on("version.agreement_id", "=", "agreement.id").andOn("version.version", "=", "agreement.current_version")})
-      .where({ "agreement.clinic_id": input.clinicId, "agreement.patient_id": input.patientId, "agreement.status": "ACTIVE", "version.status": "ACTIVE", "version.due_basis": "QUALIFYING_ATTENDANCE" }).forUpdate("agreement").first();
-    if (!agreement) return null;
+      .join("orthodontic_cases as ortho_case", function joinCase(){this.on("ortho_case.id", "=", "agreement.orthodontic_case_id").andOn("ortho_case.clinic_id", "=", "agreement.clinic_id")})
+      .where({ "agreement.clinic_id": input.clinicId, "agreement.patient_id": input.patientId, "agreement.status": "ACTIVE", "version.status": "ACTIVE", "version.due_basis": "QUALIFYING_ATTENDANCE", "ortho_case.status": "ACTIVE" })
+      .orderBy("agreement.id")
+      .forUpdate(["agreement", "ortho_case"]);
+    if (agreements.length !== 1) return null;
+    const agreement = agreements[0];
+    if (appointment.doctor_id !== agreement.case_doctor_id || appointment.doctor_id !== agreement.responsible_doctor_id || appointment.branch_id !== agreement.origin_branch_id || appointment.branch_id !== agreement.branch_id) return null;
+    const linkedContinuation = await this.connection("follow_up_tasks")
+      .select("id")
+      .where({
+        clinic_id: input.clinicId,
+        patient_id: input.patientId,
+        linked_appointment_id: input.appointmentId,
+        orthodontic_case_id: agreement.orthodontic_case_id,
+        branch_id: appointment.branch_id,
+        preferred_doctor_id: appointment.doctor_id,
+        booking_purpose: "ORTHODONTIC_FOLLOW_UP",
+        status: "COMPLETED",
+      })
+      .first();
+    if (!linkedContinuation) return null;
     const priorFinalizedFollowUp = await this.connection("orthodontic_follow_up_notes")
       .where({ clinic_id: input.clinicId, case_id: agreement.orthodontic_case_id, status: "FINALIZED" })
       .first("id");
@@ -377,30 +402,32 @@ export class KnexJourneyRepository {
       .join("employees", function joinEmployee() { this.on("employees.id", "=", "doctor_profiles.employee_id").andOn("employees.clinic_id", "=", "doctor_profiles.clinic_id"); })
       .where({ "appointments.clinic_id": clinicId, "appointments.id": appointmentId }).first();
   }
-  async orthodonticFilesToday(clinicId: string, doctorId: string, start: Date, end: Date) {
+  async orthodonticFilesToday(clinicId: string, doctorId: string, branchIds: string[], start: Date, end: Date) {
     return this.connection("appointments")
       .select("appointments.id as appointment_id", "appointments.patient_id", "patients.full_name as patient_name", "patients.file_number", "appointments.planned_start_at", "appointments.purpose", "appointments.journey_state", "appointments.outcome", "appointments.version", "orthodontic_cases.id as case_id", "orthodontic_cases.responsible_doctor_id")
       .select(this.connection.raw("(SELECT finalized_at FROM orthodontic_follow_up_notes notes WHERE notes.clinic_id = appointments.clinic_id AND notes.case_id = orthodontic_cases.id AND notes.status = 'FINALIZED' ORDER BY notes.finalized_at DESC LIMIT 1) AS last_follow_up_at"))
       .join("patients", function joinPatient() { this.on("patients.id", "=", "appointments.patient_id").andOn("patients.clinic_id", "=", "appointments.clinic_id"); })
       .leftJoin("orthodontic_cases", function joinCase() { this.on("orthodontic_cases.patient_id", "=", "appointments.patient_id").andOn("orthodontic_cases.clinic_id", "=", "appointments.clinic_id").andOnVal("orthodontic_cases.status", "=", "ACTIVE"); })
       .where({ "appointments.clinic_id": clinicId, "appointments.doctor_id": doctorId })
+      .whereIn("appointments.branch_id", branchIds)
       .whereIn("appointments.purpose", ["DENTAL_EXAM", "ORTHODONTIC_EXAM", "ORTHODONTIC_FOLLOW_UP"])
       .andWhere((query) => query.whereNot("appointments.purpose", "DENTAL_EXAM").orWhereNotNull("orthodontic_cases.id"))
       .andWhere((query) => query.whereNull("orthodontic_cases.id").orWhere("orthodontic_cases.responsible_doctor_id", doctorId))
       .andWhere("appointments.planned_start_at", ">=", start).andWhere("appointments.planned_start_at", "<", end)
       .orderBy("appointments.planned_start_at");
   }
-  async orthodonticCasesForDoctor(clinicId: string, doctorId: string, filters: { search?: string; status?: string; stage?: string }) {
+  async orthodonticCasesForDoctor(clinicId: string, doctorId: string, branchIds: string[], filters: { search?: string; status?: string; stage?: string }) {
     const query = this.connection("orthodontic_cases as cases")
       .select("cases.id as case_id", "cases.patient_id", "patients.full_name as patient_name", "patients.file_number", "cases.clinical_stage", "cases.status", "cases.actual_start_date")
-      .select(this.connection.raw("(SELECT appointment.id FROM appointments appointment WHERE appointment.clinic_id=cases.clinic_id AND appointment.patient_id=cases.patient_id AND appointment.doctor_id=cases.responsible_doctor_id AND appointment.purpose IN ('DENTAL_EXAM','ORTHODONTIC_EXAM','ORTHODONTIC_FOLLOW_UP') ORDER BY CASE WHEN appointment.purpose='ORTHODONTIC_FOLLOW_UP' THEN 0 ELSE 1 END, appointment.planned_start_at DESC, appointment.id DESC LIMIT 1) AS appointment_id"))
-      .select(this.connection.raw("(SELECT appointment.planned_start_at FROM appointments appointment WHERE appointment.clinic_id=cases.clinic_id AND appointment.patient_id=cases.patient_id AND appointment.doctor_id=cases.responsible_doctor_id AND appointment.purpose='ORTHODONTIC_FOLLOW_UP' AND appointment.outcome IS NULL AND appointment.planned_start_at >= now() ORDER BY appointment.planned_start_at, appointment.id LIMIT 1) AS next_appointment_at"))
+      .select(this.connection.raw("(SELECT appointment.id FROM appointments appointment WHERE appointment.clinic_id=cases.clinic_id AND appointment.patient_id=cases.patient_id AND appointment.doctor_id=cases.responsible_doctor_id AND appointment.branch_id = ANY(?::uuid[]) AND appointment.purpose IN ('DENTAL_EXAM','ORTHODONTIC_EXAM','ORTHODONTIC_FOLLOW_UP') ORDER BY CASE WHEN appointment.purpose='ORTHODONTIC_FOLLOW_UP' THEN 0 ELSE 1 END, appointment.planned_start_at DESC, appointment.id DESC LIMIT 1) AS appointment_id", [branchIds]))
+      .select(this.connection.raw("(SELECT appointment.planned_start_at FROM appointments appointment WHERE appointment.clinic_id=cases.clinic_id AND appointment.patient_id=cases.patient_id AND appointment.doctor_id=cases.responsible_doctor_id AND appointment.branch_id = ANY(?::uuid[]) AND appointment.purpose='ORTHODONTIC_FOLLOW_UP' AND appointment.outcome IS NULL AND appointment.planned_start_at >= now() ORDER BY appointment.planned_start_at, appointment.id LIMIT 1) AS next_appointment_at", [branchIds]))
       .select(this.connection.raw("(SELECT note.finalized_at FROM orthodontic_follow_up_notes note WHERE note.clinic_id=cases.clinic_id AND note.case_id=cases.id AND note.status='FINALIZED' ORDER BY note.finalized_at DESC, note.id DESC LIMIT 1) AS last_follow_up_at"))
       .select(this.connection.raw("(SELECT count(*)::integer FROM orthodontic_diagnostic_requests request WHERE request.clinic_id=cases.clinic_id AND request.case_id=cases.id AND request.status='REQUESTED') AS pending_diagnostic_count"))
       .select(this.connection.raw("(SELECT count(*)::integer FROM orthodontic_diagnostic_requests request WHERE request.clinic_id=cases.clinic_id AND request.case_id=cases.id AND request.status='RESULT_ATTACHED') AS waiting_review_count"))
       .select(this.connection.raw("exists (SELECT 1 FROM orthodontic_case_proposals proposal WHERE proposal.clinic_id=cases.clinic_id AND proposal.case_id=cases.id AND proposal.status='CURRENT') AS has_current_proposal"))
       .join("patients", function joinPatient(){this.on("patients.id","=","cases.patient_id").andOn("patients.clinic_id","=","cases.clinic_id")})
       .where({ "cases.clinic_id": clinicId, "cases.responsible_doctor_id": doctorId })
+      .whereIn("cases.origin_branch_id", branchIds)
       .modify((builder)=>{if(filters.status)builder.where("cases.status",filters.status);if(filters.stage)builder.whereILike("cases.clinical_stage",`%${filters.stage}%`);if(filters.search)builder.where((nested)=>nested.whereILike("patients.full_name",`%${filters.search}%`).orWhereILike("patients.file_number",`%${filters.search}%`))})
       .orderByRaw("CASE WHEN cases.status='ACTIVE' THEN 0 ELSE 1 END")
       .orderBy("patients.full_name").orderBy("cases.id").limit(100);
@@ -667,6 +694,66 @@ export class KnexJourneyRepository {
       .first("employees.id"));
   }
 
+  async lockAppointmentMutationAuthorization(
+    clinicId: string,
+    userId: string,
+    branchId: string,
+    permissionCode: string,
+  ) {
+    const authorized = await this.connection("users as appointment_authorized_user")
+      .join("clinics as appointment_authorized_clinic", function joinClinic() {
+        this.on("appointment_authorized_clinic.id", "=", "appointment_authorized_user.clinic_id")
+          .andOnVal("appointment_authorized_clinic.is_active", "=", true);
+      })
+      .join("branches as appointment_authorized_branch", function joinBranch() {
+        this.on("appointment_authorized_branch.clinic_id", "=", "appointment_authorized_user.clinic_id")
+          .andOnVal("appointment_authorized_branch.id", "=", branchId)
+          .andOnVal("appointment_authorized_branch.is_active", "=", true);
+      })
+      .join("user_branches as appointment_authorized_user_branch", function joinUserBranch() {
+        this.on("appointment_authorized_user_branch.user_id", "=", "appointment_authorized_user.id")
+          .andOn("appointment_authorized_user_branch.clinic_id", "=", "appointment_authorized_user.clinic_id")
+          .andOn("appointment_authorized_user_branch.branch_id", "=", "appointment_authorized_branch.id");
+      })
+      .join("user_roles as appointment_authorized_user_role", function joinUserRole() {
+        this.on("appointment_authorized_user_role.user_id", "=", "appointment_authorized_user.id")
+          .andOn("appointment_authorized_user_role.clinic_id", "=", "appointment_authorized_user.clinic_id");
+      })
+      .join("roles as appointment_authorized_role", function joinRole() {
+        this.on("appointment_authorized_role.id", "=", "appointment_authorized_user_role.role_id")
+          .andOn("appointment_authorized_role.clinic_id", "=", "appointment_authorized_user_role.clinic_id")
+          .andOnVal("appointment_authorized_role.is_active", "=", true);
+      })
+      .join("role_permissions as appointment_authorized_role_permission", function joinRolePermission() {
+        this.on("appointment_authorized_role_permission.role_id", "=", "appointment_authorized_role.id")
+          .andOn("appointment_authorized_role_permission.clinic_id", "=", "appointment_authorized_role.clinic_id");
+      })
+      .join("permissions as appointment_authorized_permission", function joinPermission() {
+        this.on("appointment_authorized_permission.id", "=", "appointment_authorized_role_permission.permission_id")
+          .andOnVal("appointment_authorized_permission.is_active", "=", true);
+      })
+      .where({
+        "appointment_authorized_user.id": userId,
+        "appointment_authorized_user.clinic_id": clinicId,
+        "appointment_authorized_user.status": "ACTIVE",
+        "appointment_authorized_permission.code": permissionCode,
+      })
+      .select("appointment_authorized_user.id")
+      .comment("live_appointment_mutation_authorization")
+      .forShare(
+        "appointment_authorized_user",
+        "appointment_authorized_clinic",
+        "appointment_authorized_branch",
+        "appointment_authorized_user_branch",
+        "appointment_authorized_user_role",
+        "appointment_authorized_role",
+        "appointment_authorized_role_permission",
+        "appointment_authorized_permission",
+      )
+      .first();
+    return Boolean(authorized);
+  }
+
   async appointmentByIdempotency(clinicId: string, key: string) {
     const row = await this.appointmentBase()
       .where({ "appointments.clinic_id": clinicId, "appointments.idempotency_key": key })
@@ -721,6 +808,33 @@ export class KnexJourneyRepository {
   }
 
   async visitByAppointment(clinicId: string, appointmentId: string) { const row = await this.visitBase().where({ "visits.clinic_id": clinicId, "visits.appointment_id": appointmentId }).first(); return row ? this.hydrateVisit(row) : null; }
+
+  unresolvedCompletedServiceLines(clinicId: string, visitId: string) {
+    return this.connection("visit_service_lines as line")
+      .select("line.id", "line.service_name_snapshot", "service.pricing_mode")
+      .join("services as service", function joinService() {
+        this.on("service.id", "=", "line.service_id")
+          .andOn("service.clinic_id", "=", "line.clinic_id");
+      })
+      .leftJoin("charges as charge", function joinCharge() {
+        this.on("charge.service_line_id", "=", "line.id")
+          .andOn("charge.clinic_id", "=", "line.clinic_id")
+          .andOnVal("charge.status", "=", "ACTIVE");
+      })
+      .leftJoin("orthodontic_agreement_covered_services as coverage", function joinCoverage() {
+        this.on("coverage.visit_service_line_id", "=", "line.id")
+          .andOn("coverage.clinic_id", "=", "line.clinic_id");
+      })
+      .where({
+        "line.clinic_id": clinicId,
+        "line.visit_id": visitId,
+        "line.clinical_status": "COMPLETED",
+      })
+      .whereNull("line.treatment_plan_item_id")
+      .whereNull("charge.id")
+      .whereNull("coverage.id")
+      .forUpdate("line");
+  }
   async visitById(clinicId: string, id: string) { const row = await this.visitBase().where({ "visits.clinic_id": clinicId, "visits.id": id }).first(); return row ? this.hydrateVisit(row) : null; }
   async addVisitAddendum(clinicId: string, visitId: string, doctorId: string, actor: string, clarification: string, reason: string) {
     const visit = await this.connection("visits").where({ clinic_id: clinicId, id: visitId, doctor_id: doctorId, status: "COMPLETED" }).first();
@@ -1028,16 +1142,84 @@ export class KnexJourneyRepository {
     return this.visitById(clinicId, visitId);
   }
 
-  async receptionHandoffs(clinicId: string, branchIds: string[], status: "PENDING" | "ACKNOWLEDGED") {
-    if (branchIds.length === 0) return [];
+  async receptionHandoffs(clinicId: string, userId: string, status: "PENDING" | "ACKNOWLEDGED") {
+    const authorized = this.connection("users as handoff_authorized_user")
+      .select(this.connection.raw("1"))
+      .join("user_branches as handoff_authorized_user_branch", function joinUserBranch() {
+        this.on("handoff_authorized_user_branch.user_id", "=", "handoff_authorized_user.id")
+          .andOn("handoff_authorized_user_branch.clinic_id", "=", "handoff_authorized_user.clinic_id");
+      })
+      .join("branches as handoff_authorized_branch", function joinBranch() {
+        this.on("handoff_authorized_branch.id", "=", "handoff_authorized_user_branch.branch_id")
+          .andOn("handoff_authorized_branch.clinic_id", "=", "handoff_authorized_user.clinic_id")
+          .andOnVal("handoff_authorized_branch.is_active", "=", true);
+      })
+      .join("user_roles as handoff_authorized_user_role", function joinUserRole() {
+        this.on("handoff_authorized_user_role.user_id", "=", "handoff_authorized_user.id")
+          .andOn("handoff_authorized_user_role.clinic_id", "=", "handoff_authorized_user.clinic_id");
+      })
+      .join("roles as handoff_authorized_role", function joinRole() {
+        this.on("handoff_authorized_role.id", "=", "handoff_authorized_user_role.role_id")
+          .andOn("handoff_authorized_role.clinic_id", "=", "handoff_authorized_user.clinic_id")
+          .andOnVal("handoff_authorized_role.is_active", "=", true);
+      })
+      .join("role_permissions as handoff_authorized_role_permission", function joinRolePermission() {
+        this.on("handoff_authorized_role_permission.role_id", "=", "handoff_authorized_role.id")
+          .andOn("handoff_authorized_role_permission.clinic_id", "=", "handoff_authorized_user.clinic_id");
+      })
+      .join("permissions as handoff_authorized_permission", function joinPermission() {
+        this.on("handoff_authorized_permission.id", "=", "handoff_authorized_role_permission.permission_id")
+          .andOnVal("handoff_authorized_permission.is_active", "=", true);
+      })
+      .where({
+        "handoff_authorized_user.id": userId,
+        "handoff_authorized_user.clinic_id": clinicId,
+        "handoff_authorized_user.status": "ACTIVE",
+        "handoff_authorized_permission.code": "checkout.complete",
+      })
+      .whereIn("handoff_authorized_role.code", ["RECEPTION", "OWNER"])
+      .whereRaw("handoff_authorized_user_branch.branch_id = handoff.branch_id");
     return this.connection("reception_handoffs as handoff")
-      .select("handoff.*", "patients.full_name as patient_name", "patients.file_number", "employees.full_name as doctor_name")
+      .select(
+        "handoff.id",
+        "handoff.branch_id",
+        "handoff.visit_id",
+        "handoff.appointment_id",
+        "handoff.patient_id",
+        "handoff.doctor_id",
+        "handoff.follow_up_needed",
+        "handoff.follow_up_date",
+        "handoff.preferred_doctor_id",
+        "handoff.call_center_follow_up_needed",
+        "handoff.status",
+        "handoff.created_at",
+        "patients.full_name as patient_name",
+        "patients.file_number",
+        "employees.full_name as doctor_name",
+      )
       .join("patients", function joinPatient() { this.on("patients.id", "=", "handoff.patient_id").andOn("patients.clinic_id", "=", "handoff.clinic_id"); })
       .join("doctor_profiles", function joinDoctor() { this.on("doctor_profiles.id", "=", "handoff.doctor_id").andOn("doctor_profiles.clinic_id", "=", "handoff.clinic_id"); })
       .join("employees", function joinEmployee() { this.on("employees.id", "=", "doctor_profiles.employee_id").andOn("employees.clinic_id", "=", "handoff.clinic_id"); })
       .where({ "handoff.clinic_id": clinicId, "handoff.status": status })
-      .whereIn("handoff.branch_id", branchIds)
+      .whereExists(authorized)
       .orderBy("handoff.created_at", "desc");
+  }
+
+  lockAuthorizedReceptionHandoffMutation(
+    clinicId: string,
+    id: string,
+    userId: string,
+  ) {
+    return this.lockAuthorizedBranchMutation(
+      "reception_handoffs",
+      "authorized_handoff",
+      clinicId,
+      id,
+      userId,
+      ["checkout.complete"],
+      { status: "PENDING" },
+      ["RECEPTION", "OWNER"],
+    );
   }
 
   async acknowledgeReceptionHandoff(clinicId: string, id: string, actor: string, now: Date) {
@@ -1210,6 +1392,21 @@ export class KnexJourneyRepository {
     return query.orderBy([{ column: "follow_up_tasks.due_date", order: "asc" }, { column: "follow_up_tasks.created_at", order: "asc" }]);
   }
   async lockFollowUp(clinicId: string, id: string) { return this.connection("follow_up_tasks").where({ clinic_id: clinicId, id }).forUpdate().first(); }
+  lockAuthorizedFollowUpAssignment(
+    clinicId: string,
+    id: string,
+    userId: string,
+    permissionCode: string,
+  ) {
+    return this.lockAuthorizedBranchMutation(
+      "follow_up_tasks",
+      "authorized_follow_up",
+      clinicId,
+      id,
+      userId,
+      [permissionCode],
+    );
+  }
   async slotException(clinicId: string, id: string, lock = false) {
     const query = this.connection("treatment_slot_exceptions").where({ clinic_id: clinicId, id });
     if (lock) query.forUpdate();
@@ -1369,9 +1566,9 @@ export class KnexJourneyRepository {
     await this.audit(input.clinicId, input.actor, input.action, input.table.slice(0, -1).toUpperCase(), input.id, { amount: money(row.amount), branchId: row.branch_id });
     return row;
   }
-  async financeList(clinicId: string, table: "payments" | "expenses" | "cash_movements", start: Date, end: Date, branchId?: string, search?: string) {
+  async financeList(clinicId: string, table: "payments" | "expenses" | "cash_movements", start: Date, end: Date, branchIds: string[], search?: string) {
     const query = this.connection(table).select(`${table}.*`, "users.display_name as actor_name").join("users", "users.id", `${table}.created_by`).where(`${table}.clinic_id`, clinicId).andWhere("occurred_at", ">=", start).andWhere("occurred_at", "<", end);
-    if (branchId) query.andWhere(`${table}.branch_id`, branchId);
+    query.whereIn(`${table}.branch_id`, branchIds);
     if (table === "payments") {
       query.select("patients.full_name as patient_name", "patients.file_number")
         .select(this.connection.raw(`COALESCE((
@@ -1605,6 +1802,81 @@ export class KnexJourneyRepository {
     return query
       .select("shared_authorized_branch.id")
       .forShare(...sharedLockTables)
+      .first();
+  }
+
+  private lockAuthorizedBranchMutation(
+    table: string,
+    targetAlias: string,
+    clinicId: string,
+    id: string,
+    userId: string,
+    permissionCodes: string[],
+    extraWhere: Row = {},
+    allowedRoleCodes?: string[],
+  ) {
+    const branchAlias = `${targetAlias}_branch`;
+    const userAlias = `${targetAlias}_user`;
+    const userBranchAlias = `${targetAlias}_user_branch`;
+    const userRoleAlias = `${targetAlias}_user_role`;
+    const roleAlias = `${targetAlias}_role`;
+    const rolePermissionAlias = `${targetAlias}_role_permission`;
+    const permissionAlias = `${targetAlias}_permission`;
+    return this.connection(`${table} as ${targetAlias}`)
+      .join(`branches as ${branchAlias}`, function joinBranch() {
+        this.on(`${branchAlias}.id`, "=", `${targetAlias}.branch_id`)
+          .andOn(`${branchAlias}.clinic_id`, "=", `${targetAlias}.clinic_id`)
+          .andOnVal(`${branchAlias}.is_active`, "=", true);
+      })
+      .join(`users as ${userAlias}`, function joinUser() {
+        this.on(`${userAlias}.clinic_id`, "=", `${targetAlias}.clinic_id`)
+          .andOnVal(`${userAlias}.id`, "=", userId)
+          .andOnVal(`${userAlias}.status`, "=", "ACTIVE");
+      })
+      .join(`user_branches as ${userBranchAlias}`, function joinUserBranch() {
+        this.on(`${userBranchAlias}.user_id`, "=", `${userAlias}.id`)
+          .andOn(`${userBranchAlias}.clinic_id`, "=", `${targetAlias}.clinic_id`)
+          .andOn(`${userBranchAlias}.branch_id`, "=", `${targetAlias}.branch_id`);
+      })
+      .join(`user_roles as ${userRoleAlias}`, function joinUserRole() {
+        this.on(`${userRoleAlias}.user_id`, "=", `${userAlias}.id`)
+          .andOn(`${userRoleAlias}.clinic_id`, "=", `${targetAlias}.clinic_id`);
+      })
+      .join(`roles as ${roleAlias}`, function joinRole() {
+        this.on(`${roleAlias}.id`, "=", `${userRoleAlias}.role_id`)
+          .andOn(`${roleAlias}.clinic_id`, "=", `${targetAlias}.clinic_id`)
+          .andOnVal(`${roleAlias}.is_active`, "=", true);
+      })
+      .join(`role_permissions as ${rolePermissionAlias}`, function joinRolePermission() {
+        this.on(`${rolePermissionAlias}.role_id`, "=", `${roleAlias}.id`)
+          .andOn(`${rolePermissionAlias}.clinic_id`, "=", `${targetAlias}.clinic_id`);
+      })
+      .join(`permissions as ${permissionAlias}`, function joinPermission() {
+        this.on(`${permissionAlias}.id`, "=", `${rolePermissionAlias}.permission_id`)
+          .andOnVal(`${permissionAlias}.is_active`, "=", true);
+      })
+      .where({
+        [`${targetAlias}.clinic_id`]: clinicId,
+        [`${targetAlias}.id`]: id,
+        ...Object.fromEntries(Object.entries(extraWhere).map(([key, value]) => [`${targetAlias}.${key}`, value])),
+      })
+      .whereIn(`${permissionAlias}.code`, permissionCodes)
+      .modify((query) => {
+        if (allowedRoleCodes?.length)
+          query.whereIn(`${roleAlias}.code`, allowedRoleCodes);
+      })
+      .select(`${targetAlias}.*`)
+      .comment("live_branch_mutation_authorization")
+      .forUpdate([
+        targetAlias,
+        branchAlias,
+        userAlias,
+        userBranchAlias,
+        userRoleAlias,
+        roleAlias,
+        rolePermissionAlias,
+        permissionAlias,
+      ])
       .first();
   }
 

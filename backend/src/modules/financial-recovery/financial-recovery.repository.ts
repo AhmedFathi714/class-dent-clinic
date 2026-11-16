@@ -9,7 +9,7 @@ export interface NewFinancialRecoveryEnvelope {
   clinicId: string
   userId: string
   branchId: string
-  resourceType: 'PATIENT' | 'SUPPLIER'
+  resourceType: 'PATIENT' | 'SUPPLIER' | 'BRANCH'
   resourceId: string
   operationType: string
   scopeKey: string

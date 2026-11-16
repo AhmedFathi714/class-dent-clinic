@@ -5,7 +5,7 @@ import type {
   RefreshSessionRecord,
   SessionClientInfo,
 } from "../auth.types";
-import type { EmailSender } from "../contracts/email-sender";
+import { safeEmailDeliveryFailure, type EmailSender } from "../contracts/email-sender";
 import type { AuthRepository } from "../contracts/auth.repository";
 import type { OneTimeTokenService } from "../contracts/one-time-token-service";
 import type { PasswordHasher } from "../contracts/password-hasher";
@@ -106,7 +106,19 @@ export class AuthService {
         name: user.name,
         token: token.value,
       });
-    } catch {
+    } catch (error) {
+      const failure = safeEmailDeliveryFailure(error);
+      await this.audit.record({
+        clinicId: user.clinicId,
+        actorUserId: null,
+        targetUserId: user.id,
+        action: "PASSWORD_RESET_DELIVERY_FAILED",
+        metadata: {
+          deliveryPurpose: "PASSWORD_RESET",
+          deliveryAttempt: "SELF_SERVICE",
+          ...failure,
+        },
+      });
       // The public response stays identical so delivery failures cannot become an account-enumeration signal.
     }
   }

@@ -6,6 +6,7 @@ const baselineCapture=process.env.BASELINE_CAPTURE==='true'
 const evidenceDirectory=path.resolve('../.uat-evidence/batch2',baselineCapture?'before':'current')
 const fulfill=(route:Route,data:unknown)=>route.fulfill({status:200,contentType:'application/json',body:JSON.stringify({success:true,data})})
 const today=()=>new Date().toLocaleDateString('en-CA',{timeZone:'Africa/Cairo'})
+const cairoInstant=(date:string,time:string)=>{const [year,month,day]=date.split('-').map(Number);const [hour,minute]=time.split(':').map(Number);const target=Date.UTC(year,month-1,day,hour,minute);let instant=target;for(let attempt=0;attempt<3;attempt+=1){const parts=Object.fromEntries(new Intl.DateTimeFormat('en-CA',{timeZone:'Africa/Cairo',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hourCycle:'h23'}).formatToParts(new Date(instant)).filter(part=>part.type!=='literal').map(part=>[part.type,Number(part.value)]));const rendered=Date.UTC(parts.year,parts.month-1,parts.day,parts.hour,parts.minute);instant+=target-rendered}return new Date(instant).toISOString()}
 const session=(role:'OWNER'|'RECEPTION')=>({user:{id:`${role.toLowerCase()}-1`,username:role.toLowerCase(),email:`${role.toLowerCase()}@example.invalid`,name:role==='OWNER'?'مالك العيادة':'موظف الاستقبال',initials:'م',status:'ACTIVE'},clinic:{id:'clinic-1',name:'Class Dent'},branches:[{id:'branch-1',name:'فيصل'}],roles:[role],permissions:role==='OWNER'?['doctor_schedules.view','doctor_schedules.manage','doctor_schedule_exceptions.manage','appointments.view']:['appointments.view','appointments.create','patients.search','patients.view','patients.create','doctors.view','services.view'],accessToken:'test-token'})
 
 async function authenticate(page:Page,role:'OWNER'|'RECEPTION'){
@@ -38,7 +39,7 @@ test('Reception chooses purpose before a complete orthodontic start-end interval
   await page.route('**/api/doctors?*',route=>fulfill(route,[{id:'doctor-1',employee:{fullName:'د. أحمد سالم',workBranches:[{id:'branch-1',name:'فيصل'}]}}]))
   await page.route('**/api/services?*',route=>fulfill(route,[]))
   await page.route(`**/api/patients/${patient.id}/journey`,route=>fulfill(route,{appointments:[],visits:[],treatmentPlans:[],account:null,timeline:[],bookingContext:{classification:'NEW',lastCompletedVisit:null,activeFollowUp:null}}))
-  await page.route('**/api/appointments/availability?*',route=>fulfill(route,{date,doctorId:'doctor-1',branchId:'branch-1',durationMinutes:15,intervals:[{start:`${date}T13:00:00.000Z`,end:`${date}T13:30:00.000Z`}]}))
+  await page.route('**/api/appointments/availability?*',route=>fulfill(route,{date,doctorId:'doctor-1',branchId:'branch-1',durationMinutes:15,intervals:[{start:cairoInstant(date,'16:00'),end:cairoInstant(date,'16:30')}]}))
   await page.goto('/reception/appointments')
   await page.getByRole('button',{name:'حجز موعد'}).click()
   await page.getByPlaceholder('رقم الهاتف، الاسم أو رقم الملف').fill('Batch 2')

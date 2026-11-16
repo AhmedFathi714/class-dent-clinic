@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 import type { AuthContext } from "../auth/auth.types";
 import { DocumentService } from "./document.service";
+import type { MalwareScanner } from "./contracts/malware-scanner";
 
 describe("DocumentService production upload safety", () => {
   it("reports uploads unavailable when the production safety gate is closed", () => {
@@ -16,6 +17,116 @@ describe("DocumentService production upload safety", () => {
     const context = { user: { id: "synthetic" }, clinic: { id: "synthetic", name: "Synthetic" }, branches: [], roles: ["RECEPTION"], permissions: ["patient_documents.upload_administrative"] } as unknown as AuthContext;
 
     await expect(service.upload(context, "not-a-patient-id", { category: "PATIENT_DOCUMENT" } as never, Buffer.from("synthetic"))).rejects.toMatchObject({ statusCode: 503, code: "DOCUMENT_UPLOAD_NOT_CONFIGURED" });
+  });
+
+  it("reports scanning available only when a scanner is configured", () => {
+    const dependency = {} as never;
+    const scanner = { configured: true, scan: vi.fn() } as unknown as MalwareScanner;
+    const service = new DocumentService(dependency, dependency, dependency, dependency, dependency, dependency, 1024, () => new Date("2026-10-20T00:00:00Z"), false, scanner);
+
+    expect(service.capabilities()).toEqual({ uploadEnabled: true, malwareScanningConfigured: true });
+  });
+
+  it("never advertises uploads as available when malware scanning is not configured", () => {
+    const dependency = {} as never;
+    const service = new DocumentService(
+      dependency,
+      dependency,
+      dependency,
+      dependency,
+      dependency,
+      dependency,
+      1024,
+      () => new Date("2026-10-20T00:00:00Z"),
+      true,
+    );
+
+    expect(service.capabilities()).toEqual({ uploadEnabled: false, malwareScanningConfigured: false });
+  });
+
+  it("fails closed when a configured scanner returns an ambiguous result", async () => {
+    const patientId = randomUUID(), branchId = randomUUID(), clinicId = randomUUID(), userId = randomUUID(), attachmentId = randomUUID();
+    const updates: Array<Record<string, unknown>> = [];
+    const repository = {
+      transaction: vi.fn(async (work: (scoped: unknown) => Promise<unknown>) => work(repository)),
+      patient: vi.fn().mockResolvedValue({ id: patientId }),
+      patientHasBranchRelationship: vi.fn().mockResolvedValue(true),
+      attachmentByRetry: vi.fn().mockResolvedValue(null),
+      createAttachment: vi.fn().mockImplementation(async (input: Record<string, unknown>) => ({ ...input, id: attachmentId })),
+      updateAttachment: vi.fn().mockImplementation(async (_clinicId: string, _id: string, fields: Record<string, unknown>) => {
+        updates.push(fields);
+        return { id: attachmentId, ...fields };
+      }),
+      beginAttachmentValidation: vi.fn().mockImplementation(async (_clinicId: string, _id: string, fields: Record<string, unknown>) => {
+        updates.push(fields);
+        return { id: attachmentId, ...fields };
+      }),
+      updateCurrentAttachmentOperation: vi.fn().mockImplementation(async (_clinicId: string, _id: string, _checksum: string, _scanStatus: string, fields: Record<string, unknown>) => {
+        updates.push(fields);
+        return { id: attachmentId, ...fields };
+      }),
+      quarantineCurrentUploadOperation: vi.fn().mockImplementation(async (_clinicId: string, _id: string, _storageKey: string, _status: string, _scanStatus: string, _checksum: string | null, fields: Record<string, unknown>) => {
+        updates.push(fields);
+        return { id: attachmentId, ...fields };
+      }),
+      audit: vi.fn().mockResolvedValue(undefined),
+    };
+    const storage = { exists: vi.fn(), read: vi.fn(), stage: vi.fn(), commit: vi.fn(), discardStage: vi.fn().mockResolvedValue(undefined) };
+    const scanner = { configured: true, scan: vi.fn().mockResolvedValue({ status: "UNKNOWN" }) } as unknown as MalwareScanner;
+    const dependency = {} as never;
+    const service = new DocumentService(repository as never, storage as never, dependency, dependency, dependency, dependency, 1024, () => new Date("2026-10-20T00:00:00Z"), false, scanner);
+    const context = { user: { id: userId }, clinic: { id: clinicId, name: "Synthetic" }, branches: [{ id: branchId, name: "Synthetic Branch" }], roles: ["RECEPTION"], permissions: ["patient_documents.upload_administrative"] } as unknown as AuthContext;
+    const metadata = { branchId, category: "PATIENT_DOCUMENT", title: "Synthetic", originalFilename: "synthetic.png", idempotencyKey: "synthetic-ambiguous-scan" };
+    const png = Buffer.from([137,80,78,71,13,10,26,10,0]);
+
+    await expect(service.upload(context, patientId, metadata, png)).rejects.toMatchObject({ statusCode: 503, code: "DOCUMENT_MALWARE_SCAN_FAILED" });
+    expect(storage.stage).not.toHaveBeenCalled();
+    expect(storage.commit).not.toHaveBeenCalled();
+    expect(updates).toContainEqual(expect.objectContaining({ availability_status: "FAILED", malware_scan_status: "FAILED" }));
+    expect(updates).not.toContainEqual(expect.objectContaining({ availability_status: "AVAILABLE" }));
+  });
+
+  it("quarantines an infected file before private storage and never makes it available", async () => {
+    const patientId = randomUUID(), branchId = randomUUID(), clinicId = randomUUID(), userId = randomUUID(), attachmentId = randomUUID();
+    const updates: Array<Record<string, unknown>> = [];
+    const repository = {
+      transaction: vi.fn(async (work: (scoped: unknown) => Promise<unknown>) => work(repository)),
+      patient: vi.fn().mockResolvedValue({ id: patientId }),
+      patientHasBranchRelationship: vi.fn().mockResolvedValue(true),
+      attachmentByRetry: vi.fn().mockResolvedValue(null),
+      createAttachment: vi.fn().mockImplementation(async (input: Record<string, unknown>) => ({ ...input, id: attachmentId })),
+      updateAttachment: vi.fn().mockImplementation(async (_clinicId: string, _id: string, fields: Record<string, unknown>) => {
+        updates.push(fields);
+        return { id: attachmentId, ...fields };
+      }),
+      beginAttachmentValidation: vi.fn().mockImplementation(async (_clinicId: string, _id: string, fields: Record<string, unknown>) => {
+        updates.push(fields);
+        return { id: attachmentId, ...fields };
+      }),
+      updateCurrentAttachmentOperation: vi.fn().mockImplementation(async (_clinicId: string, _id: string, _checksum: string, _scanStatus: string, fields: Record<string, unknown>) => {
+        updates.push(fields);
+        return { id: attachmentId, ...fields };
+      }),
+      quarantineCurrentUploadOperation: vi.fn().mockImplementation(async (_clinicId: string, _id: string, _storageKey: string, _status: string, _scanStatus: string, _checksum: string | null, fields: Record<string, unknown>) => {
+        updates.push(fields);
+        return { id: attachmentId, ...fields };
+      }),
+      audit: vi.fn().mockResolvedValue(undefined),
+    };
+    const storage = { exists: vi.fn(), read: vi.fn(), stage: vi.fn(), commit: vi.fn(), discardStage: vi.fn().mockResolvedValue(undefined) };
+    const scanner = { configured: true, scan: vi.fn().mockResolvedValue({ status: "INFECTED", signature: "Synthetic.Test.Signature" }) } as unknown as MalwareScanner;
+    const dependency = {} as never;
+    const service = new DocumentService(repository as never, storage as never, dependency, dependency, dependency, dependency, 1024, () => new Date("2026-10-20T00:00:00Z"), false, scanner);
+    const context = { user: { id: userId }, clinic: { id: clinicId, name: "Synthetic" }, branches: [{ id: branchId, name: "Synthetic Branch" }], roles: ["RECEPTION"], permissions: ["patient_documents.upload_administrative"] } as unknown as AuthContext;
+    const metadata = { branchId, category: "PATIENT_DOCUMENT", title: "Synthetic", originalFilename: "synthetic.png", idempotencyKey: "synthetic-idempotency" };
+    const png = Buffer.from([137,80,78,71,13,10,26,10,0]);
+
+    await expect(service.upload(context, patientId, metadata, png)).rejects.toMatchObject({ statusCode: 422, code: "DOCUMENT_MALWARE_DETECTED" });
+    expect(scanner.scan).toHaveBeenCalledWith(png);
+    expect(storage.stage).not.toHaveBeenCalled();
+    expect(storage.commit).not.toHaveBeenCalled();
+    expect(updates).toContainEqual(expect.objectContaining({ availability_status: "QUARANTINED", malware_scan_status: "FAILED", failure_code: "DOCUMENT_MALWARE_DETECTED" }));
+    expect(updates).not.toContainEqual(expect.objectContaining({ availability_status: "AVAILABLE" }));
   });
 
   it("does not disclose clinical Visit or orthodontic case links to administrative-only uploaders", async () => {

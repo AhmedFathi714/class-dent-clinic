@@ -9,6 +9,7 @@ const knexFactory = require('knex')
 const { Client } = require('pg')
 const baseConfig = require('../knexfile')
 const { assertSafeTestDatabase } = require('./test-database-guard')
+const { prepareTestMalwareScanner } = require('./test-malware-scanner-fixture')
 
 const backendRoot = path.resolve(__dirname, '..')
 const projectRoot = path.resolve(backendRoot, '..')
@@ -91,8 +92,11 @@ async function main(){
   if(process.env.NODE_ENV==='production')throw new Error('Document gate cannot run in production')
   if(process.env.ALLOW_TEST_DB_RESET!=='true')throw new Error('Set ALLOW_TEST_DB_RESET=true to run the isolated document gate')
   const databaseName=`class_dent_documents_${Date.now()}_${randomBytes(4).toString('hex')}_test`,tempRoot=await fs.mkdtemp(path.join(os.tmpdir(),'class-dent-documents-')),storageRoot=path.join(tempRoot,'private-storage'),backupRoot=path.join(tempRoot,'private-storage-backup')
+  const requireRealClamAv=process.env.REQUIRE_REAL_CLAMAV==='true'
+  if(requireRealClamAv&&(!process.env.CLAMAV_BINARY||!process.env.CLAMAV_DATABASE_DIRECTORY))throw new Error('Real ClamAV gate requires CLAMAV_BINARY and CLAMAV_DATABASE_DIRECTORY')
+  const scannerFixture=requireRealClamAv?null:prepareTestMalwareScanner(tempRoot)
   await fs.mkdir(outputDir,{recursive:true});for(const filename of expectedPdfs)await fs.unlink(path.join(outputDir,filename)).catch(()=>undefined)
-  const baseEnvironment={...process.env,NODE_ENV:'test',RUN_DB_INTEGRATION:'true',ALLOW_TEST_DB_RESET:'true',DB_NAME:databaseName,TEST_DATABASE_NAME:databaseName,PORT:String(apiPort),JWT_ACCESS_SECRET:'synthetic-document-access-secret-32-characters',JWT_REFRESH_SECRET:'synthetic-document-refresh-secret-32-characters',JWT_ACCESS_TTL:'15m',JWT_REFRESH_TTL_DAYS:'7',DEV_OWNER_PASSWORD:'SyntheticOwnerPassword1!',DEV_RECEPTION_PASSWORD:'SyntheticReceptionPassword1!',DEV_TEAM_PASSWORD:'SyntheticTeamPassword1!',PRIVATE_STORAGE_ROOT:storageRoot,PRIVATE_UPLOAD_MAX_BYTES:String(20*1024*1024)}
+  const baseEnvironment={...process.env,NODE_ENV:'test',RUN_DB_INTEGRATION:'true',ALLOW_TEST_DB_RESET:'true',DB_NAME:databaseName,TEST_DATABASE_NAME:databaseName,PORT:String(apiPort),JWT_ACCESS_SECRET:'synthetic-document-access-secret-32-characters',JWT_REFRESH_SECRET:'synthetic-document-refresh-secret-32-characters',JWT_ACCESS_TTL:'15m',JWT_REFRESH_TTL_DAYS:'7',DEV_OWNER_PASSWORD:'SyntheticOwnerPassword1!',DEV_RECEPTION_PASSWORD:'SyntheticReceptionPassword1!',DEV_TEAM_PASSWORD:'SyntheticTeamPassword1!',PRIVATE_STORAGE_ROOT:storageRoot,PRIVATE_UPLOAD_MAX_BYTES:String(20*1024*1024),ALLOW_UNSCANNED_DOCUMENT_UPLOADS:'false',CLAMAV_BINARY:requireRealClamAv?process.env.CLAMAV_BINARY:scannerFixture.binary,CLAMAV_DATABASE_DIRECTORY:requireRealClamAv?process.env.CLAMAV_DATABASE_DIRECTORY:scannerFixture.signatures}
   assertSafeTestDatabase(baseEnvironment)
   const admin=new Client({...baseConfig.connection,database:process.env.DB_MAINTENANCE_NAME||'postgres'});let db,backend,frontend,created=false
   try{
@@ -103,6 +107,7 @@ async function main(){
     backend=start('npm',['exec','--','tsx','src/server.ts'],{cwd:backendRoot,env:{...environment,TEST_NOW_ISO:'2026-10-15T09:00:00.000Z'}});await Promise.all([waitFor(`http://127.0.0.1:${apiPort}/api/health/ready`),waitFor(`http://127.0.0.1:${webPort}/login`)])
     await runPlaywright({...environment,FULLSTACK_PHASE:'INITIAL'});await assertDateAmendmentPersistence(db,fixture.patientId);await stop(backend);backend=undefined
     const availableBefore=await db('patient_attachments').where({patient_id:fixture.patientId,availability_status:'AVAILABLE'});if(availableBefore.length!==3)throw new Error('Expected exactly three available private attachments')
+    if(requireRealClamAv){const quarantined=await db('patient_attachments').where({patient_id:fixture.patientId,availability_status:'QUARANTINED',failure_code:'DOCUMENT_MALWARE_DETECTED'});if(quarantined.length!==1)throw new Error('Real ClamAV gate expected exactly one EICAR quarantine')}
     for(const attachment of availableBefore){const bytes=await fs.readFile(path.join(storageRoot,'objects',attachment.storage_key));if(createHash('sha256').update(bytes).digest('hex')!==attachment.sha256_checksum)throw new Error(`Private object failed before backup: ${attachment.category}`)}
     await fs.cp(storageRoot,backupRoot,{recursive:true});await fs.rm(storageRoot,{recursive:true});await fs.cp(backupRoot,storageRoot,{recursive:true})
     for(const attachment of availableBefore){const bytes=await fs.readFile(path.join(storageRoot,'objects',attachment.storage_key));if(createHash('sha256').update(bytes).digest('hex')!==attachment.sha256_checksum)throw new Error(`Private object failed after restore: ${attachment.category}`)}

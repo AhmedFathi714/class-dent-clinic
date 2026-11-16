@@ -6,6 +6,6 @@ export function isDoctorActiveAppointment(appointment: Appointment) {
 }
 
 export function isDoctorReadOnlyAppointment(appointment: Appointment) {
-  return Boolean(appointment.outcome)
-    || ['READY_FOR_CHECKOUT', 'COMPLETED'].includes(appointment.journeyState)
+  return !appointment.outcome
+    && ['READY_FOR_CHECKOUT', 'COMPLETED'].includes(appointment.journeyState)
 }

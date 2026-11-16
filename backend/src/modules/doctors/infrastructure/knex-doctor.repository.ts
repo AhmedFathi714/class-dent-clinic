@@ -6,6 +6,11 @@ import type { DoctorProfile, DoctorSearchCriteria, DoctorStatus } from "../docto
 type DoctorRow = { id: string; clinic_id: string; employee_id: string; specialty: string | null; status: DoctorStatus; created_at: Date; updated_at: Date; full_name: string; employment_status: "ACTIVE" | "INACTIVE" };
 
 export class DoctorProfileConflictError extends Error {}
+export class DoctorFutureAppointmentsConflictError extends Error {
+  constructor(public readonly details: { affectedCount: number; affectedIntervals: Array<{ branchId: string; startsAt: string; endsAt: string }>; remainingCount: number }) {
+    super("Doctor has future appointments");
+  }
+}
 
 export class KnexDoctorRepository implements DoctorRepository {
   constructor(private readonly knex: Knex = db) {}
@@ -49,10 +54,32 @@ export class KnexDoctorRepository implements DoctorRepository {
     });
   }
 
-  async setStatus(clinicId: string, doctorId: string, status: DoctorStatus, actorUserId: string): Promise<DoctorProfile | null> {
+  async setStatus(clinicId: string, doctorId: string, status: DoctorStatus, actorUserId: string, now: Date): Promise<DoctorProfile | null> {
     return this.knex.transaction(async (trx) => {
+      const current = await trx("doctor_profiles").select("id", "status").where({ clinic_id: clinicId, id: doctorId }).forUpdate().first();
+      if (!current) return null;
+      if (current.status === status) return this.findWith(trx, clinicId, doctorId);
+      if (status === "INACTIVE") {
+        const appointments = await trx("appointments")
+          .select("branch_id", "planned_start_at", "planned_end_at")
+          .where({ clinic_id: clinicId, doctor_id: doctorId })
+          .whereNull("outcome")
+          .andWhere("planned_end_at", ">", now)
+          .orderBy("planned_start_at");
+        if (appointments.length) {
+          const intervals = appointments.slice(0, 10).map((row) => ({
+            branchId: String(row.branch_id),
+            startsAt: new Date(row.planned_start_at).toISOString(),
+            endsAt: new Date(row.planned_end_at).toISOString(),
+          }));
+          throw new DoctorFutureAppointmentsConflictError({
+            affectedCount: appointments.length,
+            affectedIntervals: intervals,
+            remainingCount: Math.max(0, appointments.length - intervals.length),
+          });
+        }
+      }
       const [row] = await trx("doctor_profiles").where({ clinic_id: clinicId, id: doctorId }).update({ status }).returning("id");
-      if (!row) return null;
       await this.audit(trx, clinicId, actorUserId, doctorId, status === "ACTIVE" ? "DOCTOR_REACTIVATED" : "DOCTOR_DEACTIVATED", ["status"]);
       return this.findWith(trx, clinicId, doctorId);
     });

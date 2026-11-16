@@ -295,14 +295,17 @@ export class KnexPatientRepository implements PatientRepository {
     };
   }
   async deactivationBlockers(clinicId: string, patientId: string, now: Date) {
-    const [visits, appointments, plans, balance, followUps] = await Promise.all([
+    const patient = await this.knex("patients").select("id").where({ clinic_id: clinicId, id: patientId }).forUpdate().first();
+    if (!patient) return { inProgressVisits: 0, futureAppointments: 0, activeTreatmentPlans: 0, financialBalance: "0.00", availableCredit: "0.00", openFollowUps: 0 };
+    const [visits, appointments, plans, balance, credit, followUps] = await Promise.all([
       this.knex("visits").where({ clinic_id: clinicId, patient_id: patientId, status: "DRAFT" }).count<{ count: string }>("* as count").first(),
       this.knex("appointments").where({ clinic_id: clinicId, patient_id: patientId }).whereNull("outcome").whereNot("journey_state", "COMPLETED").andWhere("planned_start_at", ">", now).count<{ count: string }>("* as count").first(),
       this.knex("treatment_plans").where({ clinic_id: clinicId, patient_id: patientId }).whereIn("status", ["PROPOSED", "IN_PROGRESS"]).count<{ count: string }>("* as count").first(),
       this.knex("patient_financial_balances").select("outstanding_amount as financialBalance").where({ clinic_id: clinicId, patient_id: patientId }).first<{ financialBalance: string }>(),
+      this.knex("patient_credit_balances").sum<{ availableCredit: string }>("available_amount as availableCredit").where({ clinic_id: clinicId, patient_id: patientId }).first(),
       this.knex("follow_up_tasks").where({ clinic_id: clinicId, patient_id: patientId }).whereIn("status", ["OPEN", "IN_PROGRESS"]).count<{ count: string }>("* as count").first(),
     ]);
-    return { inProgressVisits: Number(visits?.count ?? 0), futureAppointments: Number(appointments?.count ?? 0), activeTreatmentPlans: Number(plans?.count ?? 0), financialBalance: balance?.financialBalance ?? "0.00", openFollowUps: Number(followUps?.count ?? 0) };
+    return { inProgressVisits: Number(visits?.count ?? 0), futureAppointments: Number(appointments?.count ?? 0), activeTreatmentPlans: Number(plans?.count ?? 0), financialBalance: balance?.financialBalance ?? "0.00", availableCredit: credit?.availableCredit ?? "0.00", openFollowUps: Number(followUps?.count ?? 0) };
   }
 
   async create(clinicId: string, actorUserId: string, input: PatientWriteFields): Promise<Patient> {

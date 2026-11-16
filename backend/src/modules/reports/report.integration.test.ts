@@ -59,7 +59,11 @@ describe.skipIf(!enabled)("Reports PostgreSQL integration", () => {
     expect(report).toHaveProperty("billingPolicy.downPaymentSettled");
     expect(report).toHaveProperty("billingPolicy.installmentSettled");
     expect(report).toHaveProperty("callCenterQueue.unassigned");
-    expect(report).toHaveProperty("payroll.supported", false);
+    expect(report.payroll).toEqual({
+      supported: false,
+      status: "DEFERRED",
+      reason: "نظام الرواتب والتعويضات مؤجل خارج نطاق إصدار V1 الحالي.",
+    });
     expect(Number(report.financeEvents.moneyReceived)).toBeCloseTo(Number(report.financeEvents.ordinaryReceipts) + Number(report.financeEvents.prepaymentReceipts), 2);
     expect(Number(report.agreements.remaining)).toBeCloseTo(Number(report.agreements.dueNow) + Number(report.agreements.futureRemaining), 2);
     expect(report.clinical.visits).toBe(report.clinical.normalVisits + report.clinical.interruptedVisits);
@@ -201,12 +205,14 @@ describe.skipIf(!enabled)("Reports PostgreSQL integration", () => {
     const followUps = await service.details(context, { kind: "FOLLOW_UP", bucket: "DUE", from: "2026-10-01", to: "2026-10-31" });
     const cashDays = await service.details(context, { kind: "CASH_DAY", from: "2026-10-01", to: "2026-10-31" });
     const payments = await service.details(context, { kind: "PAYMENT", from: "2026-10-01", to: "2026-10-31" });
+    const refunds = await service.details(context, { kind: "REFUND", from: "2026-10-01", to: "2026-10-31" });
     expect(Array.isArray(cancelled)).toBe(true);
     expect(Array.isArray(noShows)).toBe(true);
     expect(Array.isArray(newPatients)).toBe(true);
     expect(Array.isArray(contacted)).toBe(true);
     expect(Array.isArray(followUps)).toBe(true);
     expect(Array.isArray(cashDays)).toBe(true);
+    expect(Array.isArray(refunds)).toBe(true);
     expect(appointments).toHaveLength(overview.operations.appointments);
     expect(completedVisits).toHaveLength(overview.clinical.visits);
     expect(interruptedVisits).toHaveLength(overview.clinical.interruptedVisits);

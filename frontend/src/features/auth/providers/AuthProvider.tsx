@@ -43,7 +43,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     freshnessRef.current = next
     setFreshness(next)
     if (next.status === 'STALE_BLOCKED' && previous.status !== 'STALE_BLOCKED') {
-      void queryClient.cancelQueries().then(() => queryClient.removeQueries())
+      void queryClient.cancelQueries()
     }
   }, [queryClient])
 

@@ -203,6 +203,153 @@ test('Reception can inspect a non-patient transaction found by its reference', a
   await expect(dialog.getByText('BANK-7788')).toBeVisible()
 })
 
+test('payment row action menu escapes the clipped card and stays keyboard reachable at the viewport edge', async ({ page }, testInfo) => {
+  await page.setViewportSize({ width: 1280, height: 600 })
+  await authenticate(page, [...receptionSession.permissions, 'payments.reverse'])
+  const payments = Array.from({ length: 8 }, (_, index) => ({
+    id: `payment-${index + 1}`,
+    patient_id: patient.id,
+    patient_name: `مريض تجريبي ${index + 1}`,
+    file_number: `CD-${String(index + 1).padStart(6, '0')}`,
+    amount: '150.00',
+    method: 'CASH',
+    status: 'POSTED',
+    reference_number: `PAY-${String(index + 1).padStart(6, '0')}`,
+    external_reference: null,
+    actor_name: 'موظف استقبال تجريبي',
+    occurred_at: `2026-10-12T${String(8 + index).padStart(2, '0')}:00:00.000Z`,
+    allocations: [],
+    refunds: [],
+    reversal: null,
+  }))
+  await page.route('**/api/finance/payments?*', (route) => fulfill(route, payments))
+
+  await page.goto('/reception/accounts')
+  const card = page.locator('#finance-operations')
+  await card.scrollIntoViewIfNeeded()
+  const triggers = card.getByRole('button', { name: 'إجراءات مالية حساسة' })
+  await expect(triggers).toHaveCount(payments.length)
+  const trigger = triggers.last()
+  await trigger.scrollIntoViewIfNeeded()
+  await trigger.focus()
+  await page.keyboard.press('Enter')
+
+  const action = page.getByRole('menuitem', { name: 'تصحيح تسجيل التحصيل (عكس)' })
+  await expect(action).toBeVisible()
+  await expect(action).toBeFocused()
+  const reachability = await action.evaluate((element) => {
+    const box = element.getBoundingClientRect()
+    const hit = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2)
+    return {
+      bounds: { top: box.top, left: box.left, right: box.right, bottom: box.bottom },
+      viewport: { width: window.innerWidth, height: window.innerHeight },
+      withinViewport: box.top >= 8 && box.left >= 8 && box.right <= window.innerWidth - 8 && box.bottom <= window.innerHeight - 8,
+      receivesPointer: hit === element || element.contains(hit),
+      hit: hit?.getAttribute('aria-label') ?? hit?.textContent?.trim().slice(0, 80) ?? hit?.tagName ?? null,
+    }
+  })
+  expect(reachability.withinViewport, JSON.stringify(reachability)).toBe(true)
+  expect(reachability.receivesPointer, JSON.stringify(reachability)).toBe(true)
+  await page.screenshot({ path: testInfo.outputPath('payment-last-row-menu-1280x600.png') })
+
+  await page.keyboard.press('Escape')
+  await expect(action).toHaveCount(0)
+  await expect(trigger).toBeFocused()
+})
+
+test('shared row action menu stays reachable across the release viewport matrix and safely closes on layout changes', async ({ page }) => {
+  await authenticate(page, [...receptionSession.permissions, 'payments.reverse'])
+  await page.emulateMedia({ reducedMotion: 'reduce' })
+  const makePayments = (count: number) => Array.from({ length: count }, (_, index) => ({
+    id: `stress-payment-${index + 1}`,
+    patient_id: patient.id,
+    patient_name: `مريض تجريبي باسم عربي طويل لاختبار حدود القائمة ${index + 1}`,
+    file_number: `CD-${String(index + 1).padStart(6, '0')}`,
+    amount: '150.00',
+    method: 'CASH',
+    status: 'POSTED',
+    reference_number: `PAY-${String(index + 1).padStart(6, '0')}`,
+    external_reference: null,
+    actor_name: 'موظف استقبال تجريبي',
+    occurred_at: `2026-10-12T${String(8 + (index % 12)).padStart(2, '0')}:00:00.000Z`,
+    allocations: [],
+    refunds: [],
+    reversal: null,
+  }))
+  let payments = makePayments(1)
+  await page.route('**/api/finance/payments?*', (route) => fulfill(route, payments))
+
+  await page.goto('/reception/accounts')
+  await expect(page.getByRole('button', { name: 'إجراءات مالية حساسة' })).toHaveCount(1)
+  await page.getByRole('button', { name: 'إجراءات مالية حساسة' }).click()
+  await expect(page.getByRole('menuitem', { name: 'تصحيح تسجيل التحصيل (عكس)' })).toBeVisible()
+  await page.keyboard.press('Escape')
+
+  payments = []
+  await page.reload()
+  await expect(page.getByText('لا توجد عمليات مطابقة في اليوم المختار.')).toBeVisible()
+  await expect(page.getByRole('button', { name: 'إجراءات مالية حساسة' })).toHaveCount(0)
+
+  payments = makePayments(12)
+  for (const viewport of [
+    { width: 1440, height: 900 },
+    { width: 1366, height: 768 },
+    { width: 1280, height: 600 },
+    { width: 390, height: 844 },
+    { width: 360, height: 640 },
+  ]) {
+    await page.setViewportSize(viewport)
+    await page.reload()
+    const triggers = page.getByRole('button', { name: 'إجراءات مالية حساسة' })
+    await expect(triggers).toHaveCount(payments.length)
+    for (const index of [0, Math.floor(payments.length / 2), payments.length - 1]) {
+      const trigger = triggers.nth(index)
+      await trigger.scrollIntoViewIfNeeded()
+      if (index === 0) await trigger.click()
+      else {
+        await trigger.focus()
+        await page.keyboard.press('Enter')
+      }
+      const action = page.getByRole('menuitem', { name: 'تصحيح تسجيل التحصيل (عكس)' })
+      await expect(action).toBeVisible()
+      await page.keyboard.press('ArrowDown')
+      await expect.poll(() => action.evaluate((element) => document.activeElement === element), {
+        message: `menu item focus for ${viewport.width}x${viewport.height}, row ${index}`,
+      }).toBe(true)
+      const reachability = await action.evaluate((element) => {
+        const box = element.getBoundingClientRect()
+        const hit = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2)
+        return {
+          bounds: { top: box.top, left: box.left, right: box.right, bottom: box.bottom },
+          viewport: { width: window.innerWidth, height: window.innerHeight },
+          withinViewport: box.top >= 8 && box.left >= 8 && box.right <= window.innerWidth - 8 && box.bottom <= window.innerHeight - 8,
+          receivesPointer: hit === element || element.contains(hit),
+          menuZIndex: getComputedStyle(element.parentElement!).zIndex,
+          hitZIndex: hit instanceof HTMLElement ? getComputedStyle(hit).zIndex : null,
+          hit: hit?.getAttribute('aria-label') ?? hit?.textContent?.trim().slice(0, 80) ?? hit?.tagName ?? null,
+        }
+      })
+      expect(reachability.withinViewport, JSON.stringify({ viewport, index, ...reachability })).toBe(true)
+      expect(reachability.receivesPointer, JSON.stringify({ viewport, index, ...reachability })).toBe(true)
+      if (index === payments.length - 1) {
+        await page.evaluate(() => window.scrollBy(0, -40))
+        await expect(action).toHaveCount(0)
+      } else {
+        await page.keyboard.press('Escape')
+        await expect(action).toHaveCount(0)
+        await expect(trigger).toBeFocused()
+      }
+    }
+
+    const resizeTrigger = triggers.nth(Math.floor(payments.length / 2))
+    await resizeTrigger.scrollIntoViewIfNeeded()
+    await resizeTrigger.click()
+    await expect(page.locator('[data-row-action-menu]')).toBeVisible()
+    await page.setViewportSize({ width: viewport.width - 1, height: viewport.height })
+    await expect(page.locator('[data-row-action-menu]')).toHaveCount(0)
+  }
+})
+
 test('Reception books an authorized future appointment without a finance-date restriction', async ({ page }) => {
   await authenticate(page)
   const futureDate = new Date(); futureDate.setDate(futureDate.getDate() + 2)
@@ -311,6 +458,7 @@ test('Reception issues the official file only through first Check-in', async ({ 
 
 test('READY_FOR_CHECKOUT opens a privacy-safe Reception Handoff drawer', async ({ page }) => {
   await authenticate(page)
+  let patientAccountRequests = 0
   const appointment = {
     id: 'ready-appointment', branchId: 'branch-1', branchName: 'فيصل', patientId: patient.id,
     patientName: patient.fullName, fileNumber: patient.fileNumber, phone: patient.phone,
@@ -321,11 +469,20 @@ test('READY_FOR_CHECKOUT opens a privacy-safe Reception Handoff drawer', async (
     noShowAt: null, noShowByName: null, noShowFollowUpStatus: null, lastContactResult: null, lastContactAt: null, noShowReason: null, rebookResult: null,
     communicationStatus: 'CONFIRMED_BY_PATIENT', communicationNote: null,
   }
-  const handoff = { id: 'handoff-1', branch_id: 'branch-1', visit_id: 'visit-1', appointment_id: appointment.id, patient_id: patient.id, doctor_id: 'doctor-1', patient_name: patient.fullName, file_number: patient.fileNumber, doctor_name: appointment.doctorName, diagnosis_summary: 'ملخص إداري', visit_summary: 'زيارة مكتملة', amount_due: '500.00', payment_notes: 'تحصيل عند الخروج', follow_up_needed: true, follow_up_date: '2026-10-20', preferred_doctor_id: 'doctor-1', call_center_follow_up_needed: true, status: 'PENDING', created_at: '2026-10-12T12:25:00.000Z' }
+  const handoff = { id: 'handoff-1', branch_id: 'branch-1', visit_id: 'visit-1', appointment_id: appointment.id, patient_id: patient.id, doctor_id: 'doctor-1', patient_name: patient.fullName, file_number: patient.fileNumber, doctor_name: appointment.doctorName, diagnosis_summary: 'ملخص إداري', visit_summary: 'زيارة مكتملة', amount_due: '999.00', payment_notes: 'تحصيل عند الخروج', follow_up_needed: true, follow_up_date: '2026-10-20', preferred_doctor_id: 'doctor-1', call_center_follow_up_needed: true, status: 'PENDING', created_at: '2026-10-12T12:25:00.000Z' }
   await page.route('**/api/appointments?*', (route) => fulfill(route, { date: '2026-10-12', items: [appointment], counts: { READY_FOR_CHECKOUT: 1 }, doctors: [] }))
   await page.route('**/api/operations/reception-handoffs?*', (route) => fulfill(route, [handoff]))
   await page.route(`**/api/appointments/${appointment.id}/visit`, (route) => fulfill(route, { id: 'visit-1', appointmentId: appointment.id, patientId: patient.id, doctorId: 'doctor-1', doctorName: appointment.doctorName, purpose: 'CONSULTATION', branchId: 'branch-1', healthHistoryChanged: false, status: 'COMPLETED', version: 2, reason: 'Private complaint', diagnosis: 'Private diagnosis', doctorNotes: 'Private doctor note', administrativeHandoffNote: 'رسالة آمنة للاستقبال', paymentNotes: 'تحصيل عند الخروج', needsFollowUp: true, followUpReason: 'مراجعة', recommendedDate: '2026-10-20', suggestedDurationMinutes: 30, preferredDoctorId: 'doctor-1', startedAt: appointment.visitStartedAt, endedAt: appointment.visitEndedAt, serviceLines: [{ id: 'line-1', serviceId: 'service-1', serviceName: 'حشو', actualCharge: '500.00', toothNumbers: [16] }], treatmentPlan: null }))
-  await page.route(`**/api/patients/${patient.id}/journey`, (route) => fulfill(route, { appointments: [appointment], visits: [], treatmentPlans: [], account: { charges: '500.00', payments: '200.00', remaining: '300.00' }, timeline: [], bookingContext: { classification: 'RETURNING', lastCompletedVisit: null, activeFollowUp: null } }))
+  await page.route(`**/api/patients/${patient.id}/journey`, (route) => fulfill(route, { appointments: [appointment], visits: [], treatmentPlans: [], account: null, timeline: [], bookingContext: { classification: 'RETURNING', lastCompletedVisit: null, activeFollowUp: null } }))
+  await page.route(`**/api/finance/patient-accounts/${patient.id}`, (route) => {
+    patientAccountRequests += 1
+    if (patientAccountRequests === 1) return fulfill(route, { code: 'TEMPORARY_FAILURE' }, 503)
+    return fulfill(route, {
+      patient: { id: patient.id, fullName: patient.fullName, fileNumber: patient.fileNumber },
+      summary: { charges: '321.00', payments: '0.00', remaining: '321.00', credit: '0.00' },
+      ordinaryTreatmentAgreements: [], outstandingCharges: [], payments: [], credits: [], ledger: [],
+    })
+  })
   await page.goto('/reception/today')
   await page.getByRole('button', { name: 'فتح التسليم والحساب' }).click()
   const drawer = page.getByRole('dialog')
@@ -335,5 +492,12 @@ test('READY_FOR_CHECKOUT opens a privacy-safe Reception Handoff drawer', async (
   await expect(drawer.getByText('Private diagnosis')).toHaveCount(0)
   await expect(drawer.getByText('Private doctor note')).toHaveCount(0)
   await expect(drawer.getByText('Private complaint')).toHaveCount(0)
+  await expect(drawer.getByText('تعذر تحميل حساب المريض.')).toBeVisible()
+  await expect(drawer.getByText('999.00 ج.م', { exact: true })).toHaveCount(0)
+  await drawer.getByRole('button', { name: 'إعادة المحاولة' }).click()
+  await expect(drawer.getByText('321.00 ج.م', { exact: true })).toHaveCount(2)
+  await expect(drawer.getByText('0.00 ج.م', { exact: true })).toBeVisible()
+  expect(patientAccountRequests).toBe(2)
+  await expect(drawer.getByText('500.00 ج.م', { exact: true })).toHaveCount(1)
   await expect(drawer.getByRole('button', { name: 'تحصيل / استكمال الحساب' })).toBeVisible()
 })

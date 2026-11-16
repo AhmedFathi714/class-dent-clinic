@@ -14,13 +14,14 @@ import type {
   RefreshSessionRecord,
   UserStatus,
 } from "./auth.types";
-import type { EmailSender } from "./contracts/email-sender";
+import { EmailDeliveryError, type EmailSender } from "./contracts/email-sender";
 import type { AuthRepository } from "./contracts/auth.repository";
 import type { OneTimeTokenService } from "./contracts/one-time-token-service";
 import type { PasswordHasher } from "./contracts/password-hasher";
 import type { RateLimiter } from "./contracts/rate-limiter";
 import type { SecurityAuditEvent, SecurityAuditWriter } from "./contracts/security-audit-writer";
 import type { CreatedRefreshToken, RefreshTokenPayload, TokenService } from "./contracts/token-service";
+import { AuthIdentityConflictError } from "./contracts/auth-identity-conflict.error";
 import { BcryptPasswordHasher } from "./infrastructure/bcrypt-password-hasher";
 import { CryptoOneTimeTokenService } from "./infrastructure/crypto-one-time-token.service";
 import { JwtTokenService } from "./infrastructure/jwt-token.service";
@@ -32,6 +33,7 @@ class MemoryAuthRepository implements AuthRepository {
   resets = new Map<string, OneTimeTokenRecord>();
   roleIds = new Map<string, string[]>([["owner-1", ["role-owner"]], ["user-1", ["role-reception"]]]);
   branchIds = new Map<string, string[]>([["owner-1", ["branch-1"]], ["user-1", ["branch-1"]]]);
+  employeeBranchIds = new Map<string, string[]>([["owner-1", ["branch-1"]], ["user-1", ["branch-1"]]]);
   permissionOverrides = new Map<string, string[]>();
 
   async findUserByIdentifier(identifier: string) {
@@ -145,6 +147,37 @@ class MemoryAuthRepository implements AuthRepository {
     return [...this.users.values()].some((user) => (user.clinicId === clinicId && user.username === username) || user.email === email);
   }
 
+  async correctInvitedIdentity(input: import("./auth.types").CorrectInvitedIdentityInput) {
+    const actor = this.users.get(input.createdByUserId);
+    const target = this.users.get(input.userId);
+    const actorPermissions = this.permissionOverrides.get(input.createdByUserId) ??
+      ((this.roleIds.get(input.createdByUserId) ?? []).includes("role-owner") ? ["users.manage", "appointments.view"] : ["appointments.view"]);
+    const actorBranches = new Set(this.branchIds.get(input.createdByUserId) ?? []);
+    const targetBranches = new Set([
+      ...(this.branchIds.get(input.userId) ?? []),
+      ...(this.employeeBranchIds.get(input.userId) ?? this.branchIds.get(input.userId) ?? []),
+    ]);
+    if (!actor || actor.status !== "ACTIVE" || !actorPermissions.includes("users.manage") ||
+      !target || target.clinicId !== input.clinicId || targetBranches.size === 0 ||
+      [...targetBranches].some((branchId) => !actorBranches.has(branchId))) return null;
+    if (target.status !== "INVITED") return { blockedReason: "NOT_INVITED" } as const;
+    const username = input.username ?? target.username;
+    const email = input.email ?? target.email;
+    const changedFields: Array<"username" | "email"> = [];
+    if (username !== target.username) changedFields.push("username");
+    if (email !== target.email) changedFields.push("email");
+    if (changedFields.length === 0) return { blockedReason: "UNCHANGED" } as const;
+    const conflict = [...this.users.values()].some((user) => user.id !== target.id &&
+      ((user.clinicId === input.clinicId && user.username.toLowerCase() === username.toLowerCase()) || user.email.toLowerCase() === email.toLowerCase()));
+    if (conflict) throw new AuthIdentityConflictError();
+    target.username = username;
+    target.email = email;
+    for (const invitation of this.invitations.values()) if (invitation.userId === target.id) invitation.usedAt = input.now;
+    for (const reset of this.resets.values()) if (reset.userId === target.id) reset.usedAt = input.now;
+    this.invitations.set(input.invitation.tokenHash, { userId: target.id, ...input.invitation });
+    return { value: this.summary(target), changedFields };
+  }
+
   async createInvitation(record: OneTimeTokenRecord & { createdByUserId: string }) {
     for (const invitation of this.invitations.values()) if (invitation.userId === record.userId) invitation.usedAt = new Date();
     this.invitations.set(record.tokenHash, record);
@@ -249,8 +282,16 @@ class FakeOneTimeTokens implements OneTimeTokenService {
 class FakeNotifier implements EmailSender {
   invitations: Array<{ email: string; token: string }> = [];
   resets: Array<{ email: string; token: string }> = [];
-  async sendInvitation(input: { email: string; name: string; token: string }) { this.invitations.push(input); }
-  async sendPasswordReset(input: { email: string; name: string; token: string }) { this.resets.push(input); }
+  invitationFailure?: Error;
+  resetFailure?: Error;
+  async sendInvitation(input: { email: string; name: string; token: string }) {
+    if (this.invitationFailure) throw this.invitationFailure;
+    this.invitations.push(input);
+  }
+  async sendPasswordReset(input: { email: string; name: string; token: string }) {
+    if (this.resetFailure) throw this.resetFailure;
+    this.resets.push(input);
+  }
   async sendPasswordChanged(_input: { email: string; name: string }) {}
 }
 
@@ -406,6 +447,165 @@ describe("complete auth lifecycle", () => {
     expect(repository.users.get(invited.id)?.status).toBe("ACTIVE");
   });
 
+  it("lets an Owner correct an invited identity and replaces every old one-time token", async () => {
+    const invited = user("invited-1", "mistyped", "INVITED");
+    invited.email = "mistyped@classdent.local";
+    repository.users.set(invited.id, invited);
+    repository.roleIds.set(invited.id, ["role-reception"]);
+    repository.branchIds.set(invited.id, ["branch-1"]);
+    repository.invitations.set("hash:old-invitation", {
+      userId: invited.id,
+      tokenHash: "hash:old-invitation",
+      expiresAt: new Date(Date.now() + 60_000),
+      usedAt: null,
+    });
+    repository.resets.set("hash:old-reset", {
+      userId: invited.id,
+      tokenHash: "hash:old-reset",
+      expiresAt: new Date(Date.now() + 60_000),
+      usedAt: null,
+    });
+    const owner = await login("owner");
+
+    const response = await request(app)
+      .patch(`/api/auth/users/${invited.id}/invited-identity`)
+      .set("Authorization", `Bearer ${owner.body.data.accessToken}`)
+      .send({ username: "  Corrected.User  ", email: "  Corrected.User@Example.Invalid  " });
+
+    expect(response.status).toBe(200);
+    expect(response.body.data).toMatchObject({
+      id: invited.id,
+      username: "corrected.user",
+      email: "corrected.user@example.invalid",
+      status: "INVITED",
+    });
+    expect(repository.invitations.get("hash:old-invitation")?.usedAt).toBeInstanceOf(Date);
+    expect(repository.resets.get("hash:old-reset")?.usedAt).toBeInstanceOf(Date);
+    expect(notifier.invitations.at(-1)?.email).toBe("corrected.user@example.invalid");
+    expect(audit.events.at(-2)).toMatchObject({
+      actorUserId: "owner-1",
+      targetUserId: invited.id,
+      action: "INVITED_ACCOUNT_IDENTITY_CORRECTED",
+      metadata: { changedFields: ["username", "email"] },
+    });
+    expect(JSON.stringify(audit.events)).not.toContain("corrected.user@example.invalid");
+    expect(JSON.stringify(audit.events)).not.toContain("opaque-");
+  });
+
+  it("conceals a cross-branch invited employee and performs no identity, token, audit, or SMTP side effect", async () => {
+    const invited = user("invited-branch-b", "branch-b-invited", "INVITED");
+    invited.email = "branch-b-invited@example.invalid";
+    repository.users.set(invited.id, invited);
+    repository.roleIds.set(invited.id, ["role-reception"]);
+    repository.branchIds.set(invited.id, ["branch-2"]);
+    repository.employeeBranchIds.set(invited.id, ["branch-2"]);
+    repository.invitations.set("hash:branch-b-old-invitation", {
+      userId: invited.id,
+      tokenHash: "hash:branch-b-old-invitation",
+      expiresAt: new Date(Date.now() + 60_000),
+      usedAt: null,
+    });
+    repository.resets.set("hash:branch-b-old-reset", {
+      userId: invited.id,
+      tokenHash: "hash:branch-b-old-reset",
+      expiresAt: new Date(Date.now() + 60_000),
+      usedAt: null,
+    });
+    const owner = await login("owner");
+    const invitationCount = repository.invitations.size;
+    const resetCount = repository.resets.size;
+    const auditCount = audit.events.length;
+    const deliveryCount = notifier.invitations.length;
+
+    await request(app)
+      .patch(`/api/auth/users/${invited.id}/invited-identity`)
+      .set("Authorization", `Bearer ${owner.body.data.accessToken}`)
+      .send({ username: "unauthorized-change", email: "unauthorized-change@example.invalid" })
+      .expect(404)
+      .expect(({ body }) => expect(body.error.code).toBe("AUTH_USER_NOT_FOUND"));
+
+    expect(repository.users.get(invited.id)).toMatchObject({
+      username: "branch-b-invited",
+      email: "branch-b-invited@example.invalid",
+    });
+    expect(repository.invitations.size).toBe(invitationCount);
+    expect(repository.resets.size).toBe(resetCount);
+    expect(repository.invitations.get("hash:branch-b-old-invitation")?.usedAt).toBeNull();
+    expect(repository.resets.get("hash:branch-b-old-reset")?.usedAt).toBeNull();
+    expect(notifier.invitations).toHaveLength(deliveryCount);
+    expect(audit.events).toHaveLength(auditCount);
+  });
+
+  it("requires authority over every user and employee branch before correcting an invited identity", async () => {
+    const invited = user("invited-multi-branch", "multi-branch-invited", "INVITED");
+    repository.users.set(invited.id, invited);
+    repository.roleIds.set(invited.id, ["role-reception"]);
+    repository.branchIds.set(invited.id, ["branch-1", "branch-2"]);
+    repository.employeeBranchIds.set(invited.id, ["branch-1", "branch-2"]);
+    const owner = await login("owner");
+
+    await request(app)
+      .patch(`/api/auth/users/${invited.id}/invited-identity`)
+      .set("Authorization", `Bearer ${owner.body.data.accessToken}`)
+      .send({ email: "multi-branch-corrected@example.invalid" })
+      .expect(404);
+
+    repository.branchIds.set("owner-1", ["branch-1", "branch-2"]);
+    await request(app)
+      .patch(`/api/auth/users/${invited.id}/invited-identity`)
+      .set("Authorization", `Bearer ${owner.body.data.accessToken}`)
+      .send({ email: "multi-branch-corrected@example.invalid" })
+      .expect(200);
+    expect(repository.users.get(invited.id)?.email).toBe("multi-branch-corrected@example.invalid");
+  });
+
+  it("rejects invited identity correction for active accounts and non-admin callers", async () => {
+    const owner = await login("owner");
+    const reception = await login();
+
+    await request(app)
+      .patch("/api/auth/users/user-1/invited-identity")
+      .set("Authorization", `Bearer ${owner.body.data.accessToken}`)
+      .send({ username: "replacement", email: "replacement@example.invalid" })
+      .expect(409)
+      .expect(({ body }) => expect(body.error.code).toBe("AUTH_IDENTITY_CORRECTION_NOT_AVAILABLE"));
+
+    repository.users.set("invited-2", user("invited-2", "invited-two", "INVITED"));
+    await request(app)
+      .patch("/api/auth/users/invited-2/invited-identity")
+      .set("Authorization", `Bearer ${reception.body.data.accessToken}`)
+      .send({ username: "replacement", email: "replacement@example.invalid" })
+      .expect(403);
+  });
+
+  it("preserves a corrected invited identity and records a safe delivery failure when replacement mail fails", async () => {
+    const invited = user("invited-correction-failure", "mistyped-again", "INVITED");
+    repository.users.set(invited.id, invited);
+    repository.roleIds.set(invited.id, ["role-reception"]);
+    repository.branchIds.set(invited.id, ["branch-1"]);
+    notifier.invitationFailure = new EmailDeliveryError("AUTHENTICATION", false);
+    const owner = await login("owner");
+
+    await request(app)
+      .patch(`/api/auth/users/${invited.id}/invited-identity`)
+      .set("Authorization", `Bearer ${owner.body.data.accessToken}`)
+      .send({ email: "corrected-failure@example.invalid" })
+      .expect(503)
+      .expect(({ body }) => expect(body.error.code).toBe("AUTH_INVITATION_DELIVERY_FAILED"));
+
+    expect(repository.users.get(invited.id)?.email).toBe("corrected-failure@example.invalid");
+    expect(audit.events.at(-1)).toMatchObject({
+      action: "INVITATION_DELIVERY_FAILED",
+      metadata: {
+        deliveryPurpose: "INVITATION",
+        deliveryAttempt: "IDENTITY_CORRECTION",
+        failureClass: "AUTHENTICATION",
+        retryable: false,
+      },
+    });
+    expect(JSON.stringify(audit.events)).not.toContain("corrected-failure@example.invalid");
+  });
+
   it("does not expose the legacy account-only provisioning route", async () => {
     const owner = await login("owner");
     await request(app).post("/api/auth/users")
@@ -421,6 +621,64 @@ describe("complete auth lifecycle", () => {
     expect(unknown.status).toBe(202);
     expect(known.body).toEqual(unknown.body);
     expect(notifier.resets).toHaveLength(1);
+  });
+
+  it("keeps forgot-password anti-enumeration while recording a bounded delivery failure", async () => {
+    notifier.resetFailure = new EmailDeliveryError("CONNECTION", true);
+
+    const response = await request(app)
+      .post("/api/auth/forgot-password")
+      .send({ email: "reception@classdent.local" });
+
+    expect(response.status).toBe(202);
+    expect(audit.events.at(-1)).toMatchObject({
+      actorUserId: null,
+      targetUserId: "user-1",
+      action: "PASSWORD_RESET_DELIVERY_FAILED",
+      metadata: {
+        deliveryPurpose: "PASSWORD_RESET",
+        deliveryAttempt: "SELF_SERVICE",
+        failureClass: "CONNECTION",
+        retryable: true,
+      },
+    });
+    expect(JSON.stringify(audit.events)).not.toContain("reception@classdent.local");
+  });
+
+  it("audits resend failure and success without provider diagnostics or invitation secrets", async () => {
+    const invited = user("invited-resend", "invited-resend", "INVITED");
+    repository.users.set(invited.id, invited);
+    const owner = await login("owner");
+    notifier.invitationFailure = new EmailDeliveryError("TIMEOUT", true);
+
+    await request(app)
+      .post(`/api/auth/users/${invited.id}/invitation`)
+      .set("Authorization", `Bearer ${owner.body.data.accessToken}`)
+      .expect(503);
+
+    expect(audit.events.at(-1)).toMatchObject({
+      actorUserId: "owner-1",
+      targetUserId: invited.id,
+      action: "INVITATION_DELIVERY_FAILED",
+      metadata: {
+        deliveryPurpose: "INVITATION",
+        deliveryAttempt: "RESEND",
+        failureClass: "TIMEOUT",
+        retryable: true,
+      },
+    });
+    expect(JSON.stringify(audit.events)).not.toContain("invited-resend@classdent.local");
+    expect(JSON.stringify(audit.events)).not.toContain("opaque-");
+
+    notifier.invitationFailure = undefined;
+    await request(app)
+      .post(`/api/auth/users/${invited.id}/invitation`)
+      .set("Authorization", `Bearer ${owner.body.data.accessToken}`)
+      .expect(204);
+    expect(audit.events.at(-1)).toMatchObject({
+      action: "INVITATION_RESENT",
+      metadata: { deliveryPurpose: "INVITATION", deliveryAttempt: "RESEND" },
+    });
   });
 
   it("uses reset tokens once and revokes existing sessions", async () => {
@@ -489,6 +747,29 @@ describe("complete auth lifecycle", () => {
 
     expect(repository.users.get("user-1")?.passwordHash).toBe(originalHash);
     expect(notifier.resets).toHaveLength(1);
+  });
+
+  it("records a bounded administrator password-reset delivery failure", async () => {
+    const owner = await login("owner");
+    notifier.resetFailure = new EmailDeliveryError("TLS", false);
+
+    await request(app)
+      .post("/api/auth/users/user-1/password-reset")
+      .set("Authorization", `Bearer ${owner.body.data.accessToken}`)
+      .expect(503)
+      .expect(({ body }) => expect(body.error.code).toBe("AUTH_RESET_DELIVERY_FAILED"));
+
+    expect(audit.events.at(-1)).toMatchObject({
+      actorUserId: "owner-1",
+      targetUserId: "user-1",
+      action: "PASSWORD_RESET_DELIVERY_FAILED",
+      metadata: {
+        deliveryPurpose: "PASSWORD_RESET",
+        deliveryAttempt: "ADMIN",
+        failureClass: "TLS",
+        retryable: false,
+      },
+    });
   });
 
   it("disables an account, revokes sessions, and allows administrative reactivation", async () => {

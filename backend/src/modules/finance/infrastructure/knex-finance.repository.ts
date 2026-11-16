@@ -78,7 +78,7 @@ export class KnexFinanceRepository {
   }
 
   async lockPatient(clinicId: string, patientId: string) {
-    return this.connection("patients").select("id", "full_name", "file_number").where({ clinic_id: clinicId, id: patientId }).forUpdate().first();
+    return this.connection("patients").select("id", "full_name", "file_number", "status").where({ clinic_id: clinicId, id: patientId }).forUpdate().first();
   }
 
   async lockCashDay(clinicId: string, branchId: string, businessDate: string) {

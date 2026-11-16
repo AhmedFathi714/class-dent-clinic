@@ -14,7 +14,6 @@ import {
   CalendarSearch,
   UsersRound,
   BadgeDollarSign,
-  ListTodo,
   type LucideIcon,
 } from 'lucide-react'
 import type { Permission, UserRole } from '../../shared/types/auth'
@@ -31,7 +30,6 @@ export interface NavigationItem {
 
 export const NAVIGATION_ITEMS: NavigationItem[] = [
   { label: 'نظرة مالية', path: '/finance/viewer', icon: BadgeDollarSign, permissions: ['finance.viewer.read'], roles: ['FINANCE_VIEWER'], section: 'workspace' },
-  { label: 'مركز العمل', path: '/operations/work-center', icon: ListTodo, permissions: ['operations.work.view'], section: 'workspace' },
   { label: 'الرئيسية', path: '/dashboard', icon: LayoutDashboard, permissions: ['reports.view'], roles: ['OWNER'], section: 'workspace' },
   { label: 'الاستقبال', path: '/reception/today', icon: CalendarCheck2, allPermissions: ['appointments.view', 'appointments.check_in'], roles: ['OWNER'], section: 'workspace' },
   {
@@ -75,7 +73,6 @@ export const NAVIGATION_ITEMS: NavigationItem[] = [
     section: 'workspace',
   },
   { label: 'شغل اليوم', path: '/call-center', icon: Headphones, allPermissions: ['followups.manage', 'appointments.create'], roles: ['CALL_CENTER'], section: 'workspace' },
-  { label: 'العملاء المحتملون', path: '/call-center/leads', icon: ContactRound, permissions: ['leads.view'], roles: ['OWNER', 'CALL_CENTER'], section: 'workspace' },
   { label: 'الحجوزات', path: '/call-center/appointments', icon: CalendarDays, permissions: ['appointments.view'], roles: ['CALL_CENTER'], section: 'workspace' },
   { label: 'التأكيدات', path: '/call-center?section=confirmations', icon: CalendarCheck2, permissions: ['appointments.communication.manage'], roles: ['CONFIRMATION_AGENT'], section: 'workspace' },
   { label: 'المتابعات', path: '/call-center/followups', icon: ContactRound, permissions: ['followups.manage'], roles: ['CALL_CENTER'], section: 'workspace' },

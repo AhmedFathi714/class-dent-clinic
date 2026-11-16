@@ -15,7 +15,8 @@ interface Envelope<T>{success:boolean;data:T}
 interface ErrorEnvelope{error?:{code?:string;message?:string}}
 export class DocumentApiError extends Error{constructor(public status:number,public code:string,message:string){super(message)}}
 
-async function responseError(response:Response){const body=await response.json().catch(()=>({})) as ErrorEnvelope;throw new DocumentApiError(response.status,body.error?.code??'DOCUMENT_REQUEST_FAILED',body.error?.message??'تعذر تنفيذ إجراء المستند')}
+const ERROR_MESSAGES:Record<string,string>={DOCUMENT_UPLOAD_NOT_CONFIGURED:'رفع المستندات متوقف لحد ما فحص الملفات الآمن يتجهز.',DOCUMENT_MALWARE_DETECTED:'الملف لم يجتز فحص الأمان وتم عزله بدون حفظه كمستند متاح.',DOCUMENT_MALWARE_SCAN_FAILED:'تعذر فحص الملف بأمان؛ لم يتم حفظه. حاول مرة أخرى بعد التأكد من خدمة الفحص.'}
+async function responseError(response:Response){const body=await response.json().catch(()=>({})) as ErrorEnvelope;const code=body.error?.code??'DOCUMENT_REQUEST_FAILED';throw new DocumentApiError(response.status,code,ERROR_MESSAGES[code]??body.error?.message??'تعذر تنفيذ إجراء المستند')}
 async function request<T>(token:string,path:string,init?:RequestInit):Promise<T>{const response=await fetch(`/api/documents${path}`,{...init,credentials:'include',headers:{Authorization:`Bearer ${token}`,...init?.headers}});if(!response.ok)await responseError(response);return((await response.json())as Envelope<T>).data}
 
 export const documentApi={

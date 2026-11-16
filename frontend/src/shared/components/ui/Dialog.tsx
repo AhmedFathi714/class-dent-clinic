@@ -4,7 +4,8 @@ import { useEffect, useId, useRef, type ReactNode } from 'react'
 import { cn } from '../../lib/cn'
 import { Button } from './Button'
 
-type DialogSize = 'sm' | 'md' | 'lg' | 'xl'
+type DialogSize = 'sm' | 'md' | 'lg' | 'xl' | '2xl'
+type DialogPlacement = 'center' | 'end'
 
 interface DialogProps {
   open?: boolean
@@ -19,6 +20,7 @@ interface DialogProps {
   busy?: boolean
   bodyClassName?: string
   panelClassName?: string
+  placement?: DialogPlacement
 }
 
 const sizes: Record<DialogSize, string> = {
@@ -26,6 +28,7 @@ const sizes: Record<DialogSize, string> = {
   md: 'max-w-lg',
   lg: 'max-w-2xl',
   xl: 'max-w-4xl',
+  '2xl': 'max-w-5xl',
 }
 
 const focusableSelector = [
@@ -73,6 +76,7 @@ export function Dialog({
   busy = false,
   bodyClassName,
   panelClassName,
+  placement = 'center',
 }: DialogProps) {
   const panelRef = useRef<HTMLDivElement>(null)
   const restoreFocusRef = useRef<HTMLElement | null>(
@@ -118,6 +122,7 @@ export function Dialog({
 
     const handleKeyDown = (event: KeyboardEvent) => {
       if (dialogStack[dialogStack.length - 1] !== dialogInstance) return
+      if (document.activeElement instanceof HTMLElement && document.activeElement.closest('[data-row-action-menu]')) return
       if (event.key === 'Escape' && escapeRef.current && !busyRef.current) {
         event.preventDefault()
         void requestCloseRef.current()
@@ -158,7 +163,10 @@ export function Dialog({
   return createPortal(
     <div
       data-dialog-overlay
-      className="fixed inset-0 z-[100] grid min-h-0 place-items-center overflow-hidden bg-ink-950/50 p-0 backdrop-blur-[2px] sm:p-4"
+      className={cn(
+        'fixed inset-0 z-[100] min-h-0 overflow-hidden bg-ink-950/50 p-0 backdrop-blur-[2px]',
+        placement === 'center' ? 'grid place-items-center sm:p-4' : 'flex justify-end',
+      )}
       onPointerDown={(event) => {
         if (event.target === event.currentTarget && closeOnBackdrop) void requestClose()
       }}
@@ -172,6 +180,7 @@ export function Dialog({
         tabIndex={-1}
         className={cn(
           'flex max-h-[100dvh] min-h-0 w-full flex-col overflow-hidden bg-cream-50 text-ink-950 shadow-2xl outline-none sm:max-h-[calc(100dvh-2rem)] sm:rounded-2xl',
+          placement === 'end' && 'h-[100dvh] max-h-[100dvh] sm:max-h-[100dvh] sm:rounded-none',
           sizes[size],
           panelClassName,
         )}

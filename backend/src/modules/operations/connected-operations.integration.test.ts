@@ -33,6 +33,7 @@ describe.skipIf(!enabled)('Connected operations PostgreSQL integration', () => {
     doctorEmployeeId = doctor.employee_id
     branchId = randomUUID()
     await db('branches').insert({ id: branchId, clinic_id: clinicId, name: 'Synthetic Operations', code: `OPS_${randomUUID().slice(0, 8)}`, is_active: true })
+    await db('user_branches').insert({ clinic_id: clinicId, user_id: ownerId, branch_id: branchId })
     await db('employee_branches').insert({ clinic_id: clinicId, employee_id: doctorEmployeeId, branch_id: branchId })
     await db('doctor_schedule_exceptions').insert({ clinic_id: clinicId, doctor_id: doctorId, branch_id: branchId, exception_type: 'AVAILABLE_OVERRIDE', starts_at: new Date('2026-10-19T08:00:00.000Z'), ends_at: new Date('2026-10-19T12:00:00.000Z'), status: 'ACTIVE', version: 1, reason: 'Synthetic waitlist concurrency window', created_by: ownerId })
     patientId = randomUUID()
@@ -45,13 +46,14 @@ describe.skipIf(!enabled)('Connected operations PostgreSQL integration', () => {
 
   afterAll(async () => { await db.destroy() })
 
-  it('persists consent-bound outbound intent without claiming external delivery', async () => {
+  it('preserves patient consent while containing automated outbound job creation', async () => {
     const service = new CommunicationService(new KnexCommunicationRepository(db), new DisabledMessageProvider(), () => now)
-    await expect(service.create(context(), { sourceType: 'APPOINTMENT', sourceId: appointmentId, sourceVersion: '1', channel: 'WHATSAPP', templateCode: 'APPOINTMENT_REMINDER_24H', scheduledFor: now.toISOString(), idempotencyKey: 'ops-message-no-consent' })).rejects.toMatchObject({ code: 'COMMUNICATION_CONSENT_NOT_RECORDED' })
+    const before = Number((await db('outbound_message_jobs').count({ count: '*' }).first())?.count ?? 0)
+    await expect(service.create(context(), { sourceType: 'APPOINTMENT', sourceId: appointmentId, sourceVersion: '1', channel: 'WHATSAPP', templateCode: 'APPOINTMENT_REMINDER_24H', scheduledFor: now.toISOString(), idempotencyKey: 'ops-message-no-consent' })).rejects.toMatchObject({ code: 'AUTOMATED_COMMUNICATIONS_DEFERRED', statusCode: 410 })
     await service.setPreference(context(), patientId, { channel: 'WHATSAPP', status: 'OPTED_IN', source: 'Synthetic explicit consent' })
-    const job = await service.create(context(), { sourceType: 'APPOINTMENT', sourceId: appointmentId, sourceVersion: '1', channel: 'WHATSAPP', templateCode: 'APPOINTMENT_REMINDER_24H', scheduledFor: now.toISOString(), idempotencyKey: 'ops-message-consented' }) as any
-    expect(job.status).toBe('BLOCKED_CONFIGURATION')
-    expect(await db('outbound_message_events').where({ job_id: job.id, event_type: 'BLOCKED_CONFIGURATION' }).count({ count: '*' }).first()).toMatchObject({ count: '1' })
+    await expect(service.create(context(), { sourceType: 'APPOINTMENT', sourceId: appointmentId, sourceVersion: '1', channel: 'WHATSAPP', templateCode: 'APPOINTMENT_REMINDER_24H', scheduledFor: now.toISOString(), idempotencyKey: 'ops-message-consented' })).rejects.toMatchObject({ code: 'AUTOMATED_COMMUNICATIONS_DEFERRED', statusCode: 410 })
+    expect(await db('patient_communication_preferences').where({ patient_id: patientId, channel: 'WHATSAPP' }).first()).toMatchObject({ consent_status: 'OPTED_IN' })
+    expect(Number((await db('outbound_message_jobs').count({ count: '*' }).first())?.count ?? 0)).toBe(before)
   })
 
   it('keeps waitlist offers explicit and does not cancel the current appointment', async () => {
@@ -116,12 +118,10 @@ describe.skipIf(!enabled)('Connected operations PostgreSQL integration', () => {
     }
   })
 
-  it('projects one source task and preserves notification/task/message state separation', async () => {
+  it('does not project deferred automated communication work', async () => {
     const service = new OperationsService(new KnexOperationsRepository(db), () => now)
     const result = await service.list(context())
     const blocked = result.items.filter((item) => item.sourceType === 'MESSAGE_FAILURE')
-    expect(blocked).toHaveLength(1)
-    expect(blocked[0]).toMatchObject({ status: 'BLOCKED_CONFIGURATION', bucket: 'NEEDS_INTERVENTION' })
-    expect(await db('outbound_message_jobs').where({ id: blocked[0].sourceId }).first()).toMatchObject({ status: 'BLOCKED_CONFIGURATION' })
+    expect(blocked).toEqual([])
   })
 })

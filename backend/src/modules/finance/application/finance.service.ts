@@ -292,8 +292,10 @@ export class FinanceService {
       await this.assertPatientBranchAccess(repo, context, patientId);
       const replay = await this.resolveIdempotentCommand(repo, context.clinic.id, "PREPAYMENT", key, commandFingerprint, () => repo.creditByKey(context.clinic.id, key));
       if (replay) return replay;
-      if (!(await repo.lockPatient(context.clinic.id, patientId)))
+      const patient = await repo.lockPatient(context.clinic.id, patientId);
+      if (!patient)
         throw this.notFound("PATIENT_NOT_FOUND");
+      if (patient.status !== "ACTIVE") throw this.conflict("PATIENT_INACTIVE");
       await this.assertWritable(repo, context.clinic.id, branchId, method, moneyToCents(amount), operationAt);
       const timezone =
         (await repo.clinicTimezone(context.clinic.id)) ?? "Africa/Cairo";

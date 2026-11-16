@@ -14,6 +14,7 @@ import { DocumentRepository } from "./document.repository";
 import { createDocumentRouter } from "./document.routes";
 import { DocumentService } from "./document.service";
 import { LocalPrivateObjectStorage } from "./infrastructure/local-private-object-storage";
+import type { MalwareScanner } from "./contracts/malware-scanner";
 
 const enabled = process.env.RUN_DB_INTEGRATION === "true";
 const { assertSafeTestDatabase } =
@@ -61,6 +62,10 @@ describe.skipIf(!enabled)(
       permissions,
     });
     const dependencies = [{}, {}, {}, {}] as any[];
+    const cleanScanner = {
+      configured: true,
+      scan: async () => ({ status: "CLEAN" as const }),
+    } satisfies MalwareScanner;
     const service = () =>
       new DocumentService(
         new DocumentRepository(db),
@@ -69,6 +74,10 @@ describe.skipIf(!enabled)(
         dependencies[1],
         dependencies[2],
         dependencies[3],
+        20 * 1024 * 1024,
+        () => new Date(),
+        false,
+        cleanScanner,
       );
     const metadata = (
       key: string,
@@ -611,6 +620,16 @@ describe.skipIf(!enabled)(
         })
         .first();
       expect(mismatch.availability_status).toBe("QUARANTINED");
+      const mismatchAudits = await db("audit_logs").where({
+        action: "PATIENT_ATTACHMENT_QUARANTINED",
+        entity_id: mismatch.id,
+      });
+      expect(mismatchAudits).toHaveLength(1);
+      expect(mismatchAudits[0].metadata).toMatchObject({
+        patientId,
+        reason: "VALIDATION_FAILED",
+        trigger: "UPLOAD_VALIDATION",
+      });
       await expect(
         service().download(context(), mismatch.id),
       ).rejects.toMatchObject({ code: "DOCUMENT_NOT_AVAILABLE" });
@@ -624,6 +643,130 @@ describe.skipIf(!enabled)(
           Buffer.from("<svg></svg>"),
         ),
       ).rejects.toMatchObject({ code: "DOCUMENT_UNSUPPORTED_FORMAT" });
+      const unsupported = await db("patient_attachments")
+        .where({
+          clinic_id: clinicId,
+          idempotency_key: "document-unsupported-0004",
+        })
+        .first();
+      expect(await db("audit_logs").where({
+        action: "PATIENT_ATTACHMENT_QUARANTINED",
+        entity_id: unsupported.id,
+      }).count<{ count: string }>("* as count").first()).toMatchObject({ count: "1" });
+    });
+
+    it("atomically audits malware-triggered quarantine and denies download", async () => {
+      const infectedScanner = {
+        configured: true,
+        scan: async () => ({ status: "INFECTED" as const, signature: "Synthetic.Test.Signature" }),
+      } satisfies MalwareScanner;
+      const guarded = new DocumentService(
+        new DocumentRepository(db),
+        new LocalPrivateObjectStorage(root),
+        dependencies[0],
+        dependencies[1],
+        dependencies[2],
+        dependencies[3],
+        20 * 1024 * 1024,
+        () => new Date("2026-11-15T10:00:00Z"),
+        false,
+        infectedScanner,
+      );
+      const key = "document-malware-quarantine-audit-0017";
+
+      await expect(guarded.upload(context(), patientId, metadata(key), png)).rejects.toMatchObject({
+        statusCode: 422,
+        code: "DOCUMENT_MALWARE_DETECTED",
+      });
+      const attachment = await db("patient_attachments").where({ idempotency_key: key }).first();
+      expect(attachment).toMatchObject({ availability_status: "QUARANTINED", malware_scan_status: "FAILED" });
+      const audits = await db("audit_logs").where({
+        action: "PATIENT_ATTACHMENT_QUARANTINED",
+        entity_id: attachment.id,
+      });
+      expect(audits).toHaveLength(1);
+      expect(audits[0].metadata).toMatchObject({
+        patientId,
+        reason: "MALWARE_DETECTED",
+        trigger: "AUTOMATED_MALWARE_SCAN",
+      });
+      expect(JSON.stringify(audits[0].metadata)).not.toContain("Synthetic.Test.Signature");
+      await expect(guarded.download(context(), attachment.id)).rejects.toMatchObject({ code: "DOCUMENT_NOT_AVAILABLE" });
+    });
+
+    it.each([
+      {
+        label: "validation",
+        key: "document-validation-audit-rollback-0018",
+        filename: "synthetic.pdf",
+        scanner: cleanScanner,
+        expectedStatus: "UPLOADING",
+        expectedScan: "PENDING",
+      },
+      {
+        label: "malware",
+        key: "document-malware-audit-rollback-0019",
+        filename: "synthetic.png",
+        scanner: {
+          configured: true,
+          scan: async () => ({ status: "INFECTED" as const, signature: "Synthetic.Test.Signature" }),
+        } satisfies MalwareScanner,
+        expectedStatus: "VALIDATING",
+        expectedScan: "PENDING",
+      },
+    ])("rolls back $label quarantine when its mandatory audit insert fails", async ({ key, filename, scanner, expectedStatus, expectedScan }) => {
+      const repository = new DocumentRepository(db);
+      repository.transaction = ((work: (scoped: DocumentRepository) => Promise<unknown>) => db.transaction(async (trx) => {
+        const scoped = new DocumentRepository(trx);
+        scoped.audit = async () => { throw new Error("synthetic mandatory quarantine audit failure"); };
+        return work(scoped);
+      })) as typeof repository.transaction;
+      const guarded = new DocumentService(
+        repository,
+        new LocalPrivateObjectStorage(root),
+        dependencies[0],
+        dependencies[1],
+        dependencies[2],
+        dependencies[3],
+        20 * 1024 * 1024,
+        () => new Date("2026-11-15T10:00:00Z"),
+        false,
+        scanner,
+      );
+
+      await expect(guarded.upload(context(), patientId, metadata(key, { originalFilename: filename }), png)).rejects.toMatchObject({
+        statusCode: 503,
+        code: "DOCUMENT_QUARANTINE_AUDIT_FAILED",
+      });
+      const attachment = await db("patient_attachments").where({ idempotency_key: key }).first();
+      expect(attachment).toMatchObject({ availability_status: expectedStatus, malware_scan_status: expectedScan });
+      expect(await db("audit_logs").where({
+        action: "PATIENT_ATTACHMENT_QUARANTINED",
+        entity_id: attachment.id,
+      }).count<{ count: string }>("* as count").first()).toMatchObject({ count: "0" });
+      expect(await new LocalPrivateObjectStorage(root).exists(attachment.storage_key)).toBe(false);
+      await expect(guarded.download(context(), attachment.id)).rejects.toMatchObject({ code: "DOCUMENT_NOT_AVAILABLE" });
+    });
+
+    it("does not duplicate the mandatory audit when a quarantined upload is retried", async () => {
+      const key = "document-duplicate-quarantine-audit-0020";
+      await expect(service().upload(
+        context(),
+        patientId,
+        metadata(key, { originalFilename: "synthetic.pdf" }),
+        png,
+      )).rejects.toMatchObject({ code: "DOCUMENT_TYPE_MISMATCH" });
+      await expect(service().upload(
+        context(),
+        patientId,
+        metadata(key, { originalFilename: "synthetic.pdf" }),
+        png,
+      )).rejects.toMatchObject({ code: "DOCUMENT_UPLOAD_NOT_RETRYABLE" });
+      const attachment = await db("patient_attachments").where({ idempotency_key: key }).first();
+      expect(await db("audit_logs").where({
+        action: "PATIENT_ATTACHMENT_QUARANTINED",
+        entity_id: attachment.id,
+      }).count<{ count: string }>("* as count").first()).toMatchObject({ count: "1" });
     });
 
     it("never reports AVAILABLE when durable storage fails", async () => {
@@ -643,6 +786,10 @@ describe.skipIf(!enabled)(
         dependencies[1],
         dependencies[2],
         dependencies[3],
+        20 * 1024 * 1024,
+        () => new Date(),
+        false,
+        cleanScanner,
       );
       await expect(
         failing.upload(
@@ -666,14 +813,14 @@ describe.skipIf(!enabled)(
       repository.transaction = ((
         work: (scoped: DocumentRepository) => Promise<unknown>,
       ) => work(repository)) as typeof repository.transaction;
-      const update = repository.updateAttachment.bind(repository);
+      const finalize = repository.finalizeAttachmentAvailable.bind(repository);
       let failFinalization = true;
-      repository.updateAttachment = async (clinic, id, fields) => {
-        if (fields.availability_status === "AVAILABLE" && failFinalization) {
+      repository.finalizeAttachmentAvailable = async (clinic, id, storageKey, checksum, fields) => {
+        if (failFinalization) {
           failFinalization = false;
           throw new Error("synthetic metadata commit failure");
         }
-        return update(clinic, id, fields);
+        return finalize(clinic, id, storageKey, checksum, fields);
       };
       const unstable = new DocumentService(
         repository,
@@ -682,6 +829,10 @@ describe.skipIf(!enabled)(
         dependencies[1],
         dependencies[2],
         dependencies[3],
+        20 * 1024 * 1024,
+        () => new Date(),
+        false,
+        cleanScanner,
       );
       await expect(
         unstable.upload(
@@ -711,6 +862,276 @@ describe.skipIf(!enabled)(
           .count<{ count: string }>("* as count")
           .first(),
       ).toMatchObject({ count: "1" });
+    });
+
+    it("never lets stale upload finalization publish an attachment after quarantine commits", async () => {
+      const repository = new DocumentRepository(db);
+      const durableStorage = new LocalPrivateObjectStorage(root);
+      let releaseCommit!: () => void;
+      let reportCommitStarted!: () => void;
+      const commitStarted = new Promise<void>((resolve) => { reportCommitStarted = resolve; });
+      const commitMayReturn = new Promise<void>((resolve) => { releaseCommit = resolve; });
+      const storage = {
+        stage: durableStorage.stage.bind(durableStorage),
+        read: durableStorage.read.bind(durableStorage),
+        exists: durableStorage.exists.bind(durableStorage),
+        discardStage: durableStorage.discardStage.bind(durableStorage),
+        commit: async (stageId: string, storageKey: string, checksum: string) => {
+          await durableStorage.commit(stageId, storageKey, checksum);
+          reportCommitStarted();
+          await commitMayReturn;
+        },
+      };
+      const racing = new DocumentService(
+        repository,
+        storage,
+        dependencies[0],
+        dependencies[1],
+        dependencies[2],
+        dependencies[3],
+        20 * 1024 * 1024,
+        () => new Date("2026-11-15T10:00:00Z"),
+        false,
+        cleanScanner,
+      );
+      const key = "document-quarantine-race-0011";
+      const upload = racing.upload(context(), patientId, metadata(key), png);
+      await commitStarted;
+      const pending = await db("patient_attachments").where({ idempotency_key: key }).first();
+      await new DocumentRepository(db).transaction(async (scoped) => {
+        const quarantined = await scoped.quarantineCurrentUploadOperation(
+          clinicId,
+          pending.id,
+          pending.storage_key,
+          "VALIDATING",
+          "PASSED",
+          pending.sha256_checksum,
+          {
+            availability_status: "QUARANTINED",
+            malware_scan_status: "FAILED",
+            failure_code: "DOCUMENT_VALIDATION_FAILED",
+            quarantined_by: ownerId,
+            quarantined_at: new Date("2026-11-15T10:00:01Z"),
+            quarantine_reason: "VALIDATION_FAILED",
+          },
+        );
+        expect(quarantined).toBeTruthy();
+        await scoped.audit(clinicId, ownerId, "PATIENT_ATTACHMENT_QUARANTINED", "PATIENT_ATTACHMENT", pending.id, {
+          patientId,
+          reason: "VALIDATION_FAILED",
+          trigger: "UPLOAD_VALIDATION",
+        });
+      });
+      releaseCommit();
+
+      await expect(upload).rejects.toMatchObject({ statusCode: 409, code: "DOCUMENT_UPLOAD_STALE_FINALIZATION" });
+      await expect(db("patient_attachments").where({ id: pending.id }).first()).resolves.toMatchObject({
+        availability_status: "QUARANTINED",
+        quarantine_reason: "VALIDATION_FAILED",
+      });
+      expect(await db("audit_logs").where({ action: "PATIENT_ATTACHMENT_UPLOADED", entity_id: pending.id }).count<{ count: string }>("* as count").first()).toMatchObject({ count: "0" });
+      expect(await db("audit_logs").where({ action: "PATIENT_ATTACHMENT_QUARANTINED", entity_id: pending.id }).count<{ count: string }>("* as count").first()).toMatchObject({ count: "1" });
+      await expect(racing.download(context(ownerId, ["patient_documents.download_administrative"]), pending.id)).rejects.toMatchObject({ code: "DOCUMENT_NOT_AVAILABLE" });
+    });
+
+    it("lets an authorized quarantine waiting on finalization win the final secure state", async () => {
+      const uploaded = await service().upload(
+        context(),
+        patientId,
+        metadata("document-finalize-before-quarantine-0012"),
+        png,
+      );
+      const existing = await db("patient_attachments").where({ id: uploaded.id }).first();
+      await db("patient_attachments").where({ id: uploaded.id }).update({
+        availability_status: "VALIDATING",
+        malware_scan_status: "PASSED",
+        quarantined_by: null,
+        quarantined_at: null,
+        quarantine_reason: null,
+      });
+
+      let releaseFinalizer!: () => void;
+      let reportFinalizerLocked!: () => void;
+      const finalizerLocked = new Promise<void>((resolve) => { reportFinalizerLocked = resolve; });
+      const finalizerMayCommit = new Promise<void>((resolve) => { releaseFinalizer = resolve; });
+      const finalization = db.transaction(async (trx) => {
+        const scoped = new DocumentRepository(trx);
+        const finalized = await scoped.finalizeAttachmentAvailable(
+          clinicId,
+          uploaded.id,
+          existing.storage_key,
+          existing.sha256_checksum,
+          { availability_status: "AVAILABLE", available_at: new Date("2026-11-15T10:10:00Z") },
+        );
+        expect(finalized).toBeTruthy();
+        reportFinalizerLocked();
+        await finalizerMayCommit;
+        await scoped.audit(clinicId, receptionId, "PATIENT_ATTACHMENT_UPLOADED", "PATIENT_ATTACHMENT", uploaded.id, { syntheticConcurrencyProof: true });
+      });
+
+      await finalizerLocked;
+      const quarantine = service().quarantine(
+        context(ownerId, ["patient_documents.quarantine", "patient_documents.download_administrative"]),
+        uploaded.id,
+        "Synthetic quarantine queued behind finalization",
+      );
+      releaseFinalizer();
+      await finalization;
+      await expect(quarantine).resolves.toMatchObject({ status: "QUARANTINED" });
+      await expect(db("patient_attachments").where({ id: uploaded.id }).first()).resolves.toMatchObject({
+        availability_status: "QUARANTINED",
+        quarantine_reason: "Synthetic quarantine queued behind finalization",
+      });
+    });
+
+    it("allows exactly one of two concurrent finalizers to publish the current operation", async () => {
+      const uploaded = await service().upload(
+        context(),
+        patientId,
+        metadata("document-two-finalizers-0013"),
+        png,
+      );
+      const existing = await db("patient_attachments").where({ id: uploaded.id }).first();
+      await db("patient_attachments").where({ id: uploaded.id }).update({
+        availability_status: "VALIDATING",
+        malware_scan_status: "PASSED",
+      });
+      const auditsBefore = Number((await db("audit_logs").where({
+        action: "PATIENT_ATTACHMENT_UPLOADED",
+        entity_id: uploaded.id,
+      }).count<{ count: string }>("* as count").first())?.count ?? 0);
+
+      const attempt = () => new DocumentRepository(db).transaction(async (scoped) => {
+        const finalized = await scoped.finalizeAttachmentAvailable(
+          clinicId,
+          uploaded.id,
+          existing.storage_key,
+          existing.sha256_checksum,
+          { availability_status: "AVAILABLE", available_at: new Date("2026-11-15T10:20:00Z") },
+        );
+        if (!finalized) return false;
+        await scoped.audit(clinicId, receptionId, "PATIENT_ATTACHMENT_UPLOADED", "PATIENT_ATTACHMENT", uploaded.id, { syntheticConcurrentFinalizer: true });
+        return true;
+      });
+      const outcomes = await Promise.all([attempt(), attempt()]);
+
+      expect(outcomes.sort()).toEqual([false, true]);
+      expect(await db("patient_attachments").where({ id: uploaded.id }).first()).toMatchObject({ availability_status: "AVAILABLE" });
+      const auditsAfter = Number((await db("audit_logs").where({
+        action: "PATIENT_ATTACHMENT_UPLOADED",
+        entity_id: uploaded.id,
+      }).count<{ count: string }>("* as count").first())?.count ?? 0);
+      expect(auditsAfter - auditsBefore).toBe(1);
+    });
+
+    it("rejects an old clean result when the current object checksum is different", async () => {
+      const uploaded = await service().upload(
+        context(),
+        patientId,
+        metadata("document-stale-scan-generation-0014"),
+        png,
+      );
+      const existing = await db("patient_attachments").where({ id: uploaded.id }).first();
+      const newerChecksum = "f".repeat(64);
+      await db("patient_attachments").where({ id: uploaded.id }).update({
+        availability_status: "VALIDATING",
+        malware_scan_status: "PENDING",
+        sha256_checksum: newerChecksum,
+      });
+
+      const repository = new DocumentRepository(db);
+      await expect(repository.quarantineCurrentUploadOperation(
+        clinicId,
+        uploaded.id,
+        "wrong/storage-key",
+        "VALIDATING",
+        "PENDING",
+        newerChecksum,
+        { availability_status: "QUARANTINED" },
+      )).resolves.toBeUndefined();
+      await expect(repository.quarantineCurrentUploadOperation(
+        clinicId,
+        uploaded.id,
+        existing.storage_key,
+        "VALIDATING",
+        "PENDING",
+        existing.sha256_checksum,
+        { availability_status: "QUARANTINED" },
+      )).resolves.toBeUndefined();
+      await db("patient_attachments").where({ id: uploaded.id }).update({ malware_scan_status: "PASSED" });
+
+      await expect(repository.finalizeAttachmentAvailable(
+        clinicId,
+        uploaded.id,
+        existing.storage_key,
+        existing.sha256_checksum,
+        { availability_status: "AVAILABLE", available_at: new Date("2026-11-15T10:30:00Z") },
+      )).resolves.toBeUndefined();
+      await expect(db("patient_attachments").where({ id: uploaded.id }).first()).resolves.toMatchObject({
+        availability_status: "VALIDATING",
+        malware_scan_status: "PASSED",
+        sha256_checksum: newerChecksum,
+      });
+    });
+
+    it("fails closed when the configured malware scanner is unreachable", async () => {
+      const unreachableScanner = {
+        configured: true,
+        scan: async () => { throw new Error("synthetic scanner timeout"); },
+      } satisfies MalwareScanner;
+      const guarded = new DocumentService(
+        new DocumentRepository(db),
+        new LocalPrivateObjectStorage(root),
+        dependencies[0],
+        dependencies[1],
+        dependencies[2],
+        dependencies[3],
+        20 * 1024 * 1024,
+        () => new Date(),
+        false,
+        unreachableScanner,
+      );
+      const key = "document-scanner-unreachable-0015";
+
+      await expect(guarded.upload(context(), patientId, metadata(key), png)).rejects.toMatchObject({
+        statusCode: 503,
+        code: "DOCUMENT_MALWARE_SCAN_FAILED",
+      });
+      const failed = await db("patient_attachments").where({ idempotency_key: key }).first();
+      expect(failed).toMatchObject({ availability_status: "FAILED", malware_scan_status: "FAILED" });
+      expect(await new LocalPrivateObjectStorage(root).exists(failed.storage_key)).toBe(false);
+      expect(await db("audit_logs").where({ action: "PATIENT_ATTACHMENT_UPLOADED", entity_id: failed.id }).count<{ count: string }>("* as count").first()).toMatchObject({ count: "0" });
+    });
+
+    it("rolls back availability when the mandatory upload audit fails", async () => {
+      const repository = new DocumentRepository(db);
+      repository.transaction = ((work: (scoped: DocumentRepository) => Promise<unknown>) => db.transaction(async (trx) => {
+        const scoped = new DocumentRepository(trx);
+        scoped.audit = async () => { throw new Error("synthetic mandatory audit failure"); };
+        return work(scoped);
+      })) as typeof repository.transaction;
+      const guarded = new DocumentService(
+        repository,
+        new LocalPrivateObjectStorage(root),
+        dependencies[0],
+        dependencies[1],
+        dependencies[2],
+        dependencies[3],
+        20 * 1024 * 1024,
+        () => new Date(),
+        false,
+        cleanScanner,
+      );
+      const key = "document-audit-rollback-0016";
+
+      await expect(guarded.upload(context(), patientId, metadata(key), png)).rejects.toMatchObject({
+        statusCode: 503,
+        code: "DOCUMENT_METADATA_COMMIT_FAILED",
+      });
+      const pending = await db("patient_attachments").where({ idempotency_key: key }).first();
+      expect(pending).toMatchObject({ availability_status: "VALIDATING", malware_scan_status: "PASSED" });
+      expect(await new LocalPrivateObjectStorage(root).exists(pending.storage_key)).toBe(true);
+      expect(await db("audit_logs").where({ action: "PATIENT_ATTACHMENT_UPLOADED", entity_id: pending.id }).count<{ count: string }>("* as count").first()).toMatchObject({ count: "0" });
     });
 
     it("preserves the original and audits an explicit replacement relation", async () => {

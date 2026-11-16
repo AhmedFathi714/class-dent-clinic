@@ -10,6 +10,30 @@ Reception transcription of Doctor-written treatment services or prices is exclud
 
 The V1 navigation intentionally omits Inventory, daily supplies, HR and Payroll. Their code, permissions, migrations and historical entries remain intact. Supplier Finance remains available to authorized Owners and its movements continue to participate in the canonical cashbox and reports.
 
+### Browser-test scope
+
+The active V1 browser gate uses `frontend/playwright.v1-release.config.ts`. It runs the active mocked-browser regression without silently counting deferred, persistent-UAT, or guarded full-stack tests as skips. Active V1 keeps standalone Leads retired: the Backend containment test requires `410 CRM_LEADS_RETIRED`, while `v1-containment.spec.ts` verifies that the Leads navigation and route are absent without calling the historical CRM API. The historical CRM browser suite and deferred Payroll suite remain discoverable through their dedicated configurations, but are not active-V1 acceptance tests.
+
+The seven persistent Manual UAT specifications remain isolated behind `frontend/playwright.uat.config.ts`; never run that configuration without separate authorization for the intended UAT environment. Guarded lifecycle, documents, Finance/Reports, Finance Viewer, Supplier and Orthodontic specifications run through their existing disposable PostgreSQL runners and dedicated Playwright configurations. They are required release evidence, not ignored functionality.
+
+The three preserved Payroll tests are listed, but not executed or counted as passing, with:
+
+```bash
+cd frontend
+npx playwright test --config=playwright.deferred-payroll.config.ts --list
+```
+
+Re-enable that suite in the release gate only after Payroll/advanced HR has an approved V1 scope, `/compensation` is deliberately restored with Backend authorization, and its financial policies receive the required independent safety review. Until then, the V1 gate proves Payroll navigation is absent, direct navigation fails safely without calling Payroll APIs, Employee management remains operational, and authorized Doctor schedule management remains available.
+
+Run the active browser gate with:
+
+```bash
+cd frontend
+npx playwright test --config=playwright.v1-release.config.ts
+```
+
+The historical CRM browser suite is retained as evidence of the deferred module, not as an active-V1 acceptance suite. Do not supply credentials or reactivate Leads merely to make that historical workflow pass.
+
 ## Environment isolation
 
 Create separate PostgreSQL databases, users and credentials for Development, Staging and Production. Create separate access-token and refresh-token signing secrets for every environment. Never copy a `.env` file between environments. Start from [root environment template](../../.env.example) and [Backend template](../../backend/.env.example), store real values outside Git, and restrict access to the deployment operator.

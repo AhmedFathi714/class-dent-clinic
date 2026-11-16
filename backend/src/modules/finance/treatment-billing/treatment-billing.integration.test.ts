@@ -1,6 +1,9 @@
 import { randomUUID } from "node:crypto";
+import express from "express";
+import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { db } from "../../../shared/database/knex";
+import { errorMiddleware } from "../../../shared/middleware/error.middleware";
 import type { AuthContext } from "../../auth/auth.types";
 import { FinanceService } from "../application/finance.service";
 import { KnexFinanceRepository } from "../infrastructure/knex-finance.repository";
@@ -8,6 +11,7 @@ import { KnexJourneyRepository } from "../../journey/infrastructure/knex-journey
 import type { VisitDraftInput } from "../../journey/journey.types";
 import { TreatmentBillingRepository } from "./treatment-billing.repository";
 import { TreatmentBillingService } from "./treatment-billing.service";
+import { createTreatmentBillingRouter } from "./treatment-billing.routes";
 
 const enabled = process.env.RUN_DB_INTEGRATION === "true";
 const { assertSafeTestDatabase } = require("../../../../scripts/test-database-guard") as { assertSafeTestDatabase: () => string };
@@ -241,6 +245,102 @@ describe.skipIf(!enabled)("Treatment billing and clinical execution PostgreSQL i
     expect(await db("treatment_billing_units").where({ treatment_plan_item_id: fixture.item.id }).count({ count: "*" }).first()).toMatchObject({ count: "1" });
     expect(await db("treatment_payment_terms").where({ billing_unit_id: activated.id }).count({ count: "*" }).first()).toMatchObject({ count: "2" });
     expect(await db("charges").where({ patient_id: fixture.patientId, source: "TREATMENT_PAYMENT_TERM" }).count({ count: "*" }).first()).toMatchObject({ count: "1" });
+  });
+
+  it("denies Doctor direct API access to treatment financial terms and rechecks live permission scope", async () => {
+    const fixture = await createApprovedTreatment(29);
+    const billing = new TreatmentBillingService(new TreatmentBillingRepository(db), () => now);
+    const activated: any = await billing.activate(receptionContext(), fixture.item.id, {
+      branchId,
+      expectedPlanVersion: fixture.plan.version,
+      agreedTotal: "2500.00",
+      acceptanceMethod: "IN_PERSON_ADMINISTRATIVE_RECORD",
+      acceptanceReference: "Synthetic accepted terms",
+      idempotencyKey: randomUUID(),
+      terms: [
+        { label: "Down payment", amount: "1000.00", triggerType: "UPFRONT" },
+        { label: "Completion", amount: "1500.00", triggerType: "PLAN_ITEM_COMPLETION" },
+      ],
+    });
+    expect(activated).toMatchObject({ agreedTotal: "2500.00" });
+
+    let liveContext = doctorContext();
+    const app = express();
+    app.use(express.json());
+    app.use("/api/treatment-billing", createTreatmentBillingRouter({
+      async authenticateRequest() {
+        return { context: liveContext, sessionId: randomUUID() };
+      },
+    }));
+    app.use(errorMiddleware);
+
+    const doctorDenied = await request(app)
+      .get(`/api/treatment-billing/items/${fixture.item.id}`)
+      .set({ Authorization: "Bearer synthetic" });
+    expect(doctorDenied.status).toBe(403);
+    expect(doctorDenied.body.error).toMatchObject({ code: "AUTH_FORBIDDEN" });
+    expect(JSON.stringify(doctorDenied.body)).not.toContain("2500.00");
+    expect(JSON.stringify(doctorDenied.body)).not.toContain("1000.00");
+
+    liveContext = { ...doctorContext(), permissions: ["treatment_plans.manage", "treatment_plans.view", "patient_accounts.view"] };
+    const doctorWithUnexpectedFinancialRead = await request(app)
+      .get(`/api/treatment-billing/items/${fixture.item.id}`)
+      .set({ Authorization: "Bearer synthetic" });
+    expect(doctorWithUnexpectedFinancialRead.status).toBe(403);
+    expect(doctorWithUnexpectedFinancialRead.body.error).toMatchObject({ code: "AUTH_FORBIDDEN" });
+    expect(doctorWithUnexpectedFinancialRead.body).not.toHaveProperty("data");
+
+    liveContext = {
+      ...doctorContext(),
+      permissions: [
+        "treatment_plans.manage",
+        "treatment_plans.view",
+        "patient_accounts.view",
+        "payments.view",
+        "treatment_billing.activate",
+      ],
+    };
+    const doctorWithUnexpectedFinancialBundle = await request(app)
+      .get(`/api/treatment-billing/items/${fixture.item.id}`)
+      .set({ Authorization: "Bearer synthetic" });
+    expect(doctorWithUnexpectedFinancialBundle.status).toBe(403);
+
+    liveContext = receptionContext();
+    const authorized = await request(app)
+      .get(`/api/treatment-billing/items/${fixture.item.id}`)
+      .set({ Authorization: "Bearer synthetic" });
+    expect(authorized.status).toBe(200);
+    expect(authorized.body.data).toMatchObject({ agreedTotal: "2500.00" });
+
+    liveContext = financeContext();
+    const ownerAuthorized = await request(app)
+      .get(`/api/treatment-billing/items/${fixture.item.id}`)
+      .set({ Authorization: "Bearer synthetic" });
+    expect(ownerAuthorized.status).toBe(200);
+    expect(ownerAuthorized.body.data).toMatchObject({ agreedTotal: "2500.00" });
+
+    liveContext = {
+      ...doctorContext(),
+      roles: ["FINANCE_VIEWER"],
+      permissions: ["finance.viewer.read", "patient_accounts.view"],
+    };
+    const financeViewerOutsideContract = await request(app)
+      .get(`/api/treatment-billing/items/${fixture.item.id}`)
+      .set({ Authorization: "Bearer synthetic" });
+    expect(financeViewerOutsideContract.status).toBe(403);
+
+    liveContext = { ...receptionContext(), permissions: ["treatment_billing.activate"] };
+    const revoked = await request(app)
+      .get(`/api/treatment-billing/items/${fixture.item.id}`)
+      .set({ Authorization: "Bearer synthetic" });
+    expect(revoked.status).toBe(403);
+
+    liveContext = { ...receptionContext(), branches: [{ id: randomUUID(), name: "Other branch" }] };
+    const wrongBranch = await request(app)
+      .get(`/api/treatment-billing/items/${fixture.item.id}`)
+      .set({ Authorization: "Bearer synthetic" });
+    expect(wrongBranch.status).toBe(403);
+    expect(wrongBranch.body.error).toMatchObject({ code: "BRANCH_FORBIDDEN" });
   });
 
   it("activates a new price-free clinical plan item from the approved catalog, not Doctor input", async () => {

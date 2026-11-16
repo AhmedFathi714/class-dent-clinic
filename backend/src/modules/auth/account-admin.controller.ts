@@ -44,6 +44,17 @@ export class AccountAdminController {
     } catch (error) { next(error); }
   };
 
+  correctInvitedIdentity = async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    try {
+      const user = await this.service.correctInvitedIdentity(
+        this.actor(req),
+        this.userId(req.params.userId),
+        { username: req.body?.username, email: req.body?.email },
+      );
+      res.status(200).json({ success: true, data: user });
+    } catch (error) { next(error); }
+  };
+
   setAccountStatus = async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
     try {
       if (typeof req.body?.enabled !== "boolean") {

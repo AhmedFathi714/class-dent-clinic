@@ -44,10 +44,19 @@ export class AuthApiError extends Error {
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const headers = new Headers(init?.headers)
+  if (typeof init?.body === 'string' && !headers.has('Content-Type')) {
+    try {
+      JSON.parse(init.body)
+      headers.set('Content-Type', 'application/json')
+    } catch {
+      // Preserve the browser's default content type for non-JSON string bodies.
+    }
+  }
   const response = await fetch(`/api/auth${path}`, {
-    credentials: 'include',
-    headers: { 'Content-Type': 'application/json', ...init?.headers },
     ...init,
+    credentials: 'include',
+    headers,
   })
 
   if (!response.ok) {
@@ -126,6 +135,9 @@ export const authApi = {
   }),
   resendInvitation: (accessToken: string, userId: string) => request<void>(`/users/${userId}/invitation`, {
     method: 'POST', headers: { Authorization: `Bearer ${accessToken}` },
+  }),
+  correctInvitedIdentity: (accessToken: string, userId: string, input: { username?: string; email?: string }) => request<ManagedUser>(`/users/${userId}/invited-identity`, {
+    method: 'PATCH', headers: { Authorization: `Bearer ${accessToken}` }, body: JSON.stringify(input),
   }),
   adminRequestPasswordReset: (accessToken: string, userId: string) => request<void>(`/users/${userId}/password-reset`, {
     method: 'POST', headers: { Authorization: `Bearer ${accessToken}` },

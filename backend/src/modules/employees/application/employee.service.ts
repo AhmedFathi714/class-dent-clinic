@@ -1,7 +1,7 @@
 import { AppError } from "../../../shared/errors/appError";
 import type { AuthContext } from "../../auth/auth.types";
 import { AuthIdentityConflictError } from "../../auth/contracts/auth-identity-conflict.error";
-import type { EmailSender } from "../../auth/contracts/email-sender";
+import { safeEmailDeliveryFailure, type EmailSender } from "../../auth/contracts/email-sender";
 import type { OneTimeTokenService } from "../../auth/contracts/one-time-token-service";
 import type { SecurityAuditWriter } from "../../auth/contracts/security-audit-writer";
 import { assertAllowedRoleCombination } from "../../auth/domain/role-combination-policy";
@@ -107,13 +107,30 @@ export class EmployeeService {
 
     try {
       await this.emailSender.sendInvitation({ email: result.account.email, name: result.employee.fullName, token: token.value });
-    } catch {
+    } catch (error) {
+      await this.securityAudit.record({
+        clinicId,
+        actorUserId: context.user.id,
+        targetUserId: result.account.id,
+        action: "INVITATION_DELIVERY_FAILED",
+        metadata: {
+          deliveryPurpose: "INVITATION",
+          deliveryAttempt: "INITIAL",
+          ...safeEmailDeliveryFailure(error),
+        },
+      });
       throw new AppError("Employee was created but the invitation could not be delivered", 503, "AUTH_INVITATION_DELIVERY_FAILED", {
         employeeId: result.employee.id,
         userId: result.account.id,
       });
     }
-    await this.securityAudit.record({ clinicId, actorUserId: context.user.id, targetUserId: result.account.id, action: "INVITATION_SENT" });
+    await this.securityAudit.record({
+      clinicId,
+      actorUserId: context.user.id,
+      targetUserId: result.account.id,
+      action: "INVITATION_SENT",
+      metadata: { deliveryPurpose: "INVITATION", deliveryAttempt: "INITIAL" },
+    });
     return result;
   }
 
@@ -162,7 +179,7 @@ export class EmployeeService {
       if (!result) throw new AppError("Employee was not found", 404, "EMPLOYEE_NOT_FOUND");
       if ("blockedReason" in result) {
         if (result.blockedReason === "LAST_ACTIVE_OWNER") throw new AppError("The last active Owner cannot be deactivated", 409, "EMPLOYEE_LAST_OWNER_PROTECTED");
-        if (result.blockedReason === "FUTURE_APPOINTMENTS") throw new AppError("Doctor has future appointments", 409, "EMPLOYEE_FUTURE_APPOINTMENTS");
+        if (result.blockedReason === "FUTURE_APPOINTMENTS") throw new AppError("Doctor has future appointments", 409, "EMPLOYEE_FUTURE_APPOINTMENTS", result.conflictDetails);
         if (result.blockedReason === "ALREADY_INACTIVE") throw new AppError("Employee is already inactive", 409, "EMPLOYEE_ALREADY_INACTIVE");
         if (result.blockedReason === "ALREADY_ACTIVE") throw new AppError("Employee is already active", 409, "EMPLOYEE_ALREADY_ACTIVE");
         throw new AppError("Employee status conflict", 409, "EMPLOYEE_VERSION_CONFLICT");

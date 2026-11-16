@@ -11,3 +11,12 @@ export function defaultWorkspace(permissions: readonly Permission[]) {
   if (has('patients.search')) return '/patients'
   return '/unauthorized'
 }
+
+export function workspaceAfterAuthorizationTransition(
+  previousScopeKey: string,
+  currentScopeKey: string,
+  permissions: readonly Permission[],
+) {
+  if (previousScopeKey === currentScopeKey) return null
+  return defaultWorkspace(permissions)
+}

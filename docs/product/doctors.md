@@ -15,13 +15,15 @@
 | --- | --- | --- |
 | Saturday | Dr Salma Ali | 12:00 → 22:00 |
 | Sunday | Dr Belal Sayed | 12:00 → 22:00 |
-| Monday | Dr Safi El Shorbagy | 12:00 → 22:00 |
+| Monday | لا يوجد جدول متكرر معتمد حاليًا | — |
 | Tuesday | Dr Belal Sayed | 12:00 → 22:00 |
 | Wednesday | Dr Salma Ali | 12:00 → 22:00 |
-| Thursday | Dr Safi El Shorbagy | 12:00 → 22:00 |
+| Thursday | لا يوجد جدول متكرر معتمد حاليًا | — |
 | Friday | لا يوجد جدول متكرر حاليًا | — |
 
 هذا جدول تشغيل حالي محفوظ كـconfigurable data؛ **لا يُكتب hard-coded في Frontend logic**. Weekly schedule والاستثناءات/الإجازات بتاريخ محدد مفهومان مختلفان.
+
+د. صافي الشوربجي غادر العيادة، لذلك حسابه وDoctor profile الخاص به مؤرشفان وغير متاحين للحجز، مع الحفاظ على أي تاريخ سابق. د. أحمد سالم هوية تجريبية مؤرشفة وليست ضمن القائمة التشغيلية.
 
 ## Schedule Foundation Contract
 

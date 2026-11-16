@@ -537,10 +537,13 @@ export class JourneyService {
       }
       return this.appointmentProjection(context, appointment);
     };
-    const existingRetry = await this.repository.appointmentByIdempotency(context.clinic.id, key);
-    if (existingRetry) {
-      return retryProjection(existingRetry);
-    }
+    const authorizedRetry = await this.repository.transaction(async (repo) => {
+      const retry = await repo.appointmentByIdempotency(context.clinic.id, key);
+      if (!retry) return null;
+      await this.assertLiveAppointmentMutationAuthorization(repo, context, branchId, "appointments.create");
+      return retryProjection(retry);
+    });
+    if (authorizedRetry) return authorizedRetry;
     const quotedService = serviceId
       ? await this.repository.serviceForBooking(context.clinic.id, serviceId)
       : null;
@@ -549,11 +552,6 @@ export class JourneyService {
     const fingerprint = requestFingerprint(duration);
     const end = new Date(start.getTime() + duration * 60_000);
     const localDate = startsLocal.slice(0, 10);
-    const existing = await this.repository.appointmentByIdempotency(
-      context.clinic.id,
-      key,
-    );
-    if (existing) return retryProjection(existing);
     const requestedTask = followUpTaskId
       ? await this.repository.followUpById(context.clinic.id, followUpTaskId)
       : null;
@@ -614,11 +612,11 @@ export class JourneyService {
     );
     try {
       return await this.repository.transaction(async (repo) => {
-        const retry = await repo.appointmentByIdempotency(
-          context.clinic.id,
-          key,
-        );
-        if (retry) return retryProjection(retry);
+        const retry = await repo.appointmentByIdempotency(context.clinic.id, key);
+        if (retry) {
+          await this.assertLiveAppointmentMutationAuthorization(repo, context, branchId, "appointments.create");
+          return retryProjection(retry);
+        }
         if (followUpTaskId) {
           const task = await repo.lockFollowUp(
             context.clinic.id,
@@ -655,6 +653,21 @@ export class JourneyService {
         if (!await repo.lockBookableDoctor(context.clinic.id, doctorId, branchId)) {
           throw this.conflict("DOCTOR_NOT_AVAILABLE");
         }
+        await this.assertLiveAppointmentMutationAuthorization(repo, context, branchId, "appointments.create");
+        const serializedRetry = await repo.appointmentByIdempotency(context.clinic.id, key);
+        if (serializedRetry) return retryProjection(serializedRetry);
+        // The Doctor row is the shared scheduling resource lock. Revalidate the
+        // committed availability only after acquiring it so a concurrent
+        // schedule withdrawal or deactivation cannot race this booking.
+        await this.assertBookable(
+          context,
+          patientId,
+          doctorId,
+          branchId,
+          localDate,
+          start,
+          end,
+        );
         const appointment = await repo.createAppointment({
           clinic_id: context.clinic.id,
           branch_id: branchId,
@@ -780,6 +793,10 @@ export class JourneyService {
       if (current.purpose === "TREATMENT_SESSION" && (!linkedTask || duration !== linkedTask.suggested_duration_minutes))
         throw this.conflict("SHORT_SESSION_RESCHEDULE_REQUIRES_NEW_APPROVAL");
       const end = new Date(start.getTime() + duration * 60_000);
+      if (!await repo.lockBookableDoctor(context.clinic.id, doctorId, branchId)) {
+        throw this.conflict("DOCTOR_NOT_AVAILABLE");
+      }
+      await this.assertLiveAppointmentMutationAuthorization(repo, context, branchId, "appointments.reschedule");
       await this.assertBookable(
         context,
         current.patient_id,
@@ -790,9 +807,6 @@ export class JourneyService {
         end,
         appointmentId,
       );
-      if (!await repo.lockBookableDoctor(context.clinic.id, doctorId, branchId)) {
-        throw this.conflict("DOCTOR_NOT_AVAILABLE");
-      }
       try {
         const updated = await repo.updateAppointment(
           context.clinic.id,
@@ -869,6 +883,10 @@ export class JourneyService {
       if (new Date(row.planned_end_at).getTime() <= this.now().getTime())
         throw this.conflict("APPOINTMENT_SLOT_NO_LONGER_RESTORABLE");
       const timezone = await this.timezone(context.clinic.id);
+      if (!await repo.lockBookableDoctor(context.clinic.id, row.doctor_id, row.branch_id)) {
+        throw this.conflict("DOCTOR_NOT_AVAILABLE");
+      }
+      await this.assertLiveAppointmentMutationAuthorization(repo, context, row.branch_id, "appointments.outcome.correct");
       await this.assertBookable(
         context,
         row.patient_id,
@@ -1259,21 +1277,11 @@ export class JourneyService {
         visit.status === "DRAFT" &&
         appointment.journey_state === "AWAITING_PAYMENT"
       )
-        return {
-          appointment: await repo.appointment(
-            context.clinic.id,
-            appointment.id,
-          ),
-          visit: this.visitProjection(
-            context,
-            await repo.visitById(context.clinic.id, visitId),
-          ),
-          amountDue: await repo.cashierPayableAmount(
-            context.clinic.id,
-            visit.patient_id,
-            appointment.id,
-          ),
-        };
+        return this.cashierHandoffProjection(
+          context,
+          await repo.appointment(context.clinic.id, appointment.id),
+          await repo.visitById(context.clinic.id, visitId),
+        );
       if (visit.status !== "DRAFT" || Number(visit.version) !== expectedVisit)
         throw this.conflict("VISIT_VERSION_CONFLICT");
       if (
@@ -1298,14 +1306,11 @@ export class JourneyService {
         { fromState: "WITH_DOCTOR", toState: "AWAITING_PAYMENT", amount },
       );
       if (!updated) throw this.conflict("APPOINTMENT_VERSION_CONFLICT");
-      return {
-        appointment: await repo.appointment(context.clinic.id, appointment.id),
-        visit: this.visitProjection(
-          context,
-          await repo.visitById(context.clinic.id, visitId),
-        ),
-        amountDue: amount,
-      };
+      return this.cashierHandoffProjection(
+        context,
+        await repo.appointment(context.clinic.id, appointment.id),
+        await repo.visitById(context.clinic.id, visitId),
+      );
     });
   }
   async confirmCashierPayment(
@@ -1373,6 +1378,9 @@ export class JourneyService {
   }
   async orthodonticFiles(context: AuthContext, input: Record<string, unknown>) {
     this.requireAny(context, ["visits.view", "clinical.visit.view"]);
+    const branchIds = input.branchId
+      ? [this.branch(context, input.branchId)]
+      : context.branches.map((branch) => branch.id);
     const doctorId = await this.repository.doctorIdForUser(
       context.clinic.id,
       context.user.id,
@@ -1400,6 +1408,7 @@ export class JourneyService {
       const rows = await this.repository.orthodonticCasesForDoctor(
         context.clinic.id,
         doctorId,
+        branchIds,
         { search, status, stage },
       );
       return {
@@ -1444,6 +1453,7 @@ export class JourneyService {
     const rows = await this.repository.orthodonticFilesToday(
       context.clinic.id,
       doctorId,
+      branchIds,
       range.start,
       range.end,
     );
@@ -2153,27 +2163,36 @@ export class JourneyService {
     context: AuthContext,
     input: Record<string, unknown>,
   ) {
-    this.requireAny(context, ["appointments.view", "checkout.complete"]);
+    this.requireReceptionHandoffAccess(context);
     const status = input.status
       ? this.oneOf(input.status, ["PENDING", "ACKNOWLEDGED"] as const, "status")
       : "PENDING";
-    return this.repository.receptionHandoffs(
+    const handoffs = await this.repository.receptionHandoffs(
       context.clinic.id,
-      context.branches.map((branch) => branch.id),
+      context.user.id,
       status,
     );
+    return handoffs.map((handoff) => this.receptionHandoffProjection(handoff));
   }
   async acknowledgeReceptionHandoff(context: AuthContext, id: string) {
-    this.requireAny(context, ["appointments.view", "checkout.complete"]);
-    const handoff = await this.repository.acknowledgeReceptionHandoff(
-      context.clinic.id,
-      this.uuid(id, "handoffId"),
-      context.user.id,
-      this.now(),
-    );
-    if (!handoff) throw this.notFound("RECEPTION_HANDOFF_NOT_FOUND");
-    this.assertBranch(context, handoff.branch_id);
-    return handoff;
+    this.requireReceptionHandoffAccess(context);
+    const handoffId = this.uuid(id, "handoffId");
+    return this.repository.transaction(async (repo) => {
+      const authorized = await repo.lockAuthorizedReceptionHandoffMutation(
+        context.clinic.id,
+        handoffId,
+        context.user.id,
+      );
+      if (!authorized) throw this.notFound("RECEPTION_HANDOFF_NOT_FOUND");
+      const handoff = await repo.acknowledgeReceptionHandoff(
+        context.clinic.id,
+        handoffId,
+        context.user.id,
+        this.now(),
+      );
+      if (!handoff) throw this.notFound("RECEPTION_HANDOFF_NOT_FOUND");
+      return this.receptionHandoffProjection(handoff);
+    });
   }
 
   async patientJourney(context: AuthContext, patientId: string) {
@@ -2605,8 +2624,15 @@ export class JourneyService {
         ? null
         : this.uuid(input.employeeId, "employeeId");
     return this.repository.transaction(async (repo) => {
-      const task = await repo.lockFollowUp(context.clinic.id, taskId);
+      const task = await repo.lockAuthorizedFollowUpAssignment(
+        context.clinic.id,
+        taskId,
+        context.user.id,
+        "followups.assign",
+      );
       if (!task) throw this.notFound("FOLLOW_UP_NOT_FOUND");
+      if (!["OPEN", "IN_PROGRESS"].includes(task.status))
+        throw this.conflict("FOLLOW_UP_CLOSED");
       if (
         employeeId &&
         !(await repo.isEligibleAssignee(
@@ -2617,6 +2643,7 @@ export class JourneyService {
         ))
       )
         throw this.conflict("FOLLOW_UP_ASSIGNEE_INELIGIBLE");
+      if ((task.assigned_employee_id ?? null) === employeeId) return task;
       return repo.reassignFollowUp(
         context.clinic.id,
         taskId,
@@ -3030,6 +3057,22 @@ export class JourneyService {
       );
       if (!visit || visit.status !== "COMPLETED")
         throw this.conflict("CHECKOUT_INVALID_STATE");
+      const unresolvedServices = await repo.unresolvedCompletedServiceLines(
+        context.clinic.id,
+        visit.id,
+      );
+      if (unresolvedServices.length)
+        throw new AppError(
+          "Completed clinical services require financial review before settled checkout",
+          409,
+          "CHECKOUT_UNRESOLVED_BILLING",
+          {
+            serviceLineIds: unresolvedServices.map((line) => line.id),
+            requiresOwnerPricing: unresolvedServices.some(
+              (line) => line.pricing_mode !== "APPROVED_DEFAULT",
+            ),
+          },
+        );
       const checkoutAt = this.now();
       const updated = await repo.updateAppointment(
         context.clinic.id,
@@ -3069,37 +3112,68 @@ export class JourneyService {
     });
   }
 
+  async prepareRecoveryCommand(context: AuthContext, input: Record<string, unknown>) {
+    const operationType = this.oneOf(input.operationType, ["EXPENSE", "CASH_MOVEMENT"] as const, "operationType");
+    this.require(context, operationType === "EXPENSE" ? "expenses.create" : "cash_movements.create");
+    if (!input.command || typeof input.command !== "object" || Array.isArray(input.command)) throw this.invalid("command");
+    const command = input.command as Record<string, unknown>;
+    const normalized = operationType === "EXPENSE"
+      ? await this.expenseCommand(context, this.repository, command)
+      : this.cashMovementCommand(context, command);
+    if (input.resourceType !== "BRANCH" || (input.resourceId !== undefined && input.resourceId !== normalized.branchId)) throw this.invalid("resourceId");
+    return {
+      resourceType: "BRANCH" as const,
+      resourceId: normalized.branchId,
+      branchId: normalized.branchId,
+      operationType,
+      idempotencyKey: normalized.key,
+      canonicalVersion: 1,
+      commandFingerprint: normalized.fingerprint,
+      context: {},
+      summary: {
+        amount: normalized.amount,
+        ...("method" in normalized ? { method: normalized.method } : { direction: normalized.direction }),
+      },
+    };
+  }
+
+  async executeRecoveryCommand(context: AuthContext, input: Record<string, unknown>) {
+    const operationType = this.oneOf(input.operationType, ["EXPENSE", "CASH_MOVEMENT"] as const, "operationType");
+    if (!input.command || typeof input.command !== "object" || Array.isArray(input.command)) throw this.invalid("command");
+    return operationType === "EXPENSE"
+      ? this.postExpense(context, input.command as Record<string, unknown>)
+      : this.postCashMovement(context, input.command as Record<string, unknown>);
+  }
+
+  async verifyRecoveryCommand(context: AuthContext, input: Record<string, unknown>) {
+    const operationType = this.oneOf(input.operationType, ["EXPENSE", "CASH_MOVEMENT"] as const, "operationType");
+    this.require(context, operationType === "EXPENSE" ? "expenses.create" : "cash_movements.create");
+    if (!input.command || typeof input.command !== "object" || Array.isArray(input.command)) throw this.invalid("command");
+    const command = input.command as Record<string, unknown>;
+    const normalized = operationType === "EXPENSE"
+      ? await this.expenseCommand(context, this.repository, command)
+      : this.cashMovementCommand(context, command);
+    const [storedCommand, result] = await Promise.all([
+      this.repository.idempotencyCommand(context.clinic.id, operationType, normalized.key),
+      operationType === "EXPENSE"
+        ? this.repository.expenseByKey(context.clinic.id, normalized.key)
+        : this.repository.cashMovementByKey(context.clinic.id, normalized.key),
+    ]);
+    if (!storedCommand && !result) return { status: "UNKNOWN" as const, operationType };
+    if (!storedCommand || !result || Number(storedCommand.canonical_version) !== 1 || storedCommand.request_fingerprint !== normalized.fingerprint || result.branch_id !== normalized.branchId)
+      throw this.conflict("IDEMPOTENCY_KEY_REUSE");
+    return {
+      status: "RECORDED" as const,
+      operationType,
+      result: { id: result.id, referenceNumber: result.reference_number, amount: this.money(result.amount) },
+    };
+  }
+
   async postExpense(context: AuthContext, input: Record<string, unknown>) {
     this.require(context, "expenses.create");
     const operationAt = this.now();
     return this.repository.transaction(async (repo) => {
-      const branchId = this.branch(context, input.branchId);
-      const categoryId = this.uuid(input.categoryId, "categoryId");
-      const category = await repo.expenseCategory(
-        context.clinic.id,
-        categoryId,
-      );
-      if (!category) throw this.notFound("EXPENSE_CATEGORY_NOT_FOUND");
-      const amount = this.money(input.amount);
-      const method = this.method(input.method);
-      const key = this.idempotency(input.idempotencyKey);
-      const paidTo = this.optionalText(input.paidTo, 160);
-      const description =
-        category.name === "أخرى"
-          ? this.requiredText(input.description, 240)
-          : this.optionalText(input.description, 240);
-      const note = this.optionalText(input.note, 1000);
-      const fingerprint = financialCommandFingerprint("EXPENSE", {
-        clinicId: context.clinic.id,
-        branchId,
-        categoryId,
-        currency: "EGP",
-        amount,
-        method,
-        paidTo,
-        description,
-        note,
-      });
+      const { branchId, categoryId, amount, method, key, paidTo, description, note, fingerprint } = await this.expenseCommand(context, repo, input);
       const [existing, existingCommand] = await Promise.all([
         repo.expenseByKey(context.clinic.id, key),
         repo.idempotencyCommand(context.clinic.id, "EXPENSE", key),
@@ -3162,23 +3236,7 @@ export class JourneyService {
     this.require(context, "cash_movements.create");
     const operationAt = this.now();
     return this.repository.transaction(async (repo) => {
-      const branchId = this.branch(context, input.branchId);
-      const amount = this.money(input.amount);
-      const direction = this.oneOf(
-        input.direction,
-        ["IN", "OUT"] as const,
-        "direction",
-      );
-      const reason = this.requiredText(input.reason, 1000);
-      const key = this.idempotency(input.idempotencyKey);
-      const fingerprint = financialCommandFingerprint("CASH_MOVEMENT", {
-        clinicId: context.clinic.id,
-        branchId,
-        currency: "EGP",
-        amount,
-        direction,
-        reason,
-      });
+      const { branchId, amount, direction, reason, key, fingerprint } = this.cashMovementCommand(context, input);
       const [existing, existingCommand] = await Promise.all([
         repo.cashMovementByKey(context.clinic.id, key),
         repo.idempotencyCommand(context.clinic.id, "CASH_MOVEMENT", key),
@@ -3291,11 +3349,9 @@ export class JourneyService {
     const timezone = await this.timezone(context.clinic.id);
     const date = this.authorizedFinanceDate(context, input.date, timezone);
     const range = this.dayRange(date, timezone);
-    const branchId = input.branchId
-      ? this.branch(context, input.branchId)
-      : this.receptionOnly(context)
-        ? this.branch(context, input.branchId)
-        : undefined;
+    const branchIds = input.branchId
+      ? [this.branch(context, input.branchId)]
+      : context.branches.map((branch) => branch.id);
     const search = input.search
       ? (this.optionalText(input.search, 180) ?? undefined)
       : undefined;
@@ -3304,7 +3360,7 @@ export class JourneyService {
       type,
       range.start,
       range.end,
-      branchId,
+      branchIds,
       search,
     );
   }
@@ -4281,6 +4337,50 @@ export class JourneyService {
       throw this.invalid(field);
     return value;
   }
+  private async expenseCommand(context: AuthContext, repository: KnexJourneyRepository, input: Record<string, unknown>) {
+    const branchId = this.branch(context, input.branchId);
+    const categoryId = this.uuid(input.categoryId, "categoryId");
+    const category = await repository.expenseCategory(context.clinic.id, categoryId);
+    if (!category) throw this.notFound("EXPENSE_CATEGORY_NOT_FOUND");
+    const amount = this.money(input.amount);
+    const method = this.method(input.method);
+    const key = this.idempotency(input.idempotencyKey);
+    const paidTo = this.optionalText(input.paidTo, 160);
+    const description = category.name === "أخرى"
+      ? this.requiredText(input.description, 240)
+      : this.optionalText(input.description, 240);
+    const note = this.optionalText(input.note, 1000);
+    const fingerprint = financialCommandFingerprint("EXPENSE", {
+      clinicId: context.clinic.id,
+      branchId,
+      categoryId,
+      currency: "EGP",
+      amount,
+      method,
+      paidTo,
+      description,
+      note,
+    });
+    return { branchId, categoryId, amount, method, key, paidTo, description, note, fingerprint };
+  }
+
+  private cashMovementCommand(context: AuthContext, input: Record<string, unknown>) {
+    const branchId = this.branch(context, input.branchId);
+    const amount = this.money(input.amount);
+    const direction = this.oneOf(input.direction, ["IN", "OUT"] as const, "direction");
+    const reason = this.requiredText(input.reason, 1000);
+    const key = this.idempotency(input.idempotencyKey);
+    const fingerprint = financialCommandFingerprint("CASH_MOVEMENT", {
+      clinicId: context.clinic.id,
+      branchId,
+      currency: "EGP",
+      amount,
+      direction,
+      reason,
+    });
+    return { branchId, amount, direction, reason, key, fingerprint };
+  }
+
   private idempotency(value: unknown) {
     if (
       typeof value !== "string" ||
@@ -4412,12 +4512,38 @@ export class JourneyService {
     if (!context.permissions.includes(permission))
       throw new AppError("Permission is required", 403, "AUTH_FORBIDDEN");
   }
+  private async assertLiveAppointmentMutationAuthorization(
+    repository: KnexJourneyRepository,
+    context: AuthContext,
+    branchId: string,
+    permissionCode: string,
+  ) {
+    const authorized = await repository.lockAppointmentMutationAuthorization(
+      context.clinic.id,
+      context.user.id,
+      branchId,
+      permissionCode,
+    );
+    if (!authorized)
+      throw new AppError("Permission is required", 403, "AUTH_FORBIDDEN");
+  }
   private requireOwner(context: AuthContext, permission: string) {
     if (
       !context.roles.includes("OWNER") ||
       !context.permissions.includes(permission)
     )
       throw new AppError("Owner permission is required", 403, "AUTH_FORBIDDEN");
+  }
+  private requireReceptionHandoffAccess(context: AuthContext) {
+    if (
+      !context.roles.some((role) => role === "RECEPTION" || role === "OWNER") ||
+      !context.permissions.includes("checkout.complete")
+    )
+      throw new AppError(
+        "Reception handoff access is required",
+        403,
+        "AUTH_FORBIDDEN",
+      );
   }
   private requireCallCenter(context: AuthContext) {
     if (!context.roles.includes("CALL_CENTER"))
@@ -4446,6 +4572,25 @@ export class JourneyService {
       )
     )
       throw new AppError("Permission is required", 403, "AUTH_FORBIDDEN");
+  }
+  private receptionHandoffProjection(handoff: any) {
+    return {
+      id: handoff.id,
+      branch_id: handoff.branch_id,
+      visit_id: handoff.visit_id,
+      appointment_id: handoff.appointment_id,
+      patient_id: handoff.patient_id,
+      doctor_id: handoff.doctor_id,
+      patient_name: handoff.patient_name,
+      file_number: handoff.file_number,
+      doctor_name: handoff.doctor_name,
+      follow_up_needed: handoff.follow_up_needed,
+      follow_up_date: handoff.follow_up_date,
+      preferred_doctor_id: handoff.preferred_doctor_id,
+      call_center_follow_up_needed: handoff.call_center_follow_up_needed,
+      status: handoff.status,
+      created_at: handoff.created_at,
+    };
   }
   private receptionOnly(context: AuthContext) {
     return (
@@ -4512,6 +4657,58 @@ export class JourneyService {
       ...safe
     } = appointment;
     return safe;
+  }
+  private cashierHandoffProjection(context: AuthContext, appointment: any, visit: any) {
+    if (!appointment) throw this.notFound("APPOINTMENT_NOT_FOUND");
+    const {
+      id,
+      clinicId,
+      branchId,
+      branchName,
+      patientId,
+      patientName,
+      fileNumber,
+      doctorId,
+      doctorName,
+      doctorSpecialty,
+      plannedStartAt,
+      plannedEndAt,
+      durationMinutes,
+      source,
+      purpose,
+      journeyState,
+      outcome,
+      version,
+      patientClassification,
+      visitStartedAt,
+      visitEndedAt,
+    } = appointment;
+    return {
+      appointment: {
+        id,
+        clinicId,
+        branchId,
+        branchName,
+        patientId,
+        patientName,
+        fileNumber,
+        doctorId,
+        doctorName,
+        doctorSpecialty,
+        plannedStartAt,
+        plannedEndAt,
+        durationMinutes,
+        source,
+        purpose,
+        journeyState,
+        outcome,
+        version,
+        patientClassification,
+        visitStartedAt,
+        visitEndedAt,
+      },
+      visit: this.visitProjection(context, visit),
+    };
   }
   private rejectUnexpected(input: Record<string, unknown>, allowed: string[]) {
     const fields = Object.keys(input).filter(

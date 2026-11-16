@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { useMutation, useQuery } from '@tanstack/react-query'
 import { Button } from '../../../shared/components/ui/Button'
 import { Card } from '../../../shared/components/ui/Card'
+import { Dialog, DialogActions } from '../../../shared/components/ui/Dialog'
 import { showSuccess } from '../../../shared/lib/notifications'
 import { useAuth } from '../../auth/hooks/useAuth'
 import { journeyApi, type CatalogService, type TreatmentPlan, type TreatmentPlanItem } from '../../journey/api/journeyApi'
@@ -52,7 +53,7 @@ function ActivationDialog({ candidate, branchId, onClose, onSaved }: { candidate
   const mutation = useMutation({ mutationFn: () => journeyApi.activateTreatmentBilling(accessToken!, candidate.item.id!, { branchId, expectedPlanVersion: candidate.plan.version, agreedTotal, acceptanceMethod: 'IN_PERSON_ADMINISTRATIVE_RECORD', acceptanceReference: reference || null, idempotencyKey, terms, restoration, ...(priceChanged ? { priceOverrideReason: overrideReason } : {}) }), onSuccess: async () => { await showSuccess('تم تسجيل قبول المريض وتفعيل شروط السداد'); onSaved() } })
   const validRestoration = !service?.restoration || (Number.isInteger(prostheticUnitCount) && (service.restoration.mode === 'SINGLE_CROWN' ? prostheticUnitCount === 1 : prostheticUnitCount >= 2))
   const valid = Boolean(service) && validRestoration && Number(agreedTotal) > 0 && (!priceChanged || (isOwner && Boolean(overrideReason.trim()))) && (mode === 'FULL_UPFRONT' || (Number(down) > 0 && Number(down) < Number(agreedTotal) && (mode !== 'DOWN_DATE' || Boolean(dueDate))))
-  return <div className="fixed inset-0 z-50 grid place-items-center bg-black/45 p-4" role="dialog" aria-modal="true"><Card className="max-h-[92vh] w-full max-w-xl overflow-y-auto p-5"><h2 className="text-lg font-bold">تسجيل قبول المريض وشروط السداد</h2><p className="mt-1 text-xs text-ink-500">{candidate.item.description} · Plan v{candidate.plan.version}. الحفظ ينشئ الاستحقاق الأول فقط بعد نجاح العملية.</p>
+  return <Dialog title="تسجيل قبول المريض وشروط السداد" description={`${candidate.item.description} · Plan v${candidate.plan.version}. الحفظ ينشئ الاستحقاق الأول فقط بعد نجاح العملية.`} onClose={onClose} busy={mutation.isPending} size="lg" footer={<DialogActions><Button variant="secondary" disabled={mutation.isPending} onClick={onClose}>إلغاء</Button><Button variant="gold" disabled={!valid || mutation.isPending} onClick={() => mutation.mutate()}>{mutation.isPending ? 'جاري التفعيل…' : 'تأكيد القبول والتفعيل'}</Button></DialogActions>}>
     {service.restoration && <label className="mt-4 block text-xs font-bold">عدد وحدات {service.restoration.mode === 'BRIDGE' ? 'الجسر' : 'الطربوش'}<input className="field mt-1" type="number" min={service.restoration.mode === 'BRIDGE' ? 2 : 1} readOnly={service.restoration.mode === 'SINGLE_CROWN'} value={prostheticUnitCount} onChange={(event) => {const count=Number(event.target.value);setProstheticUnitCount(count);if(service.restoration?.unitPrice)setAgreedTotal((Number(service.restoration.unitPrice)*count).toFixed(2))}} /></label>}
     {!canonicalPrice&&legacyEstimate&&<p className="mt-4 rounded-xl bg-danger/5 p-3 text-xs text-danger">التقدير القديم {legacyEstimate} ج.م مرجع تاريخي غير معتمد، ولن يُستخدم كسعر للتحصيل. أدخل المالك السعر المعتمد للحالة وسبب الاعتماد.</p>}
     <label className="mt-4 block text-xs font-bold">{canonicalPrice?'السعر المعتمد حاليًا من الكتالوج':'المبلغ الذي سيعتمده المالك للحالة'}<input className="field mt-1" inputMode="decimal" readOnly={!isOwner} value={agreedTotal} onChange={(event) => setAgreedTotal(event.target.value)} /></label>
@@ -62,8 +63,7 @@ function ActivationDialog({ candidate, branchId, onClose, onSaved }: { candidate
     <label className="mt-3 block text-xs font-bold">مرجع القبول — اختياري<input className="field mt-1" value={reference} onChange={(event) => setReference(event.target.value)} /></label>
     <div className="mt-4 rounded-xl bg-black/[0.035] p-3 text-xs">{terms.map((term, index) => <p key={index}>{index + 1}. {term.label}: {term.amount || '—'} ج.م</p>)}</div>
     {mutation.isError && <p className="mt-3 text-sm text-danger">{mutation.error.message}</p>}
-    <div className="mt-5 flex justify-end gap-2"><Button variant="secondary" onClick={onClose}>إلغاء</Button><Button variant="gold" disabled={!valid || mutation.isPending} onClick={() => mutation.mutate()}>{mutation.isPending ? 'جاري التفعيل…' : 'تأكيد القبول والتفعيل'}</Button></div>
-  </Card></div>
+  </Dialog>
 }
 
 function Option({ checked, set, label }: { checked: boolean; set: () => void; label: string }) { return <label className="rounded-xl border p-3 text-sm"><input className="ml-2" type="radio" checked={checked} onChange={set}/>{label}</label> }

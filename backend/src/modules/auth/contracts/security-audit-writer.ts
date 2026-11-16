@@ -1,7 +1,11 @@
 export type SecurityAuditAction =
   | "USER_CREATED"
+  | "INVITED_ACCOUNT_IDENTITY_CORRECTED"
   | "INVITATION_SENT"
+  | "INVITATION_RESENT"
+  | "INVITATION_DELIVERY_FAILED"
   | "INVITATION_ACCEPTED"
+  | "PASSWORD_RESET_DELIVERY_FAILED"
   | "PASSWORD_RESET_COMPLETED"
   | "PASSWORD_RESET_REQUESTED_BY_ADMIN"
   | "PASSWORD_CHANGED"
@@ -16,7 +20,15 @@ export interface SecurityAuditEvent {
   actorUserId: string | null;
   targetUserId: string | null;
   action: SecurityAuditAction;
-  metadata?: { roleIds?: string[]; branchIds?: string[] };
+  metadata?: {
+    roleIds?: string[];
+    branchIds?: string[];
+    changedFields?: Array<"username" | "email">;
+    deliveryPurpose?: "INVITATION" | "PASSWORD_RESET";
+    deliveryAttempt?: "INITIAL" | "RESEND" | "IDENTITY_CORRECTION" | "ADMIN" | "SELF_SERVICE";
+    failureClass?: "CONFIGURATION" | "TIMEOUT" | "TLS" | "AUTHENTICATION" | "CONNECTION" | "PROVIDER_REJECTION" | "UNKNOWN";
+    retryable?: boolean;
+  };
 }
 
 export interface SecurityAuditWriter {

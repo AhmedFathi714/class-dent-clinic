@@ -4,6 +4,7 @@ import { useNavigate } from 'react-router-dom'
 import { useAuth } from '../../auth/hooks/useAuth'
 import { journeyApi, type SlotException } from '../api/journeyApi'
 import { Button } from '../../../shared/components/ui/Button'
+import { Dialog, DialogActions } from '../../../shared/components/ui/Dialog'
 
 const labels = { PENDING_APPROVAL:'بانتظار قرار الطبيب', APPROVED:'معتمد — يحتاج تأكيد الحجز', REJECTED:'مرفوض', FULL_DURATION_REQUIRED:'يلزم حجز المدة كاملة', BOOKED:'تم الحجز' }
 
@@ -42,10 +43,9 @@ export function SlotExceptionsPanel() {
       {row.status==='PENDING_APPROVAL'&&(doctor||can('appointments.check_in'))&&<Button className="mt-2" variant="secondary" onClick={()=>{setSelected(row);setNote('');setConfirmed(false);setApprovedDuration(String(row.proposed_duration))}}>مراجعة قرار الطبيب</Button>}
       {row.status==='APPROVED'&&currentUser?.roles.includes('CALL_CENTER')&&<Button className="mt-2" onClick={()=>void book(row)}>تأكيد الموعد مع المريض</Button>}
     </article>)}</div>{error&&<p role="alert" className="mt-3 text-danger">{error}</p>}
-    {selected&&<div role="dialog" aria-modal="true" aria-label="قرار مدة الجلسة" className="fixed inset-0 z-50 grid place-items-center bg-black/40 p-4"><div className="w-full max-w-lg space-y-4 rounded-2xl bg-cream-50 p-5"><h3 className="font-bold">قرار جلسة {selected.proposed_duration} دقيقة</h3>{!doctor&&<><label className="block text-sm">طريقة تأكيد الطبيب<select className="field mt-1" value={method} onChange={event=>setMethod(event.target.value)}><option value="PHONE">بالتليفون</option><option value="VERBAL">موافقة شفهية</option><option value="IN_PERSON">مباشرة في العيادة</option></select></label><label className="flex gap-2 text-sm"><input type="checkbox" checked={confirmed} onChange={event=>setConfirmed(event.target.checked)}/>أؤكد إني تواصلت مع الطبيب المسؤول وبسجل قراره الفعلي، مش قرار طبي من عندي.</label></>}
+    {selected&&<Dialog title={`قرار جلسة ${selected.proposed_duration} دقيقة`} onClose={()=>setSelected(null)} busy={decision.isPending} size="md" footer={<DialogActions><Button variant="secondary" disabled={decision.isPending} onClick={()=>setSelected(null)}>رجوع</Button>{[['APPROVED','اعتماد المدة'],['REJECTED','رفض'],['FULL_DURATION_REQUIRED','يلزم المدة كاملة']].map(([value,label])=><Button key={value} disabled={decision.isPending||!note.trim()||(!doctor&&!confirmed)} onClick={()=>decision.mutate(value)}>{label}</Button>)}</DialogActions>}>{!doctor&&<><label className="block text-sm">طريقة تأكيد الطبيب<select className="field mt-1" value={method} onChange={event=>setMethod(event.target.value)}><option value="PHONE">بالتليفون</option><option value="VERBAL">موافقة شفهية</option><option value="IN_PERSON">مباشرة في العيادة</option></select></label><label className="mt-4 flex gap-2 text-sm"><input type="checkbox" checked={confirmed} onChange={event=>setConfirmed(event.target.checked)}/>أؤكد إني تواصلت مع الطبيب المسؤول وبسجل قراره الفعلي، مش قرار طبي من عندي.</label></>}
       <label className="block text-sm">المدة التي وافق عليها الطبيب (دقيقة)<input type="number" min="1" max={selected.proposed_duration} step="1" className="field mt-1" value={approvedDuration} onChange={event=>setApprovedDuration(event.target.value)}/></label>
       <label className="block text-sm">سبب القرار وتعليمات الطبيب<textarea className="field mt-1" value={note} onChange={event=>setNote(event.target.value)}/></label>{decision.isError&&<p role="alert" className="text-danger">{decision.error.message}</p>}
-      <div className="flex flex-wrap gap-2">{[['APPROVED','اعتماد المدة'],['REJECTED','رفض'],['FULL_DURATION_REQUIRED','يلزم المدة كاملة']].map(([value,label])=><Button key={value} disabled={decision.isPending||!note.trim()||(!doctor&&!confirmed)} onClick={()=>decision.mutate(value)}>{label}</Button>)}<Button variant="secondary" disabled={decision.isPending} onClick={()=>setSelected(null)}>رجوع</Button></div>
-    </div></div>}
+    </Dialog>}
   </section>
 }

@@ -22,6 +22,63 @@ export class DocumentRepository {
   lockAttachment(clinicId: string, id: string) { return this.connection("patient_attachments").where({ clinic_id: clinicId, id }).forUpdate().first(); }
   async createAttachment(input: Row) { const [row] = await this.connection("patient_attachments").insert(input).returning("*"); return row; }
   async updateAttachment(clinicId: string, id: string, fields: Row) { const [row] = await this.connection("patient_attachments").where({ clinic_id: clinicId, id }).update(fields).returning("*"); return row; }
+  async beginAttachmentValidation(clinicId: string, id: string, fields: Row) {
+    const [row] = await this.connection("patient_attachments")
+      .where({ clinic_id: clinicId, id })
+      .whereIn("availability_status", ["UPLOADING", "VALIDATING"])
+      .update(fields)
+      .returning("*");
+    return row;
+  }
+  async updateCurrentAttachmentOperation(clinicId: string, id: string, checksum: string, scanStatus: string, fields: Row) {
+    const [row] = await this.connection("patient_attachments")
+      .where({
+        clinic_id: clinicId,
+        id,
+        availability_status: "VALIDATING",
+        malware_scan_status: scanStatus,
+        sha256_checksum: checksum,
+      })
+      .update(fields)
+      .returning("*");
+    return row;
+  }
+  async quarantineCurrentUploadOperation(
+    clinicId: string,
+    id: string,
+    storageKey: string,
+    expectedStatus: string,
+    expectedScanStatus: string,
+    expectedChecksum: string | null,
+    fields: Row,
+  ) {
+    const query = this.connection("patient_attachments")
+      .where({
+        clinic_id: clinicId,
+        id,
+        storage_key: storageKey,
+        availability_status: expectedStatus,
+        malware_scan_status: expectedScanStatus,
+      });
+    if (expectedChecksum === null) query.whereNull("sha256_checksum");
+    else query.where("sha256_checksum", expectedChecksum);
+    const [row] = await query.update(fields).returning("*");
+    return row;
+  }
+  async finalizeAttachmentAvailable(clinicId: string, id: string, storageKey: string, checksum: string, fields: Row) {
+    const [row] = await this.connection("patient_attachments")
+      .where({
+        clinic_id: clinicId,
+        id,
+        storage_key: storageKey,
+        availability_status: "VALIDATING",
+        malware_scan_status: "PASSED",
+        sha256_checksum: checksum,
+      })
+      .update(fields)
+      .returning("*");
+    return row;
+  }
   listAttachments(clinicId: string, patientId: string, categories: string[], branchIds: string[]) {
     return this.connection("patient_attachments as attachment")
       .select("attachment.*", "users.display_name as uploaded_by_name", "visit.started_at as related_visit_at", "ortho.clinical_stage as related_case_stage", "agreement.agreement_number as related_agreement_number", "agreement_version.version as related_agreement_version")

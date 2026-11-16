@@ -20,8 +20,8 @@ describe.skipIf(process.env.RUN_DB_INTEGRATION !== 'true')('Synthetic Doctor ret
     const branchId = login.body.data.branches[0].id;
     const availability = await request(app).get(`/api/appointments/availability?doctorId=${identity.id}&branchId=${branchId}&date=2026-10-25&purpose=DENTAL_EXAM`).set('Authorization',auth);
     expect(availability.status).toBe(409);
-    const patient = await request(app).post('/api/patients').set('Authorization',auth).send({ fullName: 'Synthetic retired doctor booking test', phone: '01008886655' });
-    expect(patient.status).toBe(201);
+    const patient = await request(app).post('/api/patients').set('Authorization',auth).send({ fullName: 'Synthetic retired doctor booking test', phone: '01008886655', registrationBranchId: branchId });
+    expect(patient.status, JSON.stringify(patient.body)).toBe(201);
     const booking = await request(app).post('/api/appointments').set('Authorization',auth).send({ patientId: patient.body.data.patient.id, doctorId: identity.id, branchId, purpose: 'DENTAL_EXAM', source: 'RECEPTION', startsLocal: '2026-10-25T16:00', patientAgreed: true, idempotencyKey: 'retired-doctor-booking-test' });
     expect(booking.status).toBe(409);
     expect(booking.body.error.code).toBe('DOCTOR_INACTIVE');
@@ -30,5 +30,14 @@ describe.skipIf(process.env.RUN_DB_INTEGRATION !== 'true')('Synthetic Doctor ret
     const intervals = await db('doctor_weekly_intervals').where({schedule_version_id:version.id}).orderBy('weekday_iso');
     expect(version.effective_date).toBe('2026-10-11');
     expect(intervals.map(i=>[i.weekday_iso,i.start_minute,i.end_minute])).toEqual([[2,960,1320],[7,960,1320]]);
+
+    const departed = await db('users as u')
+      .join('employees as e', 'e.user_id', 'u.id')
+      .join('doctor_profiles as d', 'd.employee_id', 'e.id')
+      .where('u.username', 'dr.safi')
+      .select('d.id', 'd.status', 'e.employment_status', 'u.status as user_status')
+      .first();
+    expect(departed).toMatchObject({ status: 'INACTIVE', employment_status: 'INACTIVE', user_status: 'DISABLED' });
+    expect(active.body.data.some((row: {id: string}) => row.id === departed.id)).toBe(false);
   });
 });

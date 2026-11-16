@@ -374,7 +374,7 @@ describe("JourneyService clinic operations rules", () => {
     await expect(service.openCashDay(reception, { branchId: reception.branches[0].id, date: "2026-10-13", openingCash: "0.00" })).rejects.toMatchObject({ code: "RECEPTION_FINANCE_TODAY_ONLY", statusCode: 403 });
     await expect(service.closeCashDay(reception, { branchId: reception.branches[0].id, date: "2026-10-13", actualCountedCash: "0.00" })).rejects.toMatchObject({ code: "RECEPTION_FINANCE_TODAY_ONLY", statusCode: 403 });
     await expect(service.financeList(reception, "payments", { branchId: reception.branches[0].id })).resolves.toEqual([]);
-    expect(repository.financeList).toHaveBeenLastCalledWith(reception.clinic.id, "payments", expect.any(Date), expect.any(Date), reception.branches[0].id, undefined);
+    expect(repository.financeList).toHaveBeenLastCalledWith(reception.clinic.id, "payments", expect.any(Date), expect.any(Date), [reception.branches[0].id], undefined);
 
     const owner = { ...reception, roles: ["OWNER"] as AuthContext["roles"] };
     await expect(service.financeList(owner, "payments", { date: "2026-10-13" })).resolves.toEqual([]);
@@ -730,6 +730,7 @@ describe("JourneyService clinic operations rules", () => {
       transaction: async (work: (repo: typeof repository) => Promise<unknown>) => work(repository),
       lockAppointment: vi.fn().mockResolvedValue(appointment),
       visitByAppointment: vi.fn().mockResolvedValue({ id: visitId, status: "COMPLETED", completionType: "NORMAL" }),
+      unresolvedCompletedServiceLines: vi.fn().mockResolvedValue([]),
       updateAppointment: vi.fn().mockResolvedValue({ id: appointmentId, journeyState: "COMPLETED" }),
       audit: vi.fn(), scheduleReviewInvitation: vi.fn().mockResolvedValue({ id: randomUUID() }),
     };
@@ -741,15 +742,26 @@ describe("JourneyService clinic operations rules", () => {
   it("keeps cashier collection inside the same draft Visit and refuses a return while money is still due", async () => {
     const doctor = contextWith(["visits.edit"], ["DOCTOR"]); const reception = { ...doctor, roles:["RECEPTION"] as AuthContext["roles"],permissions:["payments.create"] }; const appointmentId=randomUUID();const visitId=randomUUID();const doctorId=randomUUID();const patientId=randomUUID();
     let state="WITH_DOCTOR",version=3,remaining="900.00";
-    const repository:any={transaction:async(work:any)=>work(repository),lockAuthorizedDoctorVisitMutation:vi.fn().mockResolvedValue({id:visitId,appointment_id:appointmentId,patient_id:patientId,doctor_id:doctorId,status:"DRAFT",version:2}),doctorContext:vi.fn().mockResolvedValue({user_id:doctor.user.id}),lockAppointment:vi.fn(async()=>({id:appointmentId,branch_id:doctor.branches[0].id,journey_state:state,version})),cashierPayableAmount:vi.fn(async()=>remaining),updateAppointment:vi.fn(async(_c:string,_id:string,expected:number,fields:any)=>{if(expected!==version)return null;state=fields.journey_state;version+=1;return{id:appointmentId}}),appointment:vi.fn(async()=>({id:appointmentId,journeyState:state,version})),visitById:vi.fn().mockResolvedValue({id:visitId,appointmentId,patientId,doctorId,status:"DRAFT",version:2,serviceLines:[]}),visitByAppointment:vi.fn(async()=>({id:visitId,appointmentId,patientId,doctorId,status:"DRAFT",version:2,serviceLines:[]}))};
+    const plannedStartAt=new Date("2026-11-13T09:00:00.000Z");
+    const repository:any={transaction:async(work:any)=>work(repository),lockAuthorizedDoctorVisitMutation:vi.fn().mockResolvedValue({id:visitId,appointment_id:appointmentId,patient_id:patientId,doctor_id:doctorId,status:"DRAFT",version:2}),doctorContext:vi.fn().mockResolvedValue({user_id:doctor.user.id}),lockAppointment:vi.fn(async()=>({id:appointmentId,branch_id:doctor.branches[0].id,journey_state:state,version})),cashierPayableAmount:vi.fn(async()=>remaining),updateAppointment:vi.fn(async(_c:string,_id:string,expected:number,fields:any)=>{if(expected!==version)return null;state=fields.journey_state;version+=1;return{id:appointmentId}}),appointment:vi.fn(async()=>({id:appointmentId,clinicId:doctor.clinic.id,branchId:doctor.branches[0].id,patientId,patientName:"Synthetic Patient",fileNumber:"CD-100",phone:"01000000000",email:"private@example.invalid",address:"Private address",doctorId,doctorName:"Synthetic Doctor",plannedStartAt,plannedEndAt:new Date(plannedStartAt.getTime()+30*60_000),durationMinutes:30,source:"RECEPTION",purpose:"TREATMENT_SESSION",journeyState:state,version,quotedAmount:"900.00",initialExamination:{feeAmount:"150.00"},communicationNote:"Private call note"})),visitById:vi.fn().mockResolvedValue({id:visitId,appointmentId,patientId,doctorId,status:"DRAFT",version:2,serviceLines:[]}),visitByAppointment:vi.fn(async()=>({id:visitId,appointmentId,patientId,doctorId,status:"DRAFT",version:2,serviceLines:[]}))};
     const service=new JourneyService(repository as never,{} as never);
-    await expect(service.sendVisitToCashier(doctor,visitId,{expectedVisitVersion:2,expectedAppointmentVersion:3})).resolves.toMatchObject({amountDue:"900.00"});
+    const handoff = await service.sendVisitToCashier(doctor,visitId,{expectedVisitVersion:2,expectedAppointmentVersion:3});
+    expect(handoff).not.toHaveProperty("amountDue");
+    expect(handoff.appointment).toMatchObject({id:appointmentId,patientId,journeyState:"AWAITING_PAYMENT"});
+    expect(handoff.appointment).not.toHaveProperty("phone");
+    expect(handoff.appointment).not.toHaveProperty("email");
+    expect(handoff.appointment).not.toHaveProperty("address");
+    expect(handoff.appointment).not.toHaveProperty("quotedAmount");
+    expect(handoff.appointment).not.toHaveProperty("initialExamination");
+    expect(handoff.appointment).not.toHaveProperty("communicationNote");
+    const replay = await service.sendVisitToCashier(doctor,visitId,{expectedVisitVersion:2,expectedAppointmentVersion:4});
+    expect(replay).toEqual(handoff);
     expect(state).toBe("AWAITING_PAYMENT");
     await expect(service.confirmCashierPayment(reception,appointmentId,{expectedAppointmentVersion:4})).rejects.toMatchObject({code:"CASHIER_PAYMENT_STILL_DUE"});
     remaining="0.00";
     await expect(service.confirmCashierPayment(reception,appointmentId,{expectedAppointmentVersion:4})).resolves.toBeTruthy();
     expect(state).toBe("READY_TO_RETURN_TO_DOCTOR");
-    expect(repository.lockAuthorizedDoctorVisitMutation).toHaveBeenCalledOnce();
+    expect(repository.lockAuthorizedDoctorVisitMutation).toHaveBeenCalledTimes(2);
     expect(repository.visitByAppointment).toHaveBeenCalledTimes(2);
   });
 

@@ -47,6 +47,8 @@ async function main() {
     ALLOW_TEST_DB_RESET: "true",
     DB_NAME: databaseName,
     TEST_DATABASE_NAME: databaseName,
+    JWT_ACCESS_SECRET: randomBytes(48).toString("hex"),
+    JWT_REFRESH_SECRET: randomBytes(48).toString("hex"),
     DEV_OWNER_PASSWORD: "SyntheticOwnerPassword1!",
     DEV_RECEPTION_PASSWORD: "SyntheticReceptionPassword1!",
     DEV_TEAM_PASSWORD: "SyntheticTeamPassword1!",

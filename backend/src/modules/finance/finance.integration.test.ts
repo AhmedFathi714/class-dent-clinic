@@ -15,6 +15,10 @@ import { ScheduleService } from "../schedules/application/schedule.service";
 import { KnexScheduleRepository } from "../schedules/infrastructure/knex-schedule.repository";
 import { FinancialRecoveryRepository } from "../financial-recovery/financial-recovery.repository";
 import { FinancialRecoveryService } from "../financial-recovery/financial-recovery.service";
+import { PatientService } from "../patients/application/patient.service";
+import { KnexPatientRepository } from "../patients/infrastructure/knex-patient.repository";
+import { KnexPatientUnitOfWork } from "../patients/infrastructure/knex-patient-unit-of-work";
+import { PostgresPatientHistoryReader } from "../patients/infrastructure/postgres-patient-history-reader";
 
 const enabled = process.env.RUN_DB_INTEGRATION === "true";
 const { assertSafeTestDatabase } = require("../../../scripts/test-database-guard") as { assertSafeTestDatabase: () => string };
@@ -133,6 +137,70 @@ describe.skipIf(!enabled)("Finance V1 PostgreSQL integration", () => {
     await expect(service.postPayment(context(), { patientId, branchId, amount: "1000.01", method: "CARD", idempotencyKey: "finance-overpay-fixture" })).rejects.toMatchObject({ code: "PAYMENT_EXCEEDS_AMOUNT_DUE" });
     const account = await service.patientAccount(context(), patientId); expect(account.summary).toMatchObject({ charges: "2000.00", payments: "1000.00", remaining: "1000.00", credit: "0.00" });
     expect(cash.reference_number).toMatch(/^PAY-/);
+  });
+
+  it("blocks deactivation for positive clinic-wide credit and serializes it against a new prepayment", async () => {
+    const patientService = new PatientService(
+      new KnexPatientRepository(db),
+      new KnexPatientUnitOfWork(db),
+      new PostgresPatientHistoryReader(db),
+    );
+    const ownerContext = context({ permissions: ["patient_credits.create"] });
+    const createPatient = async (suffix: string) => {
+      const id = randomUUID();
+      await db("patients").insert({
+        id,
+        clinic_id: clinicId,
+        full_name: `Synthetic Credit Deactivation ${suffix}`,
+        phone: `0108${randomUUID().replaceAll("-", "").slice(0, 7)}`,
+        normalized_phone: `20108${randomUUID().replaceAll("-", "").slice(0, 7)}`,
+        status: "ACTIVE",
+        created_by: ownerId,
+        updated_by: ownerId,
+      });
+      await db("patient_registration_origins").insert({
+        clinic_id: clinicId,
+        patient_id: id,
+        branch_id: branchId,
+        registered_by: ownerId,
+        idempotency_key: `credit-deactivation-origin-${id}`,
+      });
+      return id;
+    };
+
+    const creditedPatientId = await createPatient("existing");
+    await service.receivePrepayment(ownerContext, {
+      patientId: creditedPatientId,
+      branchId,
+      amount: "250.00",
+      method: "CARD",
+      idempotencyKey: `deactivation-credit-${creditedPatientId}`,
+    });
+    await expect(patientService.deactivate(ownerContext, creditedPatientId, "Synthetic deactivation attempt"))
+      .rejects.toMatchObject({
+        statusCode: 409,
+        code: "PATIENT_DEACTIVATION_BLOCKED",
+        details: { blockers: { financialBalance: "0.00", availableCredit: "250.00" } },
+      });
+    expect(await db("patients").where({ id: creditedPatientId }).first()).toMatchObject({ status: "ACTIVE" });
+
+    const racingPatientId = await createPatient("race");
+    const raced = await Promise.allSettled([
+      patientService.deactivate(ownerContext, racingPatientId, "Synthetic concurrent deactivation"),
+      service.receivePrepayment(ownerContext, {
+        patientId: racingPatientId,
+        branchId,
+        amount: "100.00",
+        method: "CARD",
+        idempotencyKey: `deactivation-race-credit-${racingPatientId}`,
+      }),
+    ]);
+    expect(raced.filter((result) => result.status === "rejected")).toHaveLength(1);
+    const patient = await db("patients").where({ id: racingPatientId }).first();
+    const credit = await db("patient_credit_balances").where({ clinic_id: clinicId, patient_id: racingPatientId }).sum({ total: "available_amount" }).first();
+    const available = Number(credit?.total ?? 0);
+    expect(patient.status === "ACTIVE" || available === 0).toBe(true);
+    expect(patient.status === "INACTIVE" && available > 0).toBe(false);
   });
 
   it("records immutable discount, refund allocations, and idempotent reversal", async () => {

@@ -144,7 +144,16 @@ export class PatientService {
     if (!this.isDoctorOnly(context)
       && context.permissions.includes("patients.view_clinical")
       && await this.doctorHasPatientAccess(context, patientId)) actions.push(...clinicalActions);
-    return this.historyReader.list(context.clinic.id, patientId, page, limit, actions);
+    const history = await this.historyReader.list(context.clinic.id, patientId, page, limit, actions);
+    if (!this.isMinimalClinicWideRole(context)) return history;
+    const visibleFields = new Set(["fullName", "phone", "fileNumber", "status"]);
+    return {
+      ...history,
+      items: history.items.map((item) => ({
+        ...item,
+        changes: item.changes.filter((change) => visibleFields.has(change.field)),
+      })),
+    };
   }
 
   async medicalSafety(context: AuthContext, patientId: string) {
@@ -269,7 +278,7 @@ export class PatientService {
     return this.unitOfWork.execute(async ({ patients, audit }) => {
       if (!active) {
         const blockers = await patients.deactivationBlockers(context.clinic.id, patientId, new Date());
-        if (blockers.inProgressVisits || blockers.futureAppointments || blockers.activeTreatmentPlans || moneyToCents(blockers.financialBalance) !== 0n || blockers.openFollowUps) throw new AppError("Patient cannot be deactivated while obligations are unresolved", 409, "PATIENT_DEACTIVATION_BLOCKED", { blockers });
+        if (blockers.inProgressVisits || blockers.futureAppointments || blockers.activeTreatmentPlans || moneyToCents(blockers.financialBalance) > 0n || moneyToCents(blockers.availableCredit) > 0n || blockers.openFollowUps) throw new AppError("Patient cannot be deactivated while obligations are unresolved", 409, "PATIENT_DEACTIVATION_BLOCKED", { blockers });
       }
       const result = await patients.setActiveState(
         context.clinic.id,

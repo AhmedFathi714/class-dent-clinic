@@ -4,13 +4,14 @@ import {
   CalendarRange,
   Headphones,
   MessageCircle,
-  MoreHorizontal,
   Phone,
   Plus,
 } from "lucide-react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { Button } from "../../../shared/components/ui/Button";
 import { Card } from "../../../shared/components/ui/Card";
+import { Dialog, DialogActions } from "../../../shared/components/ui/Dialog";
+import { RowActionMenu } from "../../../shared/components/ui/RowActionMenu";
 import { TableToolbar } from "../../../shared/components/TableToolbar";
 import { confirmActionWithReason } from "../../../shared/lib/confirmAction";
 import { confirmAction } from "../../../shared/lib/confirmAction";
@@ -522,7 +523,6 @@ function ConfirmationsWorkspace({
   markNoShow: (item: Appointment) => void;
   retry: () => void;
 }) {
-  const [menu, setMenu] = useState<string | null>(null);
   const [search, setSearch] = useState("");
   const [doctor, setDoctor] = useState("");
   const [contactResult, setContactResult] = useState("");
@@ -798,54 +798,11 @@ function ConfirmationsWorkspace({
                           سجل نتيجة التواصل
                         </Button>
                       )}
-                    {hasMenuActions && (
-                      <Button
-                        size="icon"
-                        variant="ghost"
-                        aria-label="المزيد"
-                        icon={<MoreHorizontal className="size-4" />}
-                        onClick={() =>
-                          setMenu(menu === item.id ? null : item.id)
-                        }
-                      />
-                    )}
-                    {hasMenuActions && menu === item.id && (
-                      <div className="absolute left-0 top-11 z-20 min-w-44 rounded-xl border border-black/[0.07] bg-cream-50 p-1.5 shadow-float">
-                        {can("appointments.reschedule") && (
-                          <button
-                            className="block w-full rounded-lg px-3 py-2 text-right text-sm font-semibold hover:bg-black/[0.04]"
-                            onClick={() => {
-                              setMenu(null);
-                              setEditing(item);
-                            }}
-                          >
-                            تعديل / إعادة جدولة
-                          </button>
-                        )}
-                        {canCancel && (
-                          <button
-                            className="block w-full rounded-lg px-3 py-2 text-right text-sm font-semibold text-danger hover:bg-danger/[0.06]"
-                            onClick={() => {
-                              setMenu(null);
-                              void cancel(item);
-                            }}
-                          >
-                            إلغاء الموعد
-                          </button>
-                        )}
-                        {eligibleNoShow && can("appointments.mark_no_show") && (
-                          <button
-                            className="block w-full rounded-lg px-3 py-2 text-right text-sm font-semibold hover:bg-black/[0.04]"
-                            onClick={() => {
-                              setMenu(null);
-                              markNoShow(item);
-                            }}
-                          >
-                            لم يحضر
-                          </button>
-                        )}
-                      </div>
-                    )}
+                    {hasMenuActions && <RowActionMenu items={[
+                      ...(can("appointments.reschedule") ? [{ label: "تعديل / إعادة جدولة", onSelect: () => setEditing(item) }] : []),
+                      ...(canCancel ? [{ label: "إلغاء الموعد", danger: true, onSelect: () => cancel(item) }] : []),
+                      ...(eligibleNoShow && can("appointments.mark_no_show") ? [{ label: "لم يحضر", onSelect: () => markNoShow(item) }] : []),
+                    ]} />}
                   </div>
                 </article>
               );
@@ -1348,23 +1305,14 @@ function AppointmentContactDialog({
     `أهلًا ${appointment.patientName}، بنأكد مع حضرتك ${appointmentLabel} مع ${appointment.doctorName} يوم ${appointmentDate} الساعة ${appointmentTime}. برجاء التواصل مع العيادة لو محتاج تعدّل الموعد.`,
   );
   return (
-    <div
-      className="fixed inset-0 z-50 grid place-items-center bg-black/45 p-4"
-      role="dialog"
-      aria-modal="true"
+    <Dialog
+      title="سجل نتيجة التواصل"
+      description={`${appointment.patientName} · ${patientFileLabel(appointment.fileNumber)} · محاولة التواصل وقرار الموعد حقيقتان منفصلتان، وكل محاولة تتحفظ كسجل جديد.`}
+      onClose={onClose}
+      busy={mutation.isPending}
+      size="md"
+      footer={<DialogActions><Button variant="secondary" disabled={mutation.isPending} onClick={onClose}>إلغاء</Button><Button variant="gold" disabled={mutation.isPending || (result === "CALL_BACK_LATER" && !nextRetryAt) || (appointment.failedContactAttemptCount >= 2 && ["NO_ANSWER", "BUSY"].includes(result) && !note.trim())} onClick={() => mutation.mutate()}>{mutation.isPending ? "جاري الحفظ…" : "حفظ المحاولة"}</Button></DialogActions>}
     >
-      <Card className="w-full max-w-lg p-5">
-        <div>
-          <p className="text-xs font-bold text-gold-500">
-            {appointment.patientName} ·{" "}
-            {patientFileLabel(appointment.fileNumber)}
-          </p>
-          <h2 className="mt-1 text-xl font-bold">سجل نتيجة التواصل</h2>
-          <p className="mt-2 text-sm text-ink-500">
-            محاولة التواصل وقرار الموعد حقيقتان منفصلتان، وكل محاولة تتحفظ كسجل
-            جديد.
-          </p>
-        </div>
         <div className="mt-5 grid grid-cols-2 gap-2">
           <a
             href={`tel:${appointment.phone}`}
@@ -1464,25 +1412,6 @@ function AppointmentContactDialog({
             {(mutation.error as JourneyApiError).message}
           </p>
         )}
-        <div className="mt-5 flex justify-end gap-2">
-          <Button variant="secondary" onClick={onClose}>
-            إلغاء
-          </Button>
-          <Button
-            variant="gold"
-            disabled={
-              mutation.isPending ||
-              (result === "CALL_BACK_LATER" && !nextRetryAt) ||
-              (appointment.failedContactAttemptCount >= 2 &&
-                ["NO_ANSWER", "BUSY"].includes(result) &&
-                !note.trim())
-            }
-            onClick={() => mutation.mutate()}
-          >
-            {mutation.isPending ? "جاري الحفظ…" : "حفظ المحاولة"}
-          </Button>
-        </div>
-      </Card>
-    </div>
+    </Dialog>
   );
 }

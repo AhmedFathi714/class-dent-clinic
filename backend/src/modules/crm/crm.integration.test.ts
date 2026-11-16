@@ -48,18 +48,18 @@ describe.skipIf(!runDatabaseTests)("CRM PostgreSQL integration", () => {
   });
 
   beforeAll(async () => {
-    const clinic = await db("clinics").select("id").first<{ id: string }>();
+    const clinic = await db("clinics").select("id").where({ code: "CLASS_DENT" }).first<{ id: string }>();
     expect(clinic).toBeTruthy();
     clinicId = clinic!.id;
     const branch = await db("branches")
       .select("id")
-      .where({ clinic_id: clinicId, is_active: true })
+      .where({ clinic_id: clinicId, code: "MAIN", is_active: true })
       .first<{ id: string }>();
     expect(branch).toBeTruthy();
     branchId = branch!.id;
     const actor = await db("users")
       .select("id")
-      .where({ clinic_id: clinicId, status: "ACTIVE" })
+      .where({ clinic_id: clinicId, username: "owner", status: "ACTIVE" })
       .first<{ id: string }>();
     expect(actor).toBeTruthy();
     actorUserId = actor!.id;

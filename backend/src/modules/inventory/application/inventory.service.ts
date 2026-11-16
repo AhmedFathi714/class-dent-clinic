@@ -7,15 +7,17 @@ import {
   type StockMovementType,
 } from "../inventory.types";
 import { KnexInventoryRepository } from "../infrastructure/knex-inventory.repository";
+import { assertDeferredV1FeatureUnavailable } from "../../../shared/features/v1-feature-gate";
 
 const UUID =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const QUANTITY = /^(0|[1-9]\d{0,9})(\.\d{1,3})?$/;
 export class InventoryService {
-  constructor(private readonly repository: KnexInventoryRepository) {}
-  async supplyOptions(context:AuthContext){this.require(context,'inventory.request');return this.repository.listItems(context.clinic.id,context.branches.map(branch=>branch.id));}
-  async supplies(context:AuthContext){this.require(context,'inventory.request');return this.repository.supplyRequests(context.clinic.id,context.branches.map(branch=>branch.id));}
+  constructor(private readonly repository: KnexInventoryRepository, private readonly assertOperationsAvailable: () => void = () => assertDeferredV1FeatureUnavailable("INVENTORY_OPERATIONS")) {}
+  async supplyOptions(context:AuthContext){this.assertOperationsAvailable();this.require(context,'inventory.request');return this.repository.listItems(context.clinic.id,context.branches.map(branch=>branch.id));}
+  async supplies(context:AuthContext){this.assertOperationsAvailable();this.require(context,'inventory.request');return this.repository.supplyRequests(context.clinic.id,context.branches.map(branch=>branch.id));}
   async createSupply(context:AuthContext,input:Record<string,unknown>){
+    this.assertOperationsAvailable();
     this.require(context,'inventory.request');const branchId=this.branch(context,input.branchId);
     const date=this.text(input.date,'date',10);try{assertLocalDate(date)}catch{throw this.invalid('date')}
     const key=this.text(input.idempotencyKey,'idempotencyKey',100);
@@ -34,6 +36,7 @@ export class InventoryService {
     });
   }
   async fulfillSupply(context:AuthContext,id:string,input:Record<string,unknown>,returning=false){
+    this.assertOperationsAvailable();
     this.require(context,'inventory.adjust');const key=this.text(input.idempotencyKey,'idempotencyKey',100);
     const reason=this.text(input.reason,'reason',1000);
     if(!Array.isArray(input.lines)||!input.lines.length||input.lines.length>100)throw this.invalid('lines');
@@ -68,6 +71,7 @@ export class InventoryService {
     );
   }
   async movements(context: AuthContext, input: Record<string, unknown>) {
+    this.assertOperationsAvailable();
     this.require(context, "inventory.view");
     const limit = input.limit === undefined ? 50 : Number(input.limit);
     if (!Number.isInteger(limit) || limit < 1 || limit > 200)
@@ -79,6 +83,7 @@ export class InventoryService {
     );
   }
   async createItem(context: AuthContext, input: Record<string, unknown>) {
+    this.assertOperationsAvailable();
     this.require(context, "inventory.manage");
     const name = this.text(input.name, "name", 180);
     const unit = this.text(input.unit, "unit", 40);
@@ -105,6 +110,7 @@ export class InventoryService {
     }
   }
   async recordMovement(context: AuthContext, input: Record<string, unknown>) {
+    this.assertOperationsAvailable();
     const type = this.oneOf(
       input.type,
       STOCK_MOVEMENT_TYPES,
@@ -157,6 +163,7 @@ export class InventoryService {
     });
   }
   async count(context: AuthContext, input: Record<string, unknown>) {
+    this.assertOperationsAvailable();
     this.require(context, "inventory.count");
     const branchId = this.branch(context, input.branchId);
     const itemId = this.uuid(input.itemId, "itemId");

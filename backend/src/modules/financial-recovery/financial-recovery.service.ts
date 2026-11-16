@@ -3,7 +3,7 @@ import { AppError } from '../../shared/errors/appError'
 import type { AuthContext } from '../auth/auth.types'
 import { FinancialRecoveryRepository } from './financial-recovery.repository'
 
-export type FinancialRecoveryResourceType = 'PATIENT' | 'SUPPLIER'
+export type FinancialRecoveryResourceType = 'PATIENT' | 'SUPPLIER' | 'BRANCH'
 export type FinancialRecoveryStatus = 'OPEN' | 'COMPLETED' | 'DISCARDED'
 
 export interface PreparedFinancialRecoveryCommand {
@@ -115,7 +115,7 @@ export class FinancialRecoveryService {
   }
 
   private adapter(value: unknown) {
-    if (value !== 'PATIENT' && value !== 'SUPPLIER') throw this.invalid('Invalid financial recovery resource')
+    if (value !== 'PATIENT' && value !== 'SUPPLIER' && value !== 'BRANCH') throw this.invalid('Invalid financial recovery resource')
     const adapter = this.adapters[value]
     if (!adapter) throw this.invalid('Unsupported financial recovery resource')
     return adapter

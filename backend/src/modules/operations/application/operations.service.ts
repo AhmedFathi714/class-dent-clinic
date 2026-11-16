@@ -59,13 +59,14 @@ export class OperationsService {
       this.repository.clinicTimezone(context.clinic.id),
     ])
     const owner = context.roles.includes('OWNER')
+    const receptionHandoffAccess = (owner || context.roles.includes('RECEPTION')) && context.permissions.includes('checkout.complete')
     const [followUps, handoffs, finance, doctorWaiting, lowStock, failures, waitlist, treatmentReviews, snoozes] = await Promise.all([
       context.permissions.includes('followups.view') || context.permissions.includes('followups.manage') ? this.repository.followUps(context.clinic.id, branches, employee?.id ?? null, owner || context.permissions.includes('followups.assign')) : [],
-      context.permissions.includes('checkout.complete') ? this.repository.receptionHandoffs(context.clinic.id, branches) : [],
+      receptionHandoffAccess ? this.repository.receptionHandoffs(context.clinic.id, branches) : [],
       context.permissions.includes('finance_requests.review') ? this.repository.financeRequests(context.clinic.id, branches) : [],
       context.roles.includes('DOCTOR') ? this.repository.doctorWaiting(context.clinic.id, branches, context.user.id) : [],
       context.permissions.includes('inventory.view') ? this.repository.lowStock(context.clinic.id, branches) : [],
-      context.permissions.includes('communications.view') ? this.repository.messageFailures(context.clinic.id, branches) : [],
+      [],
       context.permissions.includes('waitlist.view') ? this.repository.waitlistWork(context.clinic.id, branches) : [],
       context.permissions.includes('visits.view') && (owner || context.roles.includes('DOCTOR')) ? this.repository.treatmentReviews(context.clinic.id, branches, context.user.id, owner) : [],
       this.repository.snoozes(context.clinic.id, context.user.id),

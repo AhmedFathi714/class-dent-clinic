@@ -9,6 +9,7 @@ const knexFactory = require('knex')
 const { Client } = require('pg')
 const baseConfig = require('../knexfile')
 const { assertSafeTestDatabase } = require('./test-database-guard')
+const { prepareTestMalwareScanner } = require('./test-malware-scanner-fixture')
 
 const backendRoot = path.resolve(__dirname, '..')
 const frontendRoot = path.resolve(backendRoot, '../frontend')
@@ -124,7 +125,8 @@ async function main() {
   const temporaryRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'class-dent-ortho-e2e-'))
   const resultPath = path.join(temporaryRoot, 'result.json')
   const evidenceRoot = path.join(temporaryRoot, 'evidence')
-  const environment = { ...process.env, NODE_ENV: 'test', RUN_DB_INTEGRATION: 'true', ALLOW_TEST_DB_RESET: 'true', DB_NAME: database, TEST_DATABASE_NAME: database, PORT: String(apiPort), JWT_ACCESS_SECRET: 'synthetic-ortho-e2e-access-secret-32-characters', JWT_REFRESH_SECRET: 'synthetic-ortho-e2e-refresh-secret-32-characters', JWT_ACCESS_TTL: '15m', JWT_REFRESH_TTL_DAYS: '7', DEV_OWNER_PASSWORD: 'SyntheticOwnerPassword1!', DEV_RECEPTION_PASSWORD: 'SyntheticReceptionPassword1!', DEV_TEAM_PASSWORD: 'SyntheticTeamPassword1!', PAYMENT_GATEWAY_ENABLED: 'false', TEST_NOW_ISO: '2026-10-20T09:00:00.000Z', PRIVATE_STORAGE_ROOT: path.join(temporaryRoot, 'private-storage'), ORTHO_E2E: 'true', ORTHO_E2E_BASE_URL: `http://127.0.0.1:${webPort}`, ORTHO_E2E_RESULT_PATH: resultPath, ORTHO_E2E_EVIDENCE_ROOT: evidenceRoot }
+  const scannerFixture = prepareTestMalwareScanner(temporaryRoot)
+  const environment = { ...process.env, NODE_ENV: 'test', RUN_DB_INTEGRATION: 'true', ALLOW_TEST_DB_RESET: 'true', DB_NAME: database, TEST_DATABASE_NAME: database, PORT: String(apiPort), JWT_ACCESS_SECRET: 'synthetic-ortho-e2e-access-secret-32-characters', JWT_REFRESH_SECRET: 'synthetic-ortho-e2e-refresh-secret-32-characters', JWT_ACCESS_TTL: '15m', JWT_REFRESH_TTL_DAYS: '7', DEV_OWNER_PASSWORD: 'SyntheticOwnerPassword1!', DEV_RECEPTION_PASSWORD: 'SyntheticReceptionPassword1!', DEV_TEAM_PASSWORD: 'SyntheticTeamPassword1!', PAYMENT_GATEWAY_ENABLED: 'false', TEST_NOW_ISO: '2026-10-20T09:00:00.000Z', PRIVATE_STORAGE_ROOT: path.join(temporaryRoot, 'private-storage'), ALLOW_UNSCANNED_DOCUMENT_UPLOADS: 'false', CLAMAV_BINARY: scannerFixture.binary, CLAMAV_DATABASE_DIRECTORY: scannerFixture.signatures, ORTHO_E2E: 'true', ORTHO_E2E_BASE_URL: `http://127.0.0.1:${webPort}`, ORTHO_E2E_RESULT_PATH: resultPath, ORTHO_E2E_EVIDENCE_ROOT: evidenceRoot }
   assertSafeTestDatabase(environment)
   const admin = new Client({ ...baseConfig.connection, database: process.env.DB_MAINTENANCE_NAME || 'postgres' })
   let db, backend, frontend, created = false

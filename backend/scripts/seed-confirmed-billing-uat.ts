@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
+import bcrypt from 'bcrypt'
 import type { AuthContext } from '../src/modules/auth/auth.types'
 import { createFinanceModule, createAgreementModule } from '../src/modules/finance/finance.factory'
 import { createJourneyModule } from '../src/modules/journey/journey.factory'
@@ -67,10 +68,63 @@ async function main() {
   const branch = await db('branches').where({ clinic_id: clinic?.id, code: 'MAIN' }).first()
   const owner = await db('users').where({ clinic_id: clinic?.id, username: 'owner' }).first()
   const reception = await db('users').where({ clinic_id: clinic?.id, username: 'reception' }).first()
-  const doctorUser = await db('users').where({ clinic_id: clinic?.id, username: 'dr.safi' }).first()
-  const doctor = await db('doctor_profiles as profile').select('profile.*')
+  let doctorUser = await db('users').where({ clinic_id: clinic?.id, username: 'dr.safi' }).first()
+  let doctor = await db('doctor_profiles as profile').select('profile.*')
     .join('employees as employee', 'employee.id', 'profile.employee_id')
     .where({ 'profile.clinic_id': clinic?.id, 'employee.user_id': doctorUser?.id }).first()
+  if (ISOLATED && clinic && branch && owner) {
+    const userId = randomUUID()
+    const employeeId = randomUUID()
+    const doctorId = randomUUID()
+    const scheduleVersionId = randomUUID()
+    const username = `lifecycle.doctor.${userId.slice(0, 8)}`
+    const password = process.env.DEV_TEAM_PASSWORD
+    if (!password) throw new Error('DEV_TEAM_PASSWORD is required for the isolated lifecycle Doctor fixture')
+    ;[doctorUser] = await db('users').insert({
+      id: userId,
+      clinic_id: clinic.id,
+      username,
+      email: `${username}@example.invalid`,
+      display_name: 'Synthetic Lifecycle Doctor',
+      password_hash: await bcrypt.hash(password, 4),
+      status: 'ACTIVE',
+    }).returning('*')
+    await db('employees').insert({
+      id: employeeId,
+      clinic_id: clinic.id,
+      user_id: userId,
+      full_name: 'Synthetic Lifecycle Doctor',
+      employment_status: 'ACTIVE',
+    })
+    await db('employee_branches').insert({ clinic_id: clinic.id, employee_id: employeeId, branch_id: branch.id })
+    await db('user_branches').insert({ clinic_id: clinic.id, user_id: userId, branch_id: branch.id })
+    const doctorRole = await db('roles').where({ clinic_id: clinic.id, code: 'DOCTOR' }).first()
+    if (!doctorRole) throw new Error('DOCTOR role is missing from isolated lifecycle fixture')
+    await db('user_roles').insert({ clinic_id: clinic.id, user_id: userId, role_id: doctorRole.id })
+    ;[doctor] = await db('doctor_profiles').insert({
+      id: doctorId,
+      clinic_id: clinic.id,
+      employee_id: employeeId,
+      specialty: 'SYNTHETIC_TEST_ONLY',
+      status: 'ACTIVE',
+    }).returning('*')
+    await db('doctor_schedule_versions').insert({
+      id: scheduleVersionId,
+      clinic_id: clinic.id,
+      doctor_id: doctorId,
+      effective_from: '2026-10-01',
+      revision: 1,
+      created_by: owner.id,
+    })
+    await db('doctor_weekly_intervals').insert([1, 4].map((weekdayIso) => ({
+      clinic_id: clinic.id,
+      schedule_version_id: scheduleVersionId,
+      branch_id: branch.id,
+      weekday_iso: weekdayIso,
+      start_minute: 960,
+      end_minute: 1320,
+    })))
+  }
   const service = await db('services').where({ clinic_id: clinic?.id, status: 'ACTIVE' }).orderBy('name').first()
   let additionalService = await db('services').where({ clinic_id: clinic?.id, status: 'ACTIVE', name: 'تركيب مؤقت' }).first()
   if (ISOLATED && clinic) {
@@ -78,7 +132,7 @@ async function main() {
       clinic_id: clinic.id,
       name: `Synthetic approved additional treatment ${randomUUID().slice(0, 8)}`,
       category: 'RESTORATIVE',
-      reference_price: '1221.00',
+      reference_price: '4000.00',
       pricing_mode: 'APPROVED_DEFAULT',
       pricing_unit: 'PER_TOOTH',
       status: 'ACTIVE',
@@ -204,6 +258,27 @@ async function main() {
     await trx('orthodontic_follow_up_notes').insert({ clinic_id: clinic.id, case_id: followUpCase, visit_id: priorVisit, author_doctor_id: doctor.id, main_note: 'تم التركيب الأولي — سجل UAT تجريبي', status: 'FINALIZED', version: 1, finalized_at: new Date(priorStart.getTime() + 20 * 60_000) })
   })
   const followUpAppointment: any = await book(followUpPatient, 'ORTHODONTIC_FOLLOW_UP')
+  await db('follow_up_tasks').insert({
+    clinic_id: clinic.id,
+    branch_id: branch.id,
+    patient_id: followUpPatient,
+    source_visit_id: priorVisit,
+    source_appointment_id: priorAppointment,
+    preferred_doctor_id: doctor.id,
+    linked_appointment_id: followUpAppointment.id,
+    orthodontic_case_id: followUpCase,
+    specialization: 'ORTHODONTICS',
+    booking_purpose: 'ORTHODONTIC_FOLLOW_UP',
+    request_source: 'DOCTOR_RECOMMENDATION',
+    suggested_duration_minutes: 15,
+    due_date: today,
+    reason_type: 'CLINICAL_RECOMMENDATION',
+    reason: 'استكمال حالة التقويم التجريبية المؤهلة',
+    status: 'COMPLETED',
+    created_by: doctorUser.id,
+    completed_by: reception.id,
+    completed_at: now,
+  })
 
   const fullPatient = await patient('اتفاق تقويم مدفوع بالكامل')
   const fullCase = await orthodonticCase(fullPatient, 'اتفاق دفع كامل')
@@ -223,7 +298,7 @@ async function main() {
 
   const payload = {
     environment: ISOLATED ? 'ISOLATED_TEST' : 'LOCAL_PERSISTENT_UAT', database: process.env.DB_NAME ?? EXPECTED_DATABASE, variant: VARIANT, createdAt: now.toISOString(), businessDate: today,
-    branch: { id: branch.id, name: branch.name }, doctor: { id: doctor.id, userId: doctorUser.id }, additionalService: { id: additionalService.id, name: additionalService.name },
+    branch: { id: branch.id, name: branch.name }, doctor: { id: doctor.id, userId: doctorUser.id, username: doctorUser.username }, additionalService: { id: additionalService.id, name: additionalService.name },
     examBooking: { patientId: examBookingPatient, appointmentId: examBooking.id, state: 'NOT_STARTED', expectedCharge: '150.00' },
     examPaid: { patientId: examPaidPatient, appointmentId: examPaidAppointment.id, visitId: examVisit.id, paymentId: examPayment.id, state: 'WITH_DOCTOR', expectedAdditionalDue: '0.00' },
     downPayment: { patientId: downPatient, caseId: downCase, serviceId: service.id, agreementId: downAgreement.id, agreementNumber: downAgreement.agreementNumber, appointmentId: downAppointment.id, visitId: downVisit.id, state: downCashier.appointment.journeyState, agreedTotal: '11700.00', dueNow: '900.00', remaining: '11700.00' },

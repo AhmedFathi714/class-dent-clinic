@@ -62,9 +62,10 @@ async function login(page: Page, identifier: string, password: string) {
 test.beforeAll(() => fs.mkdirSync(evidenceRoot, { recursive: true }))
 
 test('persistent UAT proves confirmed billing journeys without consuming manual review records', async ({ page, request }) => {
+  const doctorIdentifier = isolatedLifecycle ? fixture.doctor.username : 'dr.safi@classdent.local'
   const reception = await token(request, 'reception@classdent.local', credentials.DEV_RECEPTION_PASSWORD)
   const owner = await token(request, 'owner@classdent.local', credentials.DEV_OWNER_PASSWORD)
-  const doctor = await token(request, 'dr.safi@classdent.local', credentials.DEV_TEAM_PASSWORD)
+  const doctor = await token(request, doctorIdentifier, credentials.DEV_TEAM_PASSWORD)
   const callCenter = await token(request, 'callcenter@classdent.local', credentials.DEV_TEAM_PASSWORD)
 
   const callCenterFinance = await request.get(`/api/finance/patient-accounts/${fixture.examPaid.patientId}`, { headers: { Authorization: `Bearer ${callCenter}` } })
@@ -72,7 +73,7 @@ test('persistent UAT proves confirmed billing journeys without consuming manual 
   const callCenterAgreements = await request.get(`/api/orthodontic-agreements/patients/${fixture.downPayment.patientId}`, { headers: { Authorization: `Bearer ${callCenter}` } })
   expect(callCenterAgreements.status()).toBe(403)
 
-  await login(page, 'dr.safi@classdent.local', credentials.DEV_TEAM_PASSWORD)
+  await login(page, doctorIdentifier, credentials.DEV_TEAM_PASSWORD)
   await page.goto(`/doctor/appointments/${fixture.examPaid.appointmentId}`)
   await expect(page.getByText('تجريبي مؤكد — إثبات آلي — كشف مدفوع جاهز للطبيب').first()).toBeVisible()
   await expect(page.getByText('سبب زيارة اليوم')).toBeVisible()
@@ -201,7 +202,7 @@ test('persistent UAT proves confirmed billing journeys without consuming manual 
     missedDate.setUTCDate(missedDate.getUTCDate() - 4)
     const missed = await api(request, reception, 'post', '/api/appointments', {
       branchId: fixture.branch.id, patientId: fixture.downPayment.patientId, doctorId: fixture.doctor.id,
-      startsLocal: `${missedDate.toISOString().slice(0, 10)}T16:00`, source: 'RECEPTION', purpose: 'ORTHODONTIC_FOLLOW_UP',
+      startsLocal: `${missedDate.toISOString().slice(0, 10)}T20:00`, source: 'RECEPTION', purpose: 'ORTHODONTIC_FOLLOW_UP',
       patientAgreed: true, idempotencyKey: 'isolated-orthodontic-missed-followup',
     })
     await api(request, reception, 'post', `/api/appointments/${missed.id}/no-show`, { expectedVersion: missed.version })

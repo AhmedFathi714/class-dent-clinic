@@ -5,12 +5,14 @@ import { cn } from '../../lib/cn'
 interface InputProps extends InputHTMLAttributes<HTMLInputElement> {
   label?: string
   hint?: string
+  error?: string
   search?: boolean
 }
 
 export const Input = forwardRef<HTMLInputElement, InputProps>(
-  ({ label, hint, search, className, id, ...props }, ref) => {
+  ({ label, hint, error, search, className, id, ...props }, ref) => {
     const inputId = id ?? props.name
+    const helpId = inputId ? `${inputId}-help` : undefined
 
     return (
       <label className="block" htmlFor={inputId}>
@@ -22,15 +24,18 @@ export const Input = forwardRef<HTMLInputElement, InputProps>(
           <input
             ref={ref}
             id={inputId}
+            aria-invalid={error ? true : undefined}
+            aria-describedby={(error || hint) ? helpId : undefined}
             className={cn(
               'focus-ring h-11 w-full rounded-xl border border-black/10 bg-white px-3.5 text-sm text-ink-950 placeholder:text-ink-500/75 hover:border-black/20 focus:border-gold-400',
               search && 'pr-10',
+              error && 'border-danger focus:border-danger',
               className,
             )}
             {...props}
           />
         </span>
-        {hint && <span className="mt-1.5 block text-xs text-ink-500">{hint}</span>}
+        {(error || hint) && <span id={helpId} className={cn('mt-1.5 block text-xs', error ? 'font-semibold text-danger' : 'text-ink-500')}>{error || hint}</span>}
       </label>
     )
   },
