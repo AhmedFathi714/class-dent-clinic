@@ -91,6 +91,8 @@ export class JourneyService {
     const insideClinic = input.scope === "inside-clinic";
     const doctorWorkspace =
       context.roles.includes("DOCTOR") && !context.roles.includes("OWNER");
+    const openDoctorVisits = input.scope === "doctor-open-visits";
+    if (openDoctorVisits && !doctorWorkspace) throw new AppError("Doctor workspace required", 403, "AUTH_FORBIDDEN");
     if (
       doctorWorkspace ||
       (!context.permissions.includes("appointments.view") &&
@@ -116,6 +118,7 @@ export class JourneyService {
           ...(doctorId ? { doctorId } : {}),
           ...(patientId ? { patientId } : {}),
           ...(insideClinic ? { journeyStates: [...INSIDE_CLINIC_STATES] } : {}),
+          ...(openDoctorVisits ? { openDoctorVisits: true } : {}),
         },
       ),
       doctorWorkspace
@@ -1176,6 +1179,16 @@ export class JourneyService {
         context.clinic.id,
         appointmentId,
       );
+      if (current.purpose === "ORTHODONTIC_FOLLOW_UP") {
+        // Share the responsible-Doctor -> case lock order with case transitions.
+        // A terminal historical case must not acquire/resume a new open visit.
+        const caseForStart = await repo.lockOrthodonticCaseForVisit(context.clinic.id, current.patient_id);
+        if (caseForStart && (caseForStart.status !== "ACTIVE"
+          || caseForStart.responsible_doctor_id !== current.doctor_id
+          || caseForStart.origin_branch_id !== current.branch_id)) {
+          throw this.conflict("ORTHODONTIC_CASE_REQUIRED");
+        }
+      }
       if (existing && current.journey_state === "WITH_DOCTOR")
         return this.visitProjection(context, existing);
       if (current.version !== expected)
@@ -1592,6 +1605,7 @@ export class JourneyService {
       )
         throw this.notFound("ORTHODONTIC_WORKSPACE_NOT_FOUND");
       const orthodonticCase = await repo.createOrthodonticCase({
+        sourceAppointmentId: appointment.id,
         clinic_id: context.clinic.id,
         patient_id: appointment.patient_id,
         origin_branch_id: appointment.branch_id,
@@ -1603,13 +1617,16 @@ export class JourneyService {
         clinical_progress_status: "PREPARATION",
         created_by: context.user.id,
       });
+      if (orthodonticCase.origin_branch_id !== appointment.branch_id)
+        throw this.notFound("ORTHODONTIC_CASE_NOT_FOUND");
       if (orthodonticCase.responsible_doctor_id !== appointment.doctor_id)
         throw new AppError(
           "The orthodontic case belongs to another Doctor",
           403,
           "ORTHODONTIC_CASE_DOCTOR_MISMATCH",
         );
-      return orthodonticCase;
+      const { source_visit_id, ...publicCase } = orthodonticCase;
+      return publicCase;
     });
   }
   async requestOrthodonticDiagnostic(context:AuthContext,appointmentId:string,input:Record<string,unknown>){
@@ -1720,8 +1737,23 @@ export class JourneyService {
     const clinicalProgressStatus=this.oneOf(input.clinicalProgressStatus,["ACTIVE_TREATMENT","FOLLOW_UP_SCHEDULED","FOLLOW_UP_MISSED","COMPLETED","DISCONTINUED"] as const,"clinicalProgressStatus");
     const reason=this.requiredText(input.reason,1000);
     return this.repository.transaction(async(repo)=>{
-      const {orthodonticCase}=await this.orthodonticMutationTarget(repo,context,appointmentId,expectedCaseVersion,[["clinical.visit.edit","visits.edit"]]);
+      const {orthodonticCase}=await this.orthodonticMutationTarget(repo,context,appointmentId,expectedCaseVersion,[["clinical.visit.edit","visits.edit"],["patients.view_clinical"]]);
       const current=orthodonticCase.clinical_progress_status??"ACTIVE_TREATMENT";
+      if (["COMPLETED", "DISCONTINUED"].includes(clinicalProgressStatus)) {
+        const openVisit = await repo.openVisitRequiringOrthodonticCase(context.clinic.id, orthodonticCase);
+        if (openVisit) {
+          const blockingAppointmentId = await repo.authorizedBlockingVisitAppointment(
+            context.clinic.id, openVisit.id, context.user.id, context.branches.map((branch) => branch.id),
+          );
+          throw new AppError(
+            openVisit.legacyAmbiguous
+              ? "ارتباط زيارة كشف مفتوحة بإنشاء حالة التقويم القديمة غير محسوم. راجع الزيارة وأنهِها إكلينيكيًا إذا اكتملت، ثم أعد المحاولة؛ لم يتم ربط السجلات أو إنهاؤها تلقائيًا."
+              : "أنهِ الزيارة المفتوحة المرتبطة بحالة التقويم أولًا، ثم أعد محاولة إنهاء الحالة أو إيقافها.",
+            409, openVisit.legacyAmbiguous ? "ORTHODONTIC_CASE_LEGACY_VISIT_UNRESOLVED" : "ORTHODONTIC_CASE_OPEN_VISIT",
+            blockingAppointmentId ? { blockingAppointmentId } : undefined,
+          );
+        }
+      }
       if(current==="PREPARATION"&&clinicalProgressStatus==="ACTIVE_TREATMENT"&&!(await repo.currentOrthodonticProposal(context.clinic.id,orthodonticCase.id,true)))throw this.conflict("ORTHODONTIC_PROPOSAL_REQUIRED");
       const allowed:Record<string,string[]>={
         PREPARATION:["ACTIVE_TREATMENT","DISCONTINUED"],
@@ -4728,6 +4760,9 @@ export class JourneyService {
     });
   }
   private conflict(code: string) {
+    if (code === "ORTHODONTIC_CASE_REQUIRED") {
+      return new AppError("حالة التقويم المرتبطة غير نشطة أو غير متاحة لهذه الزيارة. راجع سجل الحالة مع الإدارة قبل استكمال الزيارة؛ لم يتم تغيير السجل تلقائيًا.", 409, code);
+    }
     return new AppError("Operation conflicts with current state", 409, code);
   }
   private notFound(code: string) {

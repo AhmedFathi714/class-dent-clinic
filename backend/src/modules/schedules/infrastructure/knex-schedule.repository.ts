@@ -75,6 +75,16 @@ export class KnexScheduleRepository implements ScheduleRepository {
     return row ? this.hydrateVersion(row as VersionRow) : null;
   }
 
+  async listScheduleVersions(clinicId: string, doctorId: string): Promise<ScheduleVersion[]> {
+    const rows = await this.connection("doctor_schedule_versions").where({ clinic_id: clinicId, doctor_id: doctorId }).orderBy("effective_from", "desc").orderBy("revision", "desc");
+    return Promise.all(rows.map((row) => this.hydrateVersion(row as VersionRow)));
+  }
+
+  async listScheduleExceptions(clinicId: string, doctorId: string): Promise<ScheduleException[]> {
+    const rows = await this.connection("doctor_schedule_exceptions").where({ clinic_id: clinicId, doctor_id: doctorId }).orderBy("starts_at", "desc").orderBy("id");
+    return rows.map((row) => this.mapException(row as ExceptionRow));
+  }
+
   async findLatestRevision(clinicId: string, doctorId: string): Promise<number> {
     const row = await this.connection("doctor_schedule_versions").max({ revision: "revision" }).where({ clinic_id: clinicId, doctor_id: doctorId }).first();
     return Number(row?.revision ?? 0);

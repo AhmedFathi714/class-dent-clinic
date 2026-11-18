@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { db } from "../../shared/database/knex";
 import type { AuthContext } from "../auth/auth.types";
 import { ScheduleService } from "../schedules/application/schedule.service";
@@ -79,6 +79,46 @@ describe.skipIf(!enabled)("Patient Journey V1 PostgreSQL integration", () => {
     journey = new JourneyService(new KnexJourneyRepository(db), new ScheduleService(new KnexScheduleRepository(db)), () => new Date(now));
     finance = new FinanceService(new KnexFinanceRepository(db), () => new Date(now));
     await journey.openCashDay(ctx(ownerId, ownerPermissions), { branchId, date: "2026-10-12", openingCash: "100.00" });
+  });
+
+  it("refuses source migration rollback when an in-flight transaction inserts a source-linked case", async () => {
+    const patient = (await patientService.create(ctx(ownerId, ownerPermissions, ["OWNER"]), { fullName: "Synthetic migration rollback race", phone: "01077000887" })).patient;
+    const [appointment] = await db("appointments").insert({
+      clinic_id: clinicId, branch_id: branchId, patient_id: patient.id, doctor_id: doctorId,
+      planned_start_at: "2027-09-19T14:00Z", planned_end_at: "2027-09-19T14:15Z", planned_duration_minutes: 15,
+      purpose: "DENTAL_EXAM", source: "RECEPTION", journey_state: "WAITING", idempotency_key: randomUUID(), created_by: ownerId,
+    }).returning("*");
+    const [source] = await db("visits").insert({
+      clinic_id: clinicId, appointment_id: appointment.id, branch_id: branchId, patient_id: patient.id, doctor_id: doctorId,
+      status: "DRAFT", started_at: appointment.planned_start_at,
+    }).returning("id");
+    const migration = require("../../../database/migrations/202611170001_orthodontic_case_source_visit") as { down: (transaction: unknown) => Promise<void> };
+    const writer = await db.transaction();
+    let rollback: Promise<unknown> | undefined;
+    try {
+      const [created] = await writer("orthodontic_cases").insert({
+        clinic_id: clinicId, origin_branch_id: branchId, patient_id: patient.id, responsible_doctor_id: doctorId,
+        diagnosis_summary: "Synthetic provenance recorded concurrently", created_by: doctorUserId, source_visit_id: source.id,
+      }).returning("id");
+      rollback = db.transaction(async (trx) => {
+        await trx.raw("SET LOCAL application_name = 'a2_rollback_race'");
+        await migration.down(trx);
+        // Always roll back the rehearsal transaction, including the unsafe RED branch.
+        throw new Error("Rollback would remove recorded provenance");
+      }).catch((error: unknown) => error);
+      await vi.waitFor(async () => {
+        const waiting = await db("pg_stat_activity").where({
+          datname: db.client.config.connection.database, application_name: "a2_rollback_race", wait_event_type: "Lock",
+        }).first("pid");
+        expect(waiting).toBeDefined();
+      }, { timeout: 4000 });
+      await writer.commit();
+      expect(await rollback).toMatchObject({ message: "Cannot remove recorded orthodontic case source visits" });
+      expect(await db("orthodontic_cases").where({ id: created.id }).first()).toMatchObject({ source_visit_id: source.id });
+    } finally {
+      if (!writer.isCompleted()) await writer.rollback();
+      await rollback;
+    }
   });
 
   it("books doctor-requested treatment intervals and records direct/verbal exceptions without charges", async () => {
@@ -1529,6 +1569,32 @@ describe.skipIf(!enabled)("Patient Journey V1 PostgreSQL integration", () => {
     expect(orthodonticCase.treatment_plan_id).toBeTruthy();
     await expect(journey.createOrthodonticCase(orthodonticContext, orthodonticAppointment.id, { diagnosisSummary: "Must stay idempotent" })).resolves.toMatchObject({ id: orthodonticCase.id });
     let orthodonticVisit: any = await journey.startVisit(orthodonticContext, orthodonticAppointment.id, { expectedVersion: 1, healthHistoryChanged: false, medicalHistoryVersion: 1 });
+    const nextDayJourney = new JourneyService(new KnexJourneyRepository(db), new ScheduleService(new KnexScheduleRepository(db)), () => new Date("2026-10-13T10:00:00Z"));
+    const unresolved = await nextDayJourney.listAppointments(orthodonticContext, { scope: "doctor-open-visits" });
+    expect(unresolved.items.map((item: any) => item.id)).toContain(orthodonticAppointment.id);
+    const unrelatedDoctor = await db("doctor_profiles as profile").join("employees as employee", "employee.id", "profile.employee_id")
+      .where("profile.clinic_id", clinicId).whereNot("profile.id", doctorId).whereNotNull("employee.user_id").select("employee.user_id").first();
+    expect(unrelatedDoctor).toBeTruthy();
+    await expect(journey.getVisit(ctx(unrelatedDoctor.user_id, doctorPermissions, ["DOCTOR"]), orthodonticAppointment.id)).rejects.toMatchObject({ statusCode: 403 });
+    const otherOpen = await nextDayJourney.listAppointments(ctx(unrelatedDoctor.user_id, doctorPermissions, ["DOCTOR"]), { scope: "doctor-open-visits", doctorId });
+    expect(otherOpen.items.map((item: any) => item.id)).not.toContain(orthodonticAppointment.id);
+    const noBranches = { ...orthodonticContext, branches: [] };
+    expect((await nextDayJourney.listAppointments(noBranches, { scope: "doctor-open-visits" })).items).toHaveLength(0);
+    await expect(journey.getVisit(noBranches, orthodonticAppointment.id)).rejects.toMatchObject({ statusCode: 403 });
+    const assignment = await db("user_branches").where({ user_id: doctorUserId, branch_id: branchId }).first();
+    await db("user_branches").where({ user_id: doctorUserId, branch_id: branchId }).delete();
+    try {
+      await expect(journey.transitionOrthodonticCase(orthodonticContext, orthodonticAppointment.id, { expectedCaseVersion: orthodonticCase.version, clinicalProgressStatus: "DISCONTINUED", reason: "Must deny stale branch authorization" })).rejects.toMatchObject({ statusCode: 404 });
+      await expect(journey.completeVisit(orthodonticContext, orthodonticVisit.id, { expectedVisitVersion: orthodonticVisit.version, expectedAppointmentVersion: 2 })).rejects.toMatchObject({ statusCode: 404 });
+    } finally { await db("user_branches").insert(assignment); }
+    for (const clinicalProgressStatus of ["DISCONTINUED", "COMPLETED"]) {
+      await expect(journey.transitionOrthodonticCase(orthodonticContext, orthodonticAppointment.id, {
+        expectedCaseVersion: orthodonticCase.version,
+        clinicalProgressStatus,
+        reason: "Synthetic attempted case closure during an open visit",
+      })).rejects.toMatchObject({ code: "ORTHODONTIC_CASE_OPEN_VISIT" });
+      expect(await db("orthodontic_cases").where({ id: orthodonticCase.id }).first()).toMatchObject({ status: "ACTIVE", version: orthodonticCase.version });
+    }
     const linkedPlan = await db("treatment_plans").where({ clinic_id: clinicId, id: orthodonticCase.treatment_plan_id }).first();
     await expect(journey.reviewCaseContext(orthodonticContext, orthodonticVisit.id, { expectedVisitVersion: orthodonticVisit.version, expectedCaseVersion: orthodonticCase.version + 1, expectedPlanVersion: linkedPlan.version })).rejects.toMatchObject({ code: "CASE_CONTEXT_VERSION_CONFLICT" });
     orthodonticVisit = await journey.reviewCaseContext(orthodonticContext, orthodonticVisit.id, { expectedVisitVersion: orthodonticVisit.version, expectedCaseVersion: orthodonticCase.version, expectedPlanVersion: linkedPlan.version });
@@ -1575,6 +1641,77 @@ describe.skipIf(!enabled)("Patient Journey V1 PostgreSQL integration", () => {
     await expect(journey.orthodonticWorkspace(ctx(receptionUserId, ["visits.view"], ["RECEPTION"]), orthodonticAppointment.id, {})).rejects.toMatchObject({ statusCode: 403 });
     await expect(journey.orthodonticWorkspace(ctx(ownerId, ["patients.view"], ["CALL_CENTER"]), orthodonticAppointment.id, {})).rejects.toMatchObject({ statusCode: 403 });
     expect(JSON.stringify(await journey.getVisit(ctx(receptionUserId, ["visits.view"], ["RECEPTION"]), orthodonticAppointment.id))).not.toContain("Changed arch wire");
+    // The existing course is ready for completion once both clinical visits are finalized.
+    await db("orthodontic_cases").where({ id: orthodonticCase.id }).update({ clinical_progress_status: "ACTIVE_TREATMENT" });
+    await expect(journey.transitionOrthodonticCase(orthodonticContext, orthodonticAppointment.id, {
+      expectedCaseVersion: orthodonticCase.version, clinicalProgressStatus: "COMPLETED", reason: "Synthetic course completed after both visits",
+    })).resolves.toMatchObject({ status: "COMPLETED" });
+    expect(await db("charges").whereIn("visit_id", [orthodonticVisit.id, secondVisit.id])).toHaveLength(0);
+  });
+
+  it("serializes orthodontic case closure with visit start and rejects a stranded historical resume", async () => {
+    const doctor = ctx(doctorUserId, doctorPermissions, ["DOCTOR"]);
+    const patient = (await patientService.create(ctx(ownerId, ownerPermissions, ["OWNER"]), { fullName: "Synthetic closure race", phone: "01077000881" })).patient;
+    await db("patient_medical_safety").insert({ clinic_id: clinicId, patient_id: patient.id, updated_by: doctorUserId, reviewed_by: doctorUserId, reviewed_at: now });
+    const [target] = await db("appointments").insert({ clinic_id: clinicId, branch_id: branchId, patient_id: patient.id, doctor_id: doctorId, planned_start_at: "2027-05-01T14:00Z", planned_end_at: "2027-05-01T14:15Z", planned_duration_minutes: 15, purpose: "ORTHODONTIC_FOLLOW_UP", source: "RECEPTION", journey_state: "WAITING", idempotency_key: randomUUID(), created_by: ownerId }).returning("*");
+    const [source] = await db("appointments").insert({ clinic_id: clinicId, branch_id: branchId, patient_id: patient.id, doctor_id: doctorId, planned_start_at: "2027-04-01T14:00Z", planned_end_at: "2027-04-01T14:30Z", planned_duration_minutes: 30, purpose: "DENTAL_EXAM", source: "RECEPTION", journey_state: "COMPLETED", idempotency_key: randomUUID(), created_by: ownerId }).returning("*");
+    const caseRow: any = await journey.createOrthodonticCase(doctor, source.id, { diagnosisSummary: "Synthetic existing active course" });
+    // Representative existing clinical course, without inventing any financial agreement.
+    await db("orthodontic_cases").where({ id: caseRow.id }).update({ clinical_progress_status: "ACTIVE_TREATMENT" });
+    const close = () => journey.transitionOrthodonticCase(doctor, source.id, { expectedCaseVersion: caseRow.version, clinicalProgressStatus: "COMPLETED", reason: "Synthetic finished course" });
+    const start = () => journey.startVisit(doctor, target.id, { expectedVersion: 1, healthHistoryChanged: false, medicalHistoryVersion: 1 });
+    const concurrent = await Promise.allSettled([close(), start()]);
+    expect(concurrent.filter(result => result.status === "fulfilled")).toHaveLength(1);
+    const row = await db("orthodontic_cases").where({ id: caseRow.id }).first();
+    if (row.status === "ACTIVE") {
+      const open: any = (concurrent[1] as PromiseFulfilledResult<any>).value;
+      const plan = await db("treatment_plans").where({ id: caseRow.treatment_plan_id }).first();
+      const reviewed: any = await journey.reviewCaseContext(doctor, open.id, { expectedVisitVersion: open.version, expectedCaseVersion: caseRow.version, expectedPlanVersion: plan?.version ?? null });
+      const saved: any = await journey.saveVisit(doctor, open.id, { expectedVersion: reviewed.version, serviceLines: [], needsFollowUp: false, orthodonticNote: { mainNote: "Synthetic final clinical note" } });
+      await journey.completeVisit(doctor, saved.id, { expectedVisitVersion: saved.version, expectedAppointmentVersion: 2 });
+      await expect(close()).resolves.toMatchObject({ status: "COMPLETED" });
+    }
+    // Historical bad state must stay untouched and fail with actionable guidance.
+    const [historical] = await db("appointments").insert({
+      clinic_id: clinicId, branch_id: branchId, patient_id: patient.id, doctor_id: doctorId,
+      planned_start_at: "2027-05-02T14:00Z", planned_end_at: "2027-05-02T14:15Z", planned_duration_minutes: 15,
+      purpose: "ORTHODONTIC_FOLLOW_UP", source: "RECEPTION", journey_state: "READY_TO_RETURN_TO_DOCTOR",
+      idempotency_key: randomUUID(), created_by: ownerId,
+    }).returning("*");
+    const [stranded] = await db("visits").insert({ clinic_id: clinicId, branch_id: branchId, patient_id: patient.id, appointment_id: historical.id, doctor_id: doctorId, status: "DRAFT", started_at: now }).returning("*");
+    await expect(journey.startVisit(doctor, historical.id, { expectedVersion: historical.version, healthHistoryChanged: false, medicalHistoryVersion: 1 })).rejects.toMatchObject({ code: "ORTHODONTIC_CASE_REQUIRED", message: expect.stringContaining("حالة التقويم") });
+    expect(await db("visits").where({ id: stranded.id }).first()).toEqual(stranded);
+    expect(await db("appointments").where({ id: historical.id }).first()).toEqual(historical);
+    expect(await db("charges").where({ patient_id: patient.id })).toHaveLength(0);
+    expect(await db("payments").where({ patient_id: patient.id })).toHaveLength(0);
+  });
+
+  it("serializes resuming the same active-case cashier visit against closure through a different appointment", async () => {
+    const doctor = ctx(doctorUserId, doctorPermissions, ["DOCTOR"]);
+    const patient = (await patientService.create(ctx(ownerId, ownerPermissions, ["OWNER"]), { fullName: "Synthetic active resume race", phone: "01077000882" })).patient;
+    await db("patient_medical_safety").insert({ clinic_id: clinicId, patient_id: patient.id, updated_by: doctorUserId, reviewed_by: doctorUserId, reviewed_at: now });
+    const appointment = (purpose: string, journey_state: string, starts: string) => ({ clinic_id: clinicId, branch_id: branchId, patient_id: patient.id, doctor_id: doctorId, planned_start_at: starts, planned_end_at: new Date(new Date(starts).getTime() + 15 * 60_000), planned_duration_minutes: 15, purpose, source: "RECEPTION", journey_state, idempotency_key: randomUUID(), created_by: ownerId });
+    const [source] = await db("appointments").insert(appointment("DENTAL_EXAM", "COMPLETED", "2027-06-01T14:00:00Z")).returning("*");
+    const caseRow: any = await journey.createOrthodonticCase(doctor, source.id, { diagnosisSummary: "Synthetic active course returning from cashier" });
+    await db("orthodontic_cases").where({ id: caseRow.id }).update({ clinical_progress_status: "ACTIVE_TREATMENT" });
+    const [target] = await db("appointments").insert(appointment("ORTHODONTIC_FOLLOW_UP", "READY_TO_RETURN_TO_DOCTOR", "2027-06-02T14:00:00Z")).returning("*");
+    const [paused] = await db("visits").insert({ clinic_id: clinicId, branch_id: branchId, patient_id: patient.id, appointment_id: target.id, doctor_id: doctorId, status: "DRAFT", version: 1, started_at: now }).returning("*");
+    const [resumed, closure] = await Promise.allSettled([
+      journey.startVisit(doctor, target.id, { expectedVersion: 1, healthHistoryChanged: false, medicalHistoryVersion: 1 }),
+      journey.transitionOrthodonticCase(doctor, source.id, { expectedCaseVersion: caseRow.version, clinicalProgressStatus: "COMPLETED", reason: "Synthetic concurrent closure from the earlier appointment" }),
+    ]);
+    expect(closure).toMatchObject({ status: "rejected", reason: { code: "ORTHODONTIC_CASE_OPEN_VISIT" } });
+    expect(resumed).toMatchObject({ status: "fulfilled", value: { id: paused.id, status: "DRAFT" } });
+    expect(await db("visits").where({ appointment_id: target.id })).toHaveLength(1);
+    expect(await db("orthodontic_cases").where({ id: caseRow.id }).first()).toMatchObject({ status: "ACTIVE", clinical_progress_status: "ACTIVE_TREATMENT" });
+    const sameVisit: any = (resumed as PromiseFulfilledResult<any>).value;
+    const plan = await db("treatment_plans").where({ id: caseRow.treatment_plan_id }).first();
+    const reviewed: any = await journey.reviewCaseContext(doctor, sameVisit.id, { expectedVisitVersion: sameVisit.version, expectedCaseVersion: caseRow.version, expectedPlanVersion: plan?.version ?? null });
+    const saved: any = await journey.saveVisit(doctor, sameVisit.id, { expectedVersion: reviewed.version, serviceLines: [], needsFollowUp: false, orthodonticNote: { mainNote: "Synthetic final note after concurrent resume" } });
+    const current = await db("appointments").where({ id: target.id }).first();
+    await expect(journey.completeVisit(doctor, sameVisit.id, { expectedVisitVersion: saved.version, expectedAppointmentVersion: current.version })).resolves.toMatchObject({ id: paused.id, status: "COMPLETED", completionType: "NORMAL" });
+    expect(await db("charges").where({ patient_id: patient.id })).toHaveLength(0);
+    expect(await db("payments").where({ patient_id: patient.id })).toHaveLength(0);
   });
 
   it("keeps orthodontic diagnostics clinical-only from request through reviewed proposal", async () => {
@@ -1923,6 +2060,8 @@ describe.skipIf(!enabled)("Patient Journey V1 PostgreSQL integration", () => {
         estimatedDurationMonths: 12,
       },
     );
+    expect(orthodonticCase).not.toHaveProperty("source_visit_id");
+    expect(await db("orthodontic_cases").where({ id: orthodonticCase.id }).first()).toMatchObject({ source_visit_id: null });
     const workspace: any = await journey.orthodonticWorkspace(
       doctorContext,
       initialExam.id,
@@ -2677,4 +2816,317 @@ describe.skipIf(!enabled)("Patient Journey V1 PostgreSQL integration", () => {
     expect((await midnightJourney.dailySummary(midnightContext, { branchId: midnightBranchId, date: "2026-10-13" })).expectedPhysicalCash).toBe("100.00");
     expect((await midnightJourney.dailySummary(midnightContext, { branchId: midnightBranchId, date: "2026-10-14" })).expectedPhysicalCash).toBe("200.00");
   });
+
+  it.each([
+    ["COMPLETED", "COMPLETED", false],
+    ["DISCONTINUED", "CANCELLED", false],
+    ["COMPLETED", "COMPLETED", true],
+    ["DISCONTINUED", "CANCELLED", true],
+  ])("guards %s on the originating dental examination until that visit is finished", async (progress, lifecycle, legacy) => {
+    const doctor = ctx(doctorUserId, [...doctorPermissions, "patients.view", "patient_documents.list", "patient_documents.download_clinical"], ["DOCTOR"]);
+    const patient = (await patientService.create(ctx(ownerId, ownerPermissions, ["OWNER"]), {
+      fullName: `Synthetic ${legacy ? "legacy" : "explicit"} creation examination ${progress}`, phone: legacy ? (progress === "COMPLETED" ? "01077100883" : "01077100884") : (progress === "COMPLETED" ? "01077000883" : "01077000884"),
+    })).patient;
+    const exam = (starts: string, state: string) => ({
+      clinic_id: clinicId, branch_id: branchId, patient_id: patient.id, doctor_id: doctorId,
+      planned_start_at: starts, planned_end_at: new Date(Date.parse(starts) + 30 * 60_000),
+      planned_duration_minutes: 30, purpose: "DENTAL_EXAM", source: "RECEPTION", journey_state: state,
+      idempotency_key: randomUUID(), created_by: ownerId,
+    });
+    const day = legacy ? (progress === "COMPLETED" ? "20" : "21") : (progress === "COMPLETED" ? "14" : "15");
+    const conflictCode = legacy ? "ORTHODONTIC_CASE_LEGACY_VISIT_UNRESOLVED" : "ORTHODONTIC_CASE_OPEN_VISIT";
+    const [source, otherContext] = await db("appointments").insert([
+      exam(`2027-07-${day}T14:00:00Z`, "WAITING"),
+      exam(`2027-06-${day}T14:00:00Z`, "COMPLETED"),
+    ]).returning("*");
+    await db("patient_medical_safety").insert({ clinic_id: clinicId, patient_id: patient.id, updated_by: doctorUserId, reviewed_by: doctorUserId, reviewed_at: now });
+    const start = (id: string, version: number) => journey.startVisit(doctor, id, { expectedVersion: version, healthHistoryChanged: false, medicalHistoryVersion: 1 });
+    const started: any = await start(source.id, source.version);
+    const draft: any = await journey.saveVisit(doctor, started.id, { expectedVersion: started.version, diagnosis: "Synthetic examination finding", outcome: "CONSULTATION_NO_PROCEDURE", needsFollowUp: false, serviceLines: [] });
+    const created: any = await journey.createOrthodonticCase(doctor, source.id, { diagnosisSummary: "Synthetic case created during the examination" });
+    // Only this synthetic fixture models a historical NULL; the separate real upgrade gate creates it with the actual Migration86 application.
+    if (legacy) await db("orthodontic_cases").where({ id: created.id }).update({ source_visit_id: null });
+    await expect(journey.createOrthodonticCase(doctor, otherContext.id, { diagnosisSummary: "Repeated creation through another appointment" })).resolves.toMatchObject({ id: created.id });
+    const diagnostic: any = await journey.requestOrthodonticDiagnostic(doctor, source.id, { expectedCaseVersion: created.version, requestedStudy: "Synthetic study", clinicalReason: "Synthetic study reason" });
+    const paper: any = await journey.recordOrthodonticPaperDiagnosticResult(doctor, source.id, diagnostic.id, { expectedCaseVersion: diagnostic.caseVersion, title: "Synthetic paper result" });
+    const review: any = await journey.reviewOrthodonticDiagnostic(doctor, source.id, diagnostic.id, { expectedCaseVersion: paper.caseVersion, findings: "Synthetic reviewed finding" });
+    const proposal: any = await journey.proposeOrthodonticTreatment(doctor, source.id, { expectedCaseVersion: review.caseVersion, proposedTreatment: "Synthetic clinical plan", expectedDurationMonths: 12, followUpIntervalDays: 28, followUpDurationMinutes: 15 });
+    const active = await journey.transitionOrthodonticCase(doctor, source.id, { expectedCaseVersion: proposal.caseVersion, clinicalProgressStatus: "ACTIVE_TREATMENT", reason: "Synthetic clinical decision after review" });
+    const [unrelated] = await db("appointments").insert(exam(`2027-08-${day}T14:00:00Z`, "WAITING")).returning("*");
+    const closeInput = { expectedCaseVersion: active.version, clinicalProgressStatus: progress, reason: "Synthetic requested terminal decision" };
+    const close = (actor: AuthContext = doctor, appointmentId: string = otherContext.id) => journey.transitionOrthodonticCase(actor, appointmentId, closeInput);
+    const snapshot = () => Promise.all([
+      db("orthodontic_cases").where({ id: created.id }).first(),
+      db("appointments").where({ id: source.id }).first(),
+      db("visits").where({ appointment_id: source.id }),
+      db("orthodontic_diagnostic_requests").where({ id: diagnostic.id }),
+      db("orthodontic_diagnostic_reviews").where({ request_id: diagnostic.id }),
+      db("orthodontic_case_proposals").where({ case_id: created.id }),
+      db("audit_logs").where({ entity_id: created.id, action: "ORTHODONTIC_CASE_PROGRESS_CHANGED" }),
+    ]);
+    const noAddedActivity = async () => {
+      for (const table of ["charges", "payments", "clinical_executions", "orthodontic_agreement_obligations"]) {
+        expect(await db(table).where({ clinic_id: clinicId, patient_id: patient.id }), table).toHaveLength(0);
+      }
+    };
+    const before = await snapshot();
+    expect(before[1]).toMatchObject({ journey_state: "WITH_DOCTOR" });
+    expect(before[2]).toMatchObject([{ id: draft.id, status: "DRAFT", reviewed_case_id: null }]);
+    try {
+      for (const appointmentId of [source.id, otherContext.id]) {
+        await expect(close(doctor, appointmentId)).rejects.toMatchObject({
+          code: conflictCode, statusCode: 409, message: expect.stringContaining(legacy ? "غير محسوم" : "أنهِ الزيارة"),
+          details: { blockingAppointmentId: source.id },
+        });
+      }
+      expect(await snapshot()).toEqual(before);
+      expect(before[0]).toMatchObject({ source_visit_id: legacy ? null : draft.id });
+      await noAddedActivity();
+
+      if (progress === "DISCONTINUED") {
+        // Representative cashier-return state without creating financial fixtures.
+        await db("appointments").where({ id: source.id }).update({ journey_state: "READY_TO_RETURN_TO_DOCTOR" });
+        const [resumed, closure] = await Promise.allSettled([start(source.id, before[1].version), close()]);
+        expect(resumed).toMatchObject({ status: "fulfilled", value: { id: draft.id, status: "DRAFT" } });
+        expect(closure).toMatchObject({ status: "rejected", reason: { code: conflictCode, statusCode: 409 } });
+      }
+    } finally {
+      const current = await db("appointments").where({ id: source.id }).first();
+      await expect(journey.completeVisit(doctor, draft.id, { expectedVisitVersion: draft.version, expectedAppointmentVersion: current.version })).resolves.toMatchObject({ status: "COMPLETED" });
+    }
+    const unrelatedVisit: any = await start(unrelated.id, unrelated.version);
+    // A duplicate creation from an unrelated open exam cannot move provenance.
+    const replay = await journey.createOrthodonticCase(doctor, unrelated.id, { diagnosisSummary: "Repeated creation during an unrelated examination" });
+    expect(replay).toMatchObject({ id: created.id });
+    expect(await db("orthodontic_cases").where({ id: created.id }).first()).toMatchObject({ source_visit_id: legacy ? null : draft.id });
+
+    const anotherDoctor = await db("doctor_profiles as profile").join("employees as employee", "employee.id", "profile.employee_id")
+      .where("profile.clinic_id", clinicId).whereNot("profile.id", doctorId).whereNotNull("employee.user_id").select("employee.user_id").first();
+    await expect(close(ctx(anotherDoctor.user_id, doctorPermissions, ["DOCTOR"]))).rejects.toMatchObject({ statusCode: 404 });
+    const branchGrant = db("user_branches").where({ user_id: doctorUserId, branch_id: branchId });
+    const assignment = await branchGrant.clone().first();
+    await branchGrant.delete();
+    try {
+      await expect(close()).rejects.toMatchObject({ statusCode: 404 });
+    } finally { await db("user_branches").insert(assignment); }
+    const [otherBranch] = await db("branches").insert({ clinic_id: clinicId, code: `A2_${day}`, name: "Synthetic alternate case branch", is_active: true }).returning("id");
+    const assignedDoctor = await db("doctor_profiles").where({ id: doctorId }).first("employee_id");
+    await db("user_branches").insert({ clinic_id: clinicId, branch_id: otherBranch.id, user_id: doctorUserId });
+    await db("employee_branches").insert({ clinic_id: clinicId, branch_id: otherBranch.id, employee_id: assignedDoctor.employee_id });
+    const [outOfCaseBranch] = await db("appointments").insert({
+      ...exam(`2027-09-${day}T14:00:00Z`, "COMPLETED"), branch_id: otherBranch.id,
+    }).returning("id");
+    await expect(close({ ...doctor, branches: [{ id: otherBranch.id, name: "Synthetic alternate case branch" }] }, outOfCaseBranch.id)).rejects.toMatchObject({ statusCode: 404, code: "ORTHODONTIC_CASE_NOT_FOUND" });
+    const readClinical = await db("permissions").where({ code: "patients.view_clinical" }).first();
+    await db("permissions").where({ id: readClinical.id }).update({ is_active: false });
+    try {
+      await expect(close()).rejects.toMatchObject({ statusCode: 404 });
+    } finally { await db("permissions").where({ id: readClinical.id }).update({ is_active: readClinical.is_active }); }
+
+    await expect(close()).resolves.toMatchObject({ id: created.id, status: lifecycle, clinicalProgressStatus: progress });
+    expect(await db("visits").where({ id: unrelatedVisit.id }).first()).toMatchObject({ status: "DRAFT" });
+    const unrelatedDraft: any = await journey.saveVisit(doctor, unrelatedVisit.id, { expectedVersion: unrelatedVisit.version, diagnosis: "Synthetic unrelated examination", outcome: "CONSULTATION_NO_PROCEDURE", needsFollowUp: false, serviceLines: [] });
+    await journey.completeVisit(doctor, unrelatedVisit.id, { expectedVisitVersion: unrelatedDraft.version, expectedAppointmentVersion: unrelated.version + 1 });
+    await noAddedActivity();
+    expect(replay).not.toHaveProperty("source_visit_id");
+  });
+
+  it("preserves a finished dental examination as historical context when a case is first opened later", async () => {
+    const patient = (await patientService.create(ctx(ownerId, ownerPermissions, ["OWNER"]), { fullName: "Synthetic historical exam", phone: "01077000885" })).patient;
+    const [appointment] = await db("appointments").insert({
+      clinic_id: clinicId, branch_id: branchId, patient_id: patient.id, doctor_id: doctorId,
+      planned_start_at: "2027-09-16T14:00Z", planned_end_at: "2027-09-16T14:15Z", planned_duration_minutes: 15,
+      purpose: "DENTAL_EXAM", source: "RECEPTION", journey_state: "COMPLETED", idempotency_key: randomUUID(), created_by: ownerId,
+    }).returning("*");
+    const [completed] = await db("visits").insert({
+      clinic_id: clinicId, appointment_id: appointment.id, branch_id: branchId, patient_id: patient.id, doctor_id: doctorId,
+      status: "COMPLETED", started_at: appointment.planned_start_at, ended_at: appointment.planned_end_at,
+    }).returning("*");
+    const doctor = ctx(doctorUserId, doctorPermissions, ["DOCTOR"]);
+    const created = await journey.createOrthodonticCase(doctor, appointment.id, { diagnosisSummary: "Synthetic case opened after completed exam" });
+    expect(created).toMatchObject({ status: "ACTIVE" });
+    expect(created).not.toHaveProperty("source_visit_id");
+    expect(await db("orthodontic_cases").where({ id: created.id }).first()).toMatchObject({ source_visit_id: null });
+    expect(await db("visits").where({ id: completed.id }).first()).toEqual(completed);
+    expect(await db("appointments").where({ id: appointment.id }).first()).toEqual(appointment);
+  });
+
+  it("returns the open-Visit conflict without disclosing a blocker in an unauthorized branch", async () => {
+    const patient = (await patientService.create(ctx(ownerId, ownerPermissions, ["OWNER"]), { fullName: "Synthetic restricted blocker", phone: "01077000886" })).patient;
+    const [restricted] = await db("branches").insert({ clinic_id: clinicId, code: "A2_RESTRICTED", name: "Synthetic restricted branch", is_active: true }).returning("id");
+    const appointmentRow = (branch: string, state: string, starts: string, ends: string) => ({
+      clinic_id: clinicId, branch_id: branch, patient_id: patient.id, doctor_id: doctorId, planned_start_at: starts, planned_end_at: ends,
+      planned_duration_minutes: 15, purpose: "DENTAL_EXAM", source: "RECEPTION", journey_state: state, idempotency_key: randomUUID(), created_by: ownerId,
+    });
+    const [contextAppointment, blockedAppointment] = await db("appointments").insert([
+      appointmentRow(branchId, "COMPLETED", "2027-09-17T14:00Z", "2027-09-17T14:15Z"),
+      appointmentRow(restricted.id, "WITH_DOCTOR", "2027-09-18T14:00Z", "2027-09-18T14:15Z"),
+    ]).returning("*");
+    const doctor = ctx(doctorUserId, [...doctorPermissions, "patients.view"], ["DOCTOR"]);
+    const created = await journey.createOrthodonticCase(doctor, contextAppointment.id, { diagnosisSummary: "Synthetic active case" });
+    const persistedCase = await db("orthodontic_cases").where({ id: created.id }).first();
+    const assigned = await db("doctor_profiles").where({ id: doctorId }).first("employee_id");
+    await db("employee_branches").insert({ clinic_id: clinicId, branch_id: restricted.id, employee_id: assigned.employee_id });
+    const staleContext = { ...doctor, branches: [...doctor.branches, { id: restricted.id, name: "Synthetic restricted branch" }] };
+    const [blockedVisit] = await db("visits").insert({
+      clinic_id: clinicId, appointment_id: blockedAppointment.id, branch_id: restricted.id, patient_id: patient.id, doctor_id: doctorId,
+      status: "DRAFT", started_at: blockedAppointment.planned_start_at,
+      reviewed_case_id: created.id, reviewed_case_version: created.version, case_context_reviewed_at: now,
+      case_context_reviewed_by: doctorUserId, case_context_visit_version: 1,
+    }).returning("*");
+    const discontinue = () => journey.transitionOrthodonticCase(staleContext, contextAppointment.id, {
+      expectedCaseVersion: created.version, clinicalProgressStatus: "DISCONTINUED", reason: "Synthetic requested terminal decision",
+    });
+    await expect(discontinue()).rejects.toMatchObject({ code: "ORTHODONTIC_CASE_OPEN_VISIT", statusCode: 409, details: undefined });
+    await db("user_branches").insert({ clinic_id: clinicId, branch_id: restricted.id, user_id: doctorUserId });
+    await expect(discontinue()).rejects.toMatchObject({ code: "ORTHODONTIC_CASE_OPEN_VISIT", statusCode: 409, details: { blockingAppointmentId: blockedAppointment.id } });
+    expect(await db("visits").where({ id: blockedVisit.id }).first()).toEqual(blockedVisit);
+    expect(await db("orthodontic_cases").where({ id: created.id }).first()).toEqual(persistedCase);
+  });
+
+  it("denies creation replay through another assigned branch after origin access is revoked", async () => {
+    const patient = (await patientService.create(ctx(ownerId, ownerPermissions, ["OWNER"]), { fullName: "Synthetic orthodontic creation replay", phone: "01077481954" })).patient;
+    const [alternate] = await db("branches").insert({ clinic_id: clinicId, name: "Synthetic replay branch", code: "A2_REPLAY", is_active: true }).returning("id");
+    const assigned = await db("doctor_profiles").where({ id: doctorId }).first("employee_id");
+    await db("user_branches").insert({ clinic_id: clinicId, user_id: doctorUserId, branch_id: alternate.id });
+    await db("employee_branches").insert({ clinic_id: clinicId, employee_id: assigned.employee_id, branch_id: alternate.id });
+    const appointmentRow = (targetBranchId: string, date: string, state: string) => ({
+      clinic_id: clinicId, branch_id: targetBranchId, patient_id: patient.id, doctor_id: doctorId,
+      planned_start_at: `${date}T14:00:00Z`, planned_end_at: `${date}T14:15:00Z`, planned_duration_minutes: 15,
+      purpose: "DENTAL_EXAM", source: "RECEPTION", journey_state: state, idempotency_key: randomUUID(), created_by: ownerId,
+    });
+    const [origin, other] = await db("appointments").insert([
+      appointmentRow(branchId, "2033-09-19", "WITH_DOCTOR"),
+      appointmentRow(alternate.id, "2033-09-20", "COMPLETED"),
+    ]).returning("*");
+    const [visit] = await db("visits").insert({ clinic_id: clinicId, appointment_id: origin.id, branch_id: branchId, patient_id: patient.id, doctor_id: doctorId, status: "DRAFT", started_at: origin.planned_start_at }).returning("id");
+    const doctor = ctx(doctorUserId, doctorPermissions, ["DOCTOR"]);
+    const replay = (appointmentId: string, actor = doctor) => journey.createOrthodonticCase(actor, appointmentId, { diagnosisSummary: "Synthetic repeated creation" });
+    const created = await journey.createOrthodonticCase(doctor, origin.id, { diagnosisSummary: "Synthetic original creation" });
+    const snapshot = () => Promise.all([
+      db("orthodontic_cases").where({ clinic_id: clinicId, patient_id: patient.id }).orderBy("id"),
+      db("audit_logs").where({ clinic_id: clinicId, entity_id: created.id }).orderBy("id"),
+    ]);
+    const before = await snapshot();
+    expect(before[0]).toMatchObject([{ id: created.id, source_visit_id: visit.id }]);
+    expect(before[1]).toMatchObject([{ action: "ORTHODONTIC_CASE_CREATED" }]);
+
+    const originGrant = db("user_branches").where({ user_id: doctorUserId, branch_id: branchId });
+    const assignment = await originGrant.clone().first();
+    await originGrant.delete();
+    try {
+      const alternateOnly = { ...doctor, branches: [{ id: alternate.id, name: "Synthetic replay branch" }] };
+      await expect(replay(other.id, alternateOnly)).rejects.toMatchObject({ code: "ORTHODONTIC_CASE_NOT_FOUND", statusCode: 404, details: undefined });
+      expect(await snapshot()).toEqual(before);
+    } finally { await db("user_branches").insert(assignment); }
+
+    const authorizedReplay = await replay(origin.id);
+    expect(authorizedReplay).toEqual(created);
+    expect(created).not.toHaveProperty("source_visit_id");
+    expect(authorizedReplay).not.toHaveProperty("source_visit_id");
+    expect(await snapshot()).toEqual(before);
+  });
+
+  it.each(["finish-first", "terminal-first"])("serializes a legacy Visit finish and terminal decision: %s", async (order) => {
+    const doctorId = randomUUID(), doctorUserId = randomUUID(), employeeId = randomUUID();
+    await db("users").insert({ id: doctorUserId, clinic_id: clinicId, username: `legacy.race.${doctorUserId}`, email: `legacy.${doctorUserId}@example.invalid`, display_name: "Synthetic isolated legacy Doctor", password_hash: "test-only", status: "ACTIVE" });
+    await db("employees").insert({ id: employeeId, clinic_id: clinicId, user_id: doctorUserId, full_name: "Synthetic isolated legacy Doctor", employment_status: "ACTIVE" });
+    await db("employee_branches").insert({ clinic_id: clinicId, employee_id: employeeId, branch_id: branchId });
+    await db("user_branches").insert({ clinic_id: clinicId, user_id: doctorUserId, branch_id: branchId });
+    await db("user_roles").insert({ clinic_id: clinicId, user_id: doctorUserId, role_id: (await db("roles").where({ clinic_id: clinicId, code: "DOCTOR" }).first()).id });
+    await db("doctor_profiles").insert({ id: doctorId, clinic_id: clinicId, employee_id: employeeId, specialty: "SYNTHETIC_TEST_ONLY", status: "ACTIVE" });
+    const doctor = ctx(doctorUserId, [...doctorPermissions, "patients.view"], ["DOCTOR"]);
+    const patient = (await patientService.create(ctx(ownerId, ownerPermissions, ["OWNER"]), { fullName: `Synthetic legacy finish race ${order}`, phone: order === "finish-first" ? "01077200883" : "01077200884" })).patient;
+    const day = order === "finish-first" ? "11" : "12";
+    const [appointment] = await db("appointments").insert({ clinic_id: clinicId, branch_id: branchId, doctor_id: doctorId, patient_id: patient.id, purpose: "DENTAL_EXAM", source: "RECEPTION", planned_start_at: `2029-01-${day}T12:00Z`, planned_end_at: `2029-01-${day}T12:30Z`, planned_duration_minutes: 30, journey_state: "WAITING", created_by: ownerId, idempotency_key: randomUUID() }).returning("*");
+    await db("patient_medical_safety").insert({ clinic_id: clinicId, patient_id: patient.id, updated_by: doctorUserId, reviewed_by: doctorUserId, reviewed_at: now });
+    const visit: any = await journey.startVisit(doctor, appointment.id, { expectedVersion: appointment.version, healthHistoryChanged: false, medicalHistoryVersion: 1 });
+    const draft: any = await journey.saveVisit(doctor, visit.id, { expectedVersion: visit.version, diagnosis: "Synthetic concurrent legacy assessment", outcome: "CONSULTATION_NO_PROCEDURE", needsFollowUp: false, serviceLines: [] });
+    const caseRow: any = await journey.createOrthodonticCase(doctor, appointment.id, { diagnosisSummary: "Synthetic legacy race case" });
+    // Historical fixture representation; true86->87 provenance is covered by the separate API/browser runner.
+    await db("orthodontic_cases").where({ id: caseRow.id }).update({ source_visit_id: null });
+    const version = (await db("appointments").where({ id: appointment.id }).first()).version;
+    const finish = () => journey.completeVisit(doctor, visit.id, { expectedVisitVersion: draft.version, expectedAppointmentVersion: version });
+    const close = () => journey.transitionOrthodonticCase(doctor, appointment.id, { expectedCaseVersion: caseRow.version, clinicalProgressStatus: "DISCONTINUED", reason: "Synthetic reviewed terminal decision" });
+    const gate = await db.transaction();
+    await gate("doctor_profiles").where({ id: doctorId }).forUpdate().first();
+    const settle = (promise: Promise<unknown>) => promise.then(value => ({ status: "fulfilled", value }), reason => ({ status: "rejected", reason }));
+    let first: ReturnType<typeof settle> | undefined, second: ReturnType<typeof settle> | undefined;
+    try {
+      first = settle(order === "finish-first" ? finish() : close());
+      await expect.poll(async () => Number((await db.raw("SELECT count(*) AS n FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE '%live_doctor_mutation_authorization%' AND pid<>pg_backend_pid()")).rows[0].n)).toBeGreaterThanOrEqual(1);
+      second = settle(order === "finish-first" ? close() : finish());
+      await expect.poll(async () => Number((await db.raw("SELECT count(*) AS n FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE '%live_doctor_mutation_authorization%' AND pid<>pg_backend_pid()")).rows[0].n)).toBeGreaterThanOrEqual(2);
+    } finally { await gate.rollback(); }
+    const outcomes = await Promise.all([first!, second!]);
+    expect(outcomes[order === "finish-first" ? 0 : 1]).toMatchObject({ status: "fulfilled", value: { status: "COMPLETED" } });
+    if (order === "terminal-first") {
+      expect(outcomes[0]).toMatchObject({ status: "rejected", reason: { code: "ORTHODONTIC_CASE_LEGACY_VISIT_UNRESOLVED", statusCode: 409 } });
+      await expect(close()).resolves.toMatchObject({ status: "CANCELLED" });
+    } else expect(outcomes[1]).toMatchObject({ status: "fulfilled", value: { status: "CANCELLED" } });
+    expect(await db("visits").where({ id: visit.id }).first()).toMatchObject({ status: "COMPLETED", diagnosis: "Synthetic concurrent legacy assessment" });
+    expect(await db("orthodontic_cases").where({ id: caseRow.id }).first()).toMatchObject({ status: "CANCELLED", source_visit_id: null, version: caseRow.version + 1 });
+    expect(await db("audit_logs").where({ entity_id: caseRow.id, action: "ORTHODONTIC_CASE_PROGRESS_CHANGED" })).toHaveLength(1);
+    for (const table of ["charges", "payments", "clinical_executions", "orthodontic_agreement_obligations"]) expect(await db(table).where({ patient_id: patient.id }), table).toHaveLength(0);
+  });
+
+  let legacyFixtureIndex = 0;
+  it.each([
+    ["legacy pre-existing dental appointment", "DENTAL_EXAM", "2026-10-01", false, false, true],
+    ["legacy pre-existing orthodontic examination", "ORTHODONTIC_EXAM", "2026-10-01", false, false, true],
+    ["legacy later-created unrelated dental appointment", "DENTAL_EXAM", "2026-10-03", false, false, false],
+    ["legacy unrelated general follow-up", "GENERAL_FOLLOW_UP", "2026-10-01", false, false, false],
+    ["legacy explicit plan source despite later appointment", "DENTAL_EXAM", "2026-10-03", true, false, true],
+    ["new explicit source preserves its guard", "DENTAL_EXAM", "2026-10-03", false, true, true],
+    ["legacy unrelated Doctor examination", "DENTAL_EXAM", "2026-10-01", false, false, false],
+    ["legacy unrelated branch examination", "DENTAL_EXAM", "2026-10-01", false, false, false],
+    ["legacy closed examination", "DENTAL_EXAM", "2026-10-01", false, false, false],
+    ["precision older by744us", "DENTAL_EXAM", "2026-11-18T10:05:57.183210Z", false, false, true, "2026-11-18T10:05:57.183954Z", 744],
+    ["precision older by500us", "DENTAL_EXAM", "2026-11-18T10:05:57.183454Z", false, false, true, "2026-11-18T10:05:57.183954Z", 500],
+    ["precision exactly equal", "DENTAL_EXAM", "2026-11-18T10:05:57.183954Z", false, false, true, "2026-11-18T10:05:57.183954Z", 0],
+    ["precision newer by500us", "DENTAL_EXAM", "2026-11-18T10:05:57.183954Z", false, false, false, "2026-11-18T10:05:57.183454Z", -500],
+    ["precision clearly newer", "DENTAL_EXAM", "2026-11-18T10:05:57.184954Z", false, false, false, "2026-11-18T10:05:57.183954Z", -1000],
+    ["precision clearly older", "DENTAL_EXAM", "2026-11-18T10:05:57.182954Z", false, false, true, "2026-11-18T10:05:57.183954Z", 1000],
+  ] as const)("resolves %s without fabricating historical provenance", async (label, purpose, appointmentDate, planSource, explicitSource, blocked, caseDate: string = "2026-10-02", expectedMicroseconds?: number) => {
+    const fixtureDay = ++legacyFixtureIndex;
+    const doctor = ctx(doctorUserId, [...doctorPermissions, "patients.view"], ["DOCTOR"]);
+    const [patient] = await db("patients").insert({ clinic_id: clinicId, full_name: `Synthetic ${label}`, phone: "01077123456", normalized_phone: "201077123456", created_by: ownerId, status: "ACTIVE" }).returning("*");
+    const visitDoctorId = label.includes("unrelated Doctor") ? (await db("doctor_profiles").where({ clinic_id: clinicId }).whereNot("id", doctorId).first()).id : doctorId;
+    const visitBranchId = label.includes("unrelated branch") ? (await db("branches").insert({ clinic_id: clinicId, code: `LEGACY_${randomUUID().slice(0, 8)}`, name: "Synthetic unrelated branch", is_active: true }).returning("id"))[0].id : branchId;
+    const [appointment] = await db("appointments").insert({ clinic_id: clinicId, branch_id: visitBranchId, doctor_id: visitDoctorId, patient_id: patient.id, purpose, source: "RECEPTION", planned_start_at: new Date(Date.UTC(2028, 1, fixtureDay, 12)), planned_end_at: new Date(Date.UTC(2028, 1, fixtureDay, 12, 30)), planned_duration_minutes: 30, journey_state: "COMPLETED", created_by: ownerId, idempotency_key: randomUUID(), created_at: appointmentDate }).returning("*");
+    // The historical appointment is non-current; the unrelated authorized context below is used for the transition.
+    const [contextAppointment] = await db("appointments").insert({ clinic_id: clinicId, branch_id: branchId, doctor_id: doctorId, patient_id: patient.id, purpose: "DENTAL_EXAM", source: "RECEPTION", planned_start_at: new Date(Date.UTC(2028, 1, fixtureDay + 15, 12)), planned_end_at: new Date(Date.UTC(2028, 1, fixtureDay + 15, 12, 30)), planned_duration_minutes: 30, journey_state: "COMPLETED", created_by: ownerId, idempotency_key: randomUUID() }).returning("*");
+    const [visit] = await db("visits").insert({ clinic_id: clinicId, branch_id: visitBranchId, doctor_id: visitDoctorId, patient_id: patient.id, appointment_id: appointment.id, status: label.includes("closed") ? "COMPLETED" : "DRAFT", ended_at: label.includes("closed") ? new Date(Date.UTC(2028, 1, fixtureDay, 12, 30)) : null, started_at: new Date(Date.UTC(2028, 1, fixtureDay, 12)), created_at: "2026-10-04", diagnosis: "Synthetic retained diagnosis" }).returning("*");
+    let planId: string | null = null;
+    if (planSource) planId = (await db("treatment_plans").insert({ clinic_id: clinicId, patient_id: patient.id, doctor_id: doctorId, source_visit_id: visit.id, created_by: doctorUserId }).returning("id"))[0].id;
+    const [caseRow] = await db("orthodontic_cases").insert({ clinic_id: clinicId, patient_id: patient.id, origin_branch_id: branchId, responsible_doctor_id: doctorId, treatment_plan_id: planId, source_visit_id: explicitSource ? visit.id : null, diagnosis_summary: "Synthetic legacy diagnosis", clinical_progress_status: "ACTIVE_TREATMENT", status: "ACTIVE", created_by: doctorUserId, created_at: caseDate }).returning("*");
+    const before = () => Promise.all([
+      db("orthodontic_cases").where({ id: caseRow.id }).first(), db("visits").where({ id: visit.id }).first(), db("appointments").where({ id: appointment.id }).first(),
+      db("audit_logs").where({ entity_id: caseRow.id }), db("charges").where({ patient_id: patient.id }), db("payments").where({ patient_id: patient.id }), db("clinical_executions").where({ patient_id: patient.id }),
+    ]);
+    // Exact PostgreSQL fixture values never round-trip through JS Date on insertion.
+    // A JS-bound comparison loses the older/equal submillisecond candidates.
+    if (expectedMicroseconds !== undefined) {
+      const precision = (await db.raw(`SELECT a.created_at::text AS appointment_time, c.created_at::text AS case_time,
+        extract(epoch FROM (c.created_at - a.created_at)) * 1000000 AS microseconds,
+        a.created_at <= c.created_at AS eligible
+        FROM appointments a JOIN orthodontic_cases c ON c.clinic_id=a.clinic_id AND c.patient_id=a.patient_id
+        WHERE a.id=? AND c.id=?`, [appointment.id, caseRow.id])).rows[0];
+      expect(Number(precision.microseconds)).toBe(expectedMicroseconds);
+      expect(precision.eligible).toBe(blocked);
+      console.log(JSON.stringify({ boundary: label, ...precision }));
+    }
+    const immutable = await before();
+    const transition = (progress: string) => journey.transitionOrthodonticCase(doctor, contextAppointment.id, { expectedCaseVersion: caseRow.version, clinicalProgressStatus: progress, reason: "Synthetic terminal decision" });
+    if (blocked) {
+      for (const progress of ["COMPLETED", "DISCONTINUED"]) {
+        await expect(transition(progress)).rejects.toMatchObject({ statusCode: 409, code: planSource || explicitSource ? "ORTHODONTIC_CASE_OPEN_VISIT" : "ORTHODONTIC_CASE_LEGACY_VISIT_UNRESOLVED" });
+        expect(await before()).toEqual(immutable);
+      }
+    } else {
+      await expect(transition("COMPLETED")).resolves.toMatchObject({ status: "COMPLETED" });
+    }
+    expect((await db("orthodontic_cases").where({ id: caseRow.id }).first()).source_visit_id).toBe(explicitSource ? visit.id : null);
+  });
+
 });

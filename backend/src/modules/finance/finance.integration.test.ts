@@ -221,6 +221,182 @@ describe.skipIf(!enabled)("Finance V1 PostgreSQL integration", () => {
     expect(daily).toMatchObject({ openingCash: "1000.00", paymentMethods: { CASH: "900.00" }, cashRefunds: "300.00", cashPaymentReversals: "0.00", expectedPhysicalCash: "1600.00" });
   });
 
+  describe("open payment reversal requests", () => {
+    async function createReversalBranch() {
+      const id = randomUUID();
+      const name = "Synthetic Reversal Branch";
+      await db("branches").insert({ id, clinic_id: clinicId, name, code: `REV_${id.slice(0, 8)}`, is_active: true });
+      return { id, name };
+    }
+
+    async function createReversalFixture(chargeAmounts = ["125.00"]) {
+      const branch = await createReversalBranch();
+      const owner = context({ branches: [branch] });
+      const fixture = await createChargedPatient(chargeAmounts, branch.id);
+      const payment = await service.postPayment(owner, {
+        patientId: fixture.patientId,
+        branchId: branch.id,
+        amount: "125.00",
+        method: "CARD",
+        idempotencyKey: `b2-payment-${fixture.patientId}`,
+      });
+      const receptionist = context({
+        user: { id: receptionId, username: "reception", email: "reception@example.invalid", name: "Reception Fixture", initials: "R", status: "ACTIVE" },
+        branches: [branch],
+        roles: ["RECEPTION"],
+        permissions: ["finance_requests.create", "finance_requests.view"],
+      });
+      return {
+        owner,
+        payment,
+        receptionist,
+        command: {
+          type: "PAYMENT_REVERSAL",
+          patientId: fixture.patientId,
+          branchId: branch.id,
+          paymentId: payment.id,
+          reason: "Synthetic payment entry correction",
+          idempotencyKey: `b2-request-${fixture.patientId}`,
+        },
+      };
+    }
+
+    async function paymentState(paymentId: string) {
+      const source = { clinic_id: clinicId, payment_id: paymentId };
+      return {
+        payment: await db("payments").where({ clinic_id: clinicId, id: paymentId }).first(),
+        allocations: await db("payment_allocations").where(source).orderBy("id"),
+        reversals: await db("payment_reversals").where(source),
+        audit: await db("audit_logs").where({ clinic_id: clinicId, entity_type: "PAYMENT", entity_id: paymentId }).orderBy("id"),
+      };
+    }
+
+    it("commits one request, command and creation audit for concurrent distinct keys", async () => {
+      const { payment, receptionist, command } = await createReversalFixture();
+      const before = await paymentState(payment.id);
+      expect(before.allocations).toHaveLength(1);
+      const commands = [command, { ...command, idempotencyKey: `${command.idempotencyKey}-second` }];
+      const attempts = await Promise.allSettled(commands.map((input) => new FinanceService(new KnexFinanceRepository(db), () => now).createFinanceRequest(receptionist, input)));
+
+      expect(attempts.map((result) => result.status).sort()).toEqual(["fulfilled", "rejected"]);
+      const accepted = attempts.find((result) => result.status === "fulfilled")!;
+      const refused = attempts.find((result) => result.status === "rejected")!;
+      expect(refused.reason).toMatchObject({ statusCode: 409, code: "PAYMENT_REVERSAL_REQUEST_ALREADY_OPEN", details: undefined });
+      const winningInput = commands[attempts.indexOf(accepted)];
+      const result = await service.createFinanceRequest(receptionist, winningInput);
+      expect(result).toMatchObject({ id: accepted.value.id, status: "PENDING" });
+      expect(await db("finance_approval_requests").where({ clinic_id: clinicId, source_payment_id: payment.id }).select("id", "status"))
+        .toEqual([{ id: result.id, status: "PENDING" }]);
+      expect(await db("finance_idempotency_commands").where({ clinic_id: clinicId, operation_type: "FINANCE_REQUEST" }).whereIn("idempotency_key", commands.map((input) => input.idempotencyKey)).pluck("idempotency_key"))
+        .toEqual([winningInput.idempotencyKey]);
+      expect(await db("audit_logs").where({ clinic_id: clinicId, entity_type: "FINANCE_REQUEST", action: "FINANCE_REQUEST_CREATED" })
+        .whereRaw("metadata ->> 'patientId' = ?", [command.patientId]).pluck("entity_id")).toEqual([result.id]);
+      expect(await paymentState(payment.id)).toEqual(before);
+    });
+
+    it("rejects a distinct key while approved without exposing the existing request", async () => {
+      const { owner, payment, receptionist, command } = await createReversalFixture(["125.00", "25.00"]);
+      const before = await paymentState(payment.id);
+      const pending = await service.createFinanceRequest(receptionist, command);
+      const approved = await service.approveFinanceRequest(owner, pending.id, { reviewerNote: "Synthetic approval" });
+      const duplicate = { ...command, idempotencyKey: `${command.idempotencyKey}-different` };
+      const otherPatient = await createChargedPatient(["25.00"], command.branchId);
+      const otherBranch = await createReversalBranch();
+      const bothBranches = { ...receptionist, branches: [...receptionist.branches, otherBranch] };
+
+      await expect(service.createFinanceRequest(receptionist, duplicate)).rejects.toMatchObject({
+        statusCode: 409, code: "PAYMENT_REVERSAL_REQUEST_ALREADY_OPEN", message: "Financial operation conflicts with current state", details: undefined,
+      });
+      await expect(service.createFinanceRequest(receptionist, command)).resolves.toMatchObject({ id: pending.id, status: "APPROVED" });
+      await expect(service.createFinanceRequest(receptionist, { ...duplicate, patientId: otherPatient.patientId })).rejects.toMatchObject({
+        statusCode: 404, code: "PAYMENT_NOT_FOUND", details: undefined,
+      });
+      await expect(service.createFinanceRequest(receptionist, { ...duplicate, branchId: otherBranch.id })).rejects.toMatchObject({
+        statusCode: 403, code: "AUTH_FORBIDDEN", details: undefined,
+      });
+      await expect(service.createFinanceRequest(bothBranches, { ...duplicate, branchId: otherBranch.id })).rejects.toMatchObject({
+        statusCode: 404, code: "PAYMENT_NOT_FOUND", details: undefined,
+      });
+      expect(await db("finance_approval_requests").where({ clinic_id: clinicId, source_payment_id: payment.id })).toEqual([approved]);
+      expect(await db("finance_idempotency_commands").where({ clinic_id: clinicId, operation_type: "FINANCE_REQUEST", idempotency_key: duplicate.idempotencyKey }).first()).toBeUndefined();
+      expect(await paymentState(payment.id)).toEqual(before);
+
+      const otherPayment = await service.postPayment(owner, {
+        patientId: command.patientId,
+        branchId: command.branchId,
+        amount: "25.00",
+        method: "CARD",
+        idempotencyKey: `b2-other-payment-${command.patientId}`,
+      });
+      await expect(service.createFinanceRequest(receptionist, { ...duplicate, paymentId: otherPayment.id }))
+        .resolves.toMatchObject({ status: "PENDING", source_payment_id: otherPayment.id });
+    });
+
+    it("allows a rejected request to be retried and preserves exactly one executed reversal", async () => {
+      const { owner, payment, receptionist, command } = await createReversalFixture();
+      const before = await paymentState(payment.id);
+      const pending = await service.createFinanceRequest(receptionist, command);
+      const receptionistWithReviewPermissions = { ...receptionist, permissions: [...receptionist.permissions, "finance_requests.review", "finance_requests.execute"] };
+      const blockedKey = { ...command, idempotencyKey: `${command.idempotencyKey}-retry` };
+      await expect(service.approveFinanceRequest(receptionistWithReviewPermissions, pending.id, {})).rejects.toMatchObject({ statusCode: 403, code: "AUTH_FORBIDDEN" });
+      await expect(service.createFinanceRequest(receptionist, blockedKey)).rejects.toMatchObject({ statusCode: 409, code: "PAYMENT_REVERSAL_REQUEST_ALREADY_OPEN" });
+      const rejected = await service.rejectFinanceRequest(owner, pending.id, { reason: "Synthetic rejection" });
+      expect(rejected?.status).toBe("REJECTED");
+      await expect(service.createFinanceRequest(receptionist, command)).resolves.toMatchObject({ id: pending.id, status: "REJECTED" });
+
+      const retry = await service.createFinanceRequest(receptionist, blockedKey);
+      expect(retry).toMatchObject({ status: "PENDING", requested_by: receptionId });
+      expect(retry.id).not.toBe(pending.id);
+      const approved = await service.approveFinanceRequest(owner, retry.id, {});
+      const version = approved!.request_version;
+      await expect(service.executeFinanceRequest(receptionistWithReviewPermissions, retry.id, { version })).rejects.toMatchObject({ statusCode: 403, code: "AUTH_FORBIDDEN" });
+      expect(await paymentState(payment.id)).toEqual(before);
+
+      // This fixture represents an approved duplicate saved before the creation guard.
+      const [legacy] = await db("finance_approval_requests").insert({
+        clinic_id: clinicId,
+        branch_id: command.branchId,
+        patient_id: command.patientId,
+        source_payment_id: payment.id,
+        requested_by: receptionId,
+        request_type: "PAYMENT_REVERSAL",
+        payment_method: "CARD",
+        amount: "125.00",
+        note: "Synthetic historical duplicate",
+        requested_business_date: "2026-10-13",
+        idempotency_key: `${command.idempotencyKey}-historical`,
+        status: "APPROVED",
+        approved_by: ownerId,
+        approved_at: now,
+        approved_version: 1,
+      }).returning("*");
+      const [executed, replay] = await Promise.all([
+        service.executeFinanceRequest(owner, retry.id, { version }),
+        service.executeFinanceRequest(owner, retry.id, { version }),
+      ]);
+      expect(executed).toMatchObject({ status: "EXECUTED", resulting_entity_type: "PAYMENT_REVERSAL" });
+      expect(replay).toEqual(executed);
+      await expect(service.createFinanceRequest(receptionist, blockedKey)).resolves.toMatchObject({ id: retry.id, status: "EXECUTED" });
+      await expect(service.createFinanceRequest(receptionist, { ...command, idempotencyKey: `${command.idempotencyKey}-after-execution` }))
+        .rejects.toMatchObject({ statusCode: 404, code: "PAYMENT_NOT_FOUND", details: undefined });
+      await expect(service.executeFinanceRequest(owner, legacy.id, { version: 1 })).rejects.toMatchObject({ statusCode: 409, code: "FINANCE_REQUEST_STALE" });
+      expect(await db("finance_approval_requests").where({ clinic_id: clinicId, id: legacy.id }).first()).toEqual(legacy);
+      expect(await db("finance_approval_requests").where({ clinic_id: clinicId, id: rejected!.id }).first()).toEqual(rejected);
+      expect(await db("finance_idempotency_commands").where({ clinic_id: clinicId, idempotency_key: `finance-request:${legacy.id}:v1` }).first()).toBeUndefined();
+
+      const after = await paymentState(payment.id);
+      expect(after.payment).toEqual({ ...before.payment, status: "REVERSED" });
+      expect(after.allocations).toEqual(before.allocations);
+      expect(after.reversals).toEqual([expect.objectContaining({ id: executed!.resulting_entity_id, payment_id: payment.id, reversed_by: ownerId })]);
+      expect(after.audit).toEqual(expect.arrayContaining(before.audit));
+      expect(after.audit.filter((row) => row.action === "PAYMENT_REVERSED")).toHaveLength(1);
+      expect(await db("audit_logs").where({ clinic_id: clinicId, action: "FINANCE_REQUEST_EXECUTED", entity_type: "FINANCE_REQUEST" }).whereIn("entity_id", [retry.id, legacy.id]).pluck("entity_id"))
+        .toEqual([retry.id]);
+      expect((await service.patientAccount(owner, command.patientId)).summary)
+        .toMatchObject({ charges: "125.00", payments: "0.00", remaining: "125.00" });
+    });
+  });
+
   it("posts an old-payment refund on the current open financial date without rewriting the closed day", async () => {
     const historicalBranchId = randomUUID();
     await db("branches").insert({ id: historicalBranchId, clinic_id: clinicId, name: "UAT2 Historical Finance", code: `UAT2_HIST_${randomUUID().slice(0, 8)}`, is_active: true });

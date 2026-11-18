@@ -23,6 +23,8 @@ export interface ScheduleRepository {
   findClinicTimezone(clinicId: string): Promise<string | null>;
   findEffectiveBookingWindow(clinicId: string, localDate: string): Promise<BookingWindow | null>;
   findEffectiveSchedule(clinicId: string, doctorId: string, localDate: string): Promise<ScheduleVersion | null>;
+  listScheduleVersions(clinicId: string, doctorId: string): Promise<ScheduleVersion[]>;
+  listScheduleExceptions(clinicId: string, doctorId: string): Promise<ScheduleException[]>;
   findLatestRevision(clinicId: string, doctorId: string): Promise<number>;
   findScheduleVersion(clinicId: string, doctorId: string, versionId: string): Promise<ScheduleVersion | null>;
   findNextEffectiveDate(clinicId: string, doctorId: string, afterDate: string): Promise<string | null>;

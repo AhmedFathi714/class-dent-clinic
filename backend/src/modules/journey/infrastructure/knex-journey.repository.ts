@@ -272,23 +272,7 @@ export class KnexJourneyRepository {
     userId: string,
     permissionGroups: string[][],
   ) {
-    const query = this.connection("visits as authorized_target")
-      .join("appointments as authorized_appointment", function joinAppointment() {
-        this.on("authorized_appointment.id", "=", "authorized_target.appointment_id")
-          .andOn("authorized_appointment.clinic_id", "=", "authorized_target.clinic_id")
-          .andOn("authorized_appointment.branch_id", "=", "authorized_target.branch_id")
-          .andOn("authorized_appointment.doctor_id", "=", "authorized_target.doctor_id");
-      })
-      .where({
-        "authorized_target.clinic_id": clinicId,
-        "authorized_target.id": visitId,
-      });
-    this.applyLiveDoctorMutationAuthorization(
-      query,
-      "authorized_target",
-      userId,
-      permissionGroups,
-    );
+    const query = this.authorizedDoctorVisitTarget(clinicId, visitId, userId, permissionGroups);
     query.comment("live_doctor_mutation_authorization");
     const target = await query
       .select("authorized_target.*")
@@ -433,12 +417,18 @@ export class KnexJourneyRepository {
       .orderBy("patients.full_name").orderBy("cases.id").limit(100);
     return query;
   }
-  async createOrthodonticCase(input: Row) {
+  async createOrthodonticCase({ sourceAppointmentId, ...input }: Row & { sourceAppointmentId: string }) {
     await this.connection("patients").where({ clinic_id: input.clinic_id, id: input.patient_id }).forUpdate().first();
     const existing = await this.connection("orthodontic_cases").where({ clinic_id: input.clinic_id, patient_id: input.patient_id, status: "ACTIVE" }).first();
     if (existing) return existing;
+    const sourceVisit = await this.connection("visits")
+      .where({
+        clinic_id: input.clinic_id, patient_id: input.patient_id, appointment_id: sourceAppointmentId,
+        branch_id: input.origin_branch_id, doctor_id: input.responsible_doctor_id, status: "DRAFT",
+      })
+      .first("id");
     const plan = await this.connection("treatment_plans").where({ clinic_id: input.clinic_id, patient_id: input.patient_id }).whereIn("status", ["PROPOSED", "IN_PROGRESS"]).forUpdate().first();
-    const [row] = await this.connection("orthodontic_cases").insert({ ...input, treatment_plan_id: plan?.id ?? null }).returning("*");
+    const [row] = await this.connection("orthodontic_cases").insert({ ...input, source_visit_id: sourceVisit?.id ?? null, treatment_plan_id: plan?.id ?? null }).returning("*");
     await this.audit(input.clinic_id, input.created_by, "ORTHODONTIC_CASE_CREATED", "ORTHODONTIC_CASE", row.id, { patientId: input.patient_id, responsibleDoctorId: input.responsible_doctor_id, treatmentPlanId: plan?.id ?? null });
     return row;
   }
@@ -767,8 +757,16 @@ export class KnexJourneyRepository {
       : null;
   }
   async appointment(clinicId: string, id: string) { const row = await this.appointmentBase().where({ "appointments.clinic_id": clinicId, "appointments.id": id }).first(); return row ? this.mapAppointment(row) : null; }
-  async listAppointments(clinicId: string, start: Date, end: Date, filters: { doctorId?: string; patientId?: string; journeyStates?: string[] }) {
-    const query = this.appointmentBase().where("appointments.clinic_id", clinicId).andWhere("planned_start_at", ">=", start).andWhere("planned_start_at", "<", end);
+  async listAppointments(clinicId: string, start: Date, end: Date, filters: { doctorId?: string; patientId?: string; journeyStates?: string[]; openDoctorVisits?: boolean }) {
+    const query = this.appointmentBase().where("appointments.clinic_id", clinicId);
+    if (filters.openDoctorVisits) {
+      query.whereNull("appointments.outcome").whereExists(function () {
+        this.select(1).from("visits as open_visit")
+          .whereRaw("?? = ??", ["open_visit.appointment_id", "appointments.id"])
+          .whereRaw("?? = ??", ["open_visit.clinic_id", "appointments.clinic_id"])
+          .where("open_visit.status", "DRAFT");
+      });
+    } else query.andWhere("planned_start_at", ">=", start).andWhere("planned_start_at", "<", end);
     if (filters.doctorId) query.andWhere("appointments.doctor_id", filters.doctorId);
     if (filters.patientId) query.andWhere("appointments.patient_id", filters.patientId);
     if (filters.journeyStates) query.whereNull("appointments.outcome").whereIn("appointments.journey_state", filters.journeyStates);
@@ -1459,6 +1457,85 @@ export class KnexJourneyRepository {
   async followUpByLinkedAppointment(clinicId: string, appointmentId: string) { return this.connection("follow_up_tasks").where({ clinic_id: clinicId, linked_appointment_id: appointmentId }).first(); }
   async activeOrthodonticCase(clinicId: string, patientId: string) { return this.connection("orthodontic_cases").where({ clinic_id: clinicId, patient_id: patientId, status: "ACTIVE" }).first(); }
   async lockActiveOrthodonticCase(clinicId: string, patientId: string) { return this.connection("orthodontic_cases").where({ clinic_id: clinicId, patient_id: patientId, status: "ACTIVE" }).forUpdate().first(); }
+
+  async lockOrthodonticCaseForVisit(clinicId: string, patientId: string) {
+    return this.connection("orthodontic_cases")
+      .where({ clinic_id: clinicId, patient_id: patientId })
+      .orderByRaw("CASE WHEN status = 'ACTIVE' THEN 0 ELSE 1 END")
+      .orderBy("created_at", "desc").orderBy("id", "desc").forUpdate().first();
+  }
+
+  async openVisitRequiringOrthodonticCase(clinicId: string, orthodonticCase: Row) {
+    // The caller holds the live responsible-Doctor lock also used by visit
+    // start/resume/finish, followed by the case lock. Do not acquire other
+    // appointment locks here in the opposite order.
+    const explicitlyLinked = await this.connection("visits as v")
+      .join("appointments as a", function () {
+        this.on("a.id", "v.appointment_id").andOn("a.clinic_id", "v.clinic_id");
+      })
+      .where({ "v.clinic_id": clinicId, "v.patient_id": orthodonticCase.patient_id, "v.status": "DRAFT" })
+      .andWhere(function () {
+        this.where("v.reviewed_case_id", orthodonticCase.id)
+          .orWhere("v.id", orthodonticCase.source_visit_id ?? null)
+          .orWhereExists(function () {
+            this.select(1).from("treatment_plans as p")
+              .where("p.id", orthodonticCase.treatment_plan_id ?? null)
+              .whereRaw("?? = ??", ["p.clinic_id", "v.clinic_id"])
+              .whereRaw("?? = ??", ["p.patient_id", "v.patient_id"])
+              .whereRaw("?? = ??", ["p.source_visit_id", "v.id"]);
+          })
+          .orWhereExists(function () {
+            this.select(1).from("orthodontic_follow_up_notes as n")
+              .whereRaw("?? = ??", ["n.visit_id", "v.id"]).whereRaw("?? = ??", ["n.clinic_id", "v.clinic_id"])
+              .where("n.case_id", orthodonticCase.id);
+          })
+          .orWhere(function () {
+            this.where("a.purpose", "ORTHODONTIC_FOLLOW_UP")
+              .where("a.doctor_id", orthodonticCase.responsible_doctor_id)
+              .where("a.branch_id", orthodonticCase.origin_branch_id);
+          });
+      })
+      .select("v.id").orderBy("v.started_at").orderBy("v.id").first();
+    if (explicitlyLinked || orthodonticCase.source_visit_id) return explicitlyLinked;
+
+    // Pre-87 cases did not persist the creation appointment/Visit. A matching
+    // old examination is only potentially related, never proven authorship.
+    // The creation endpoint requires an already committed, server-generated
+    // appointment ID. A later-created appointment therefore cannot have been
+    // its source. Do not compare Visit/app timestamps: start may race creation.
+    // A later Visit on a prebooked appointment remains ambiguous (fail closed).
+    const unresolved = await this.connection("visits as v")
+      .join("appointments as a", function () {
+        this.on("a.id", "v.appointment_id").andOn("a.clinic_id", "v.clinic_id")
+          .andOn("a.patient_id", "v.patient_id").andOn("a.doctor_id", "v.doctor_id")
+          .andOn("a.branch_id", "v.branch_id");
+      })
+      .where({ "v.clinic_id": clinicId, "v.patient_id": orthodonticCase.patient_id,
+        "v.doctor_id": orthodonticCase.responsible_doctor_id,
+        "v.branch_id": orthodonticCase.origin_branch_id, "v.status": "DRAFT" })
+      .whereIn("a.purpose", ["DENTAL_EXAM", "ORTHODONTIC_EXAM"])
+      .whereExists(function () {
+        // Compare stored timestamps in PostgreSQL: JS Date drops microseconds.
+        this.select(1).from("orthodontic_cases as legacy_case")
+          .where({ "legacy_case.id": orthodonticCase.id, "legacy_case.clinic_id": clinicId })
+          .whereRaw("?? <= ??", ["a.created_at", "legacy_case.created_at"]);
+      })
+      .select("v.id").orderBy("a.created_at").orderBy("v.id").first();
+    return unresolved ? { ...unresolved, legacyAmbiguous: true } : undefined;
+  }
+
+  async authorizedBlockingVisitAppointment(clinicId: string, visitId: string, userId: string, branchIds: string[]) {
+    // The case transition already owns the Doctor and case locks. Read the
+    // exact target's live grants without acquiring a second appointment lock.
+    const target = await this.authorizedDoctorVisitTarget(clinicId, visitId, userId, [
+      ["visits.view"], ["visits.complete"], ["patients.view"],
+    ])
+      .whereIn("authorized_target.branch_id", branchIds)
+      .where("authorized_target.status", "DRAFT")
+      .whereNull("authorized_appointment.outcome")
+      .first("authorized_target.appointment_id");
+    return target?.appointment_id as string | undefined;
+  }
   async activeTreatmentPlan(clinicId: string, patientId: string) { return this.connection("treatment_plans").where({ clinic_id: clinicId, patient_id: patientId }).whereIn("status", ["PROPOSED", "IN_PROGRESS"]).first(); }
   async lockActiveTreatmentPlan(clinicId: string, patientId: string) { return this.connection("treatment_plans").where({ clinic_id: clinicId, patient_id: patientId }).whereIn("status", ["PROPOSED", "IN_PROGRESS"]).forUpdate().first(); }
   async recordCaseContextReview(clinicId: string, visitId: string, expectedVersion: number, actor: string, reviewedAt: Date, orthodonticCase: Row, treatmentPlan: Row | null) {
@@ -1878,6 +1955,19 @@ export class KnexJourneyRepository {
         permissionAlias,
       ])
       .first();
+  }
+
+  private authorizedDoctorVisitTarget(clinicId: string, visitId: string, userId: string, permissionGroups: string[][]) {
+    const query = this.connection("visits as authorized_target")
+      .join("appointments as authorized_appointment", function joinAppointment() {
+        this.on("authorized_appointment.id", "=", "authorized_target.appointment_id")
+          .andOn("authorized_appointment.clinic_id", "=", "authorized_target.clinic_id")
+          .andOn("authorized_appointment.branch_id", "=", "authorized_target.branch_id")
+          .andOn("authorized_appointment.doctor_id", "=", "authorized_target.doctor_id");
+      })
+      .where({ "authorized_target.clinic_id": clinicId, "authorized_target.id": visitId });
+    this.applyLiveDoctorMutationAuthorization(query, "authorized_target", userId, permissionGroups);
+    return query;
   }
 
   private applyLiveDoctorMutationAuthorization(

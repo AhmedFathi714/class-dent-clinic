@@ -1,4 +1,5 @@
 import { expect, test, type Route } from '@playwright/test'
+import { setHistoricalBusinessClock } from './support/historicalBusinessClock'
 import fs from 'node:fs'
 import path from 'node:path'
 
@@ -9,6 +10,7 @@ const evidenceDirectory=path.resolve('../.uat-evidence/batch2',baselineCapture?'
 test.beforeAll(()=>fs.mkdirSync(evidenceDirectory,{recursive:true}))
 
 test('Doctor reviews medical safety, starts the assigned session, and opens Chairside', async ({ page }) => {
+  await setHistoricalBusinessClock(page,new Date('2026-10-12T10:00:00.000Z'))
   const patientId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
   const appointmentId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
   const visitId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc'
@@ -18,7 +20,12 @@ test('Doctor reviews medical safety, starts the assigned session, and opens Chai
 
   await page.route('**/api/auth/refresh', (route) => fulfill(route, session))
   await page.route('**/api/auth/{me,status}', (route) => fulfill(route, session))
-  await page.route('**/api/appointments?*', (route) => fulfill(route, { date: '2026-10-12', items: [appointment], counts: { [appointment.journeyState]: 1 }, doctors: [] }))
+  await page.route('**/api/appointments?*', (route) => {
+    const params=new URL(route.request().url()).searchParams
+    const openOnly=params.get('scope')==='doctor-open-visits'
+    const items=openOnly?(appointment.visitStartedAt?[appointment]:[]):params.get('date')==='2026-10-12'?[appointment]:[]
+    return fulfill(route,{date:'2026-10-12',items,counts:items.length?{[appointment.journeyState]:items.length}:{},doctors:[]})
+  })
   await page.route('**/api/operations/orthodontic-files?*', (route) => fulfill(route, { date: '2026-10-12', items: [] }))
   await page.route('**/api/operations/doctor-schedule?*', (route) => fulfill(route, { doctor: { id: 'doctor-1', fullName: 'د. بلال سيد', specialty: 'علاج جذور' }, date: '2026-10-12', effectiveRevision: 1, latestRevision: 1, effectiveFrom: '2026-10-01', intervals: [{ id: 'interval-1', branchId: 'branch-1', weekdayIso: 1, startMinute: 720, endMinute: 1320 }], exceptions: [] }))
   await page.route(`**/api/patients/${patientId}/medical-safety`, (route) => fulfill(route, { allergies: 'حساسية اختبارية', chronicConditions: null, currentMedications: null, importantMedicalNotes: null, questionnaire: { HAS_ALLERGIES: { answer: 'YES', details: 'حساسية اختبارية' } }, version: 1, updatedAt: '2026-10-11T10:00:00.000Z', lastReviewedAt: '2026-10-11T10:00:00.000Z', reviewedBy: 'د. اختبار', history: [] }))

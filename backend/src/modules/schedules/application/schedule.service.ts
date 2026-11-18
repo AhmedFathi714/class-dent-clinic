@@ -29,10 +29,20 @@ export class ScheduleService {
       this.repository.listActiveExceptions(context.clinic.id, doctorId, range.end, range.start),
     ]);
     const branchIds = this.visibleBranches(context, doctor);
+    const canManage = context.roles.includes("OWNER") && (context.permissions.includes("doctor_schedules.manage") || context.permissions.includes("doctor_schedule_exceptions.manage"));
+    const management = canManage ? await Promise.all([
+      this.repository.listScheduleVersions(context.clinic.id, doctorId),
+      this.repository.listScheduleExceptions(context.clinic.id, doctorId),
+    ]) : null;
+    const allBranchesVisible = doctor.workBranches.filter((branch) => branch.isActive).every((branch) => branchIds.has(branch.id));
     return {
       doctor: { id: doctor.id, fullName: doctor.fullName, specialty: doctor.specialty, status: doctor.doctorStatus },
       date, timezone,
       bookingWindow: window,
+      ...(management ? { management: {
+        versions: management[0].map((row) => ({ ...row, intervals: row.intervals.filter((interval) => branchIds.has(interval.branchId)), manageable: allBranchesVisible })),
+        exceptions: management[1].filter((row) => row.branchId === null ? allBranchesVisible : branchIds.has(row.branchId)),
+      } } : {}),
       effectiveRevision: version?.revision ?? 0,
       latestRevision,
       effectiveFrom: version?.effectiveFrom ?? null,
@@ -121,6 +131,7 @@ export class ScheduleService {
       this.activeDoctor(doctor); if (!timezone) throw this.exceptionInvalid("timezone");
       if (!existing) throw new AppError("Schedule exception was not found", 404, "SCHEDULE_EXCEPTION_NOT_FOUND");
       if (existing.status !== "ACTIVE" || existing.startsAt <= this.now()) throw this.exceptionInvalid("exceptionId");
+      this.assertManageableBranches(context, doctor, existing.branchId ? [existing.branchId] : doctor.workBranches.filter((branch) => branch.isActive).map((branch) => branch.id));
       const exception = await this.exceptionInput(context, doctor, timezone, input, existing, repository);
       if (exception.startsAt <= this.now()) throw this.exceptionInvalid("startsLocal");
       const updated = await repository.updateException({ clinicId: context.clinic.id, doctorId, exceptionId, expectedVersion, actorUserId: context.user.id, exception });
@@ -148,6 +159,8 @@ export class ScheduleService {
       if (!timezone) throw this.exceptionInvalid("timezone");
       if (!existing) throw new AppError("Schedule exception was not found", 404, "SCHEDULE_EXCEPTION_NOT_FOUND");
       if (existing.status !== "ACTIVE" || existing.startsAt <= this.now()) throw this.exceptionInvalid("exceptionId");
+      const doctor = await this.doctor(context.clinic.id, doctorId, repository);
+      this.assertManageableBranches(context, doctor, existing.branchId ? [existing.branchId] : doctor.workBranches.filter((branch) => branch.isActive).map((branch) => branch.id));
       const cancelled = await repository.cancelException({ clinicId: context.clinic.id, doctorId, exceptionId, expectedVersion, actorUserId: context.user.id, cancelledAt: this.now() });
       if (cancelled === "VERSION_CONFLICT") throw new AppError("Schedule exception revision is stale", 409, "SCHEDULE_EXCEPTION_VERSION_CONFLICT");
       if (!cancelled) throw new AppError("Schedule exception was not found", 404, "SCHEDULE_EXCEPTION_NOT_FOUND");

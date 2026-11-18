@@ -20,6 +20,8 @@ export default defineConfig(baseConfig, {
     '**/supplier-payments-phase-b.spec.ts',
     '**/ortho-e2e-001.spec.ts',
     '**/fiber-post-fullstack.spec.ts',
+    '**/operational-ui.fullstack.spec.ts',
+    '**/operational-recovery.fullstack.spec.ts',
   ],
   outputDir: './test-results/v1-release',
 })

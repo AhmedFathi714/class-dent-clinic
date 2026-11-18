@@ -704,4 +704,26 @@ describe.skipIf(!enabled)("Doctor Schedule PostgreSQL integration", () => {
     expect(actions.has("DOCTOR_SCHEDULE_EXCEPTION_UPDATED")).toBe(true);
     expect(actions.has("DOCTOR_SCHEDULE_EXCEPTION_CANCELLED")).toBe(true);
   });
+  it("projects complete Owner management history without exposing other branch exceptions or Doctor history", async () => {
+    const future = await service.createVersion(context(), doctorId, { expectedCurrentRevision: await new KnexScheduleRepository(db).findLatestRevision(clinicA, doctorId), effectiveFrom: "2097-02-01", intervals: [interval()] });
+    const exception = await service.createException(context(), doctorId, { branchId: branchA, exceptionType: "UNAVAILABLE", startsLocal: "2097-02-03T17:00", endsLocal: "2097-02-03T18:00", reason: "Synthetic management history" });
+    const hidden = await service.createException(context(), doctorId, { branchId: branchA2, exceptionType: "UNAVAILABLE", startsLocal: "2097-02-04T17:00", endsLocal: "2097-02-04T18:00" });
+    const owner = await service.getSchedule({ ...context(), branches: [{ id: branchA, name: "A" }] }, doctorId, "2026-10-11") as any;
+    expect(owner.management.versions.some((row: any) => row.id === future.id && row.effectiveFrom === "2097-02-01")).toBe(true);
+    expect(owner.management.exceptions.some((row: any) => row.id === exception.id && row.version === 1)).toBe(true);
+    expect(owner.management.exceptions.some((row: any) => row.id === hidden.id)).toBe(false);
+    const doctor = await service.getSchedule({ ...context(["doctor_schedules.view_own"]), roles: ["DOCTOR"] }, doctorId, "2026-10-11") as any;
+    expect(doctor).not.toHaveProperty("management");
+    await service.cancelException(context(), doctorId, exception.id, { expectedVersion: 1 });
+    await service.cancelException(context(), doctorId, hidden.id, { expectedVersion: 1 });
+    await service.cancelVersion(context(), doctorId, future.id, { expectedCurrentRevision: future.revision });
+  });
+
+
+  it("rejects canceling an exception outside the current Owner branch scope", async () => {
+    const exception = await service.createException(context(), doctorId, { branchId: branchA2, exceptionType: "UNAVAILABLE", startsLocal: "2097-04-01T17:00", endsLocal: "2097-04-01T18:00" });
+    await expect(service.cancelException({ ...context(), branches: [{ id: branchA, name: "A" }] }, doctorId, exception.id, { expectedVersion: 1 })).rejects.toMatchObject({ code: "AUTH_FORBIDDEN" });
+    expect((await db("doctor_schedule_exceptions").where({ id: exception.id }).first()).status).toBe("ACTIVE");
+  });
+
 });

@@ -154,8 +154,13 @@ test('Reception handoff uses the canonical patient account and remains safe acro
   await expect(checkout.getByText('الأرقام دي تخص إجمالي حساب المريض في العيادة، مش الزيارة الحالية بس.')).toBeVisible()
   await expect(checkout.getByText('إجمالي رصيد المريض')).toBeVisible()
   await expect(checkout.getByText(/أي دفعة من الشاشة دي تتوزع تلقائيًا على أقدم استحقاقات المريض أولًا/)).toBeVisible()
-  await checkout.getByLabel('دفعة اختيارية على إجمالي حساب المريض').fill('100.00')
-  await checkout.getByLabel('وسيلة الدفع').selectOption('CARD')
+  await checkout.getByRole('button',{name:'تسجيل دفعة على حساب المريض'}).click()
+  const workspace=page.getByRole('dialog',{name:'مساحة الدفع والتحصيل'})
+  await workspace.getByLabel('المبلغ').fill('100.00')
+  await workspace.getByLabel('طريقة الدفع').selectOption('CARD')
+  await workspace.getByLabel('المرجع الخارجي',{exact:true}).fill('SYNTHETIC-CHECKOUT-100')
+  await workspace.getByRole('button',{name:'مراجعة العملية'}).click()
+  await expect(workspace.getByText('راجع العملية قبل الحفظ')).toBeVisible()
   let executedRecoveryId = ''
   await page.route('**/api/financial-recovery-envelopes/*/execute', async (route) => {
     executedRecoveryId = route.request().url().split('/').at(-2) ?? ''
@@ -163,25 +168,31 @@ test('Reception handoff uses the canonical patient account and remains safe acro
     expect(serverResponse.ok(), await serverResponse.text()).toBeTruthy()
     await route.abort('failed')
   }, { times: 1 })
-  await checkout.getByRole('button', { name: 'إتمام الزيارة' }).click()
+  await workspace.getByRole('button', { name: 'تأكيد وتسجيل العملية' }).click()
   const uncertain = page.getByRole('dialog')
-  await expect(uncertain.getByText('التحصيل غير مؤكد في الشاشة')).toBeVisible()
-  await expect(uncertain.getByText(/لن نصدر هوية دفع جديدة/)).toBeVisible()
+  await expect(uncertain.getByText('حالة العملية غير مؤكدة',{exact:true})).toBeVisible()
+  await expect(uncertain.getByText(/راجع النتيجة قبل ما تسجل أي مبلغ تاني/)).toBeVisible()
   await uncertain.getByRole('button', { name: 'إغلاق مؤقتًا' }).click()
 
   await page.reload()
   const restoredRow = page.locator('tr').filter({ hasText: primary.patientName })
   await restoredRow.getByRole('button', { name: 'فتح التسليم والحساب' }).click()
   const restoredRecovery = page.getByRole('dialog')
-  await expect(restoredRecovery.getByText('التحصيل غير مؤكد في الشاشة')).toBeVisible()
-  await restoredRecovery.getByRole('button', { name: 'التحقق من النتيجة' }).click()
+  await restoredRecovery.getByRole('button',{name:'استرجاع محاولة التحصيل السابقة'}).click()
+  await expect(page.getByRole('dialog').getByText('حالة العملية غير مؤكدة',{exact:true})).toBeVisible()
+  await page.getByRole('dialog').getByRole('button', { name: 'التحقق من العملية' }).click()
+  await expect(page.getByRole('dialog').getByText('تم تسجيل الدفعة بنجاح.',{exact:true})).toBeVisible()
+  await page.getByRole('dialog').locator('[data-dialog-footer]').getByRole('button',{name:'إغلاق',exact:true}).click()
   const recoveredCheckout = page.getByRole('dialog')
-  await expect(recoveredCheckout.getByText('تم تأكيد التحصيل من السجل المالي. اضغط إتمام الزيارة لإكمال الخروج بدون تحصيل جديد.')).toBeVisible()
   const postedPayments = await api(request, reception, 'get', `/api/finance/patient-accounts/${primary.patientId}`)
   expect(postedPayments.payments).toEqual([expect.objectContaining({ amount: '100.00' })])
   expect(postedPayments.payments[0].allocations).toEqual([expect.objectContaining({ chargeId: primary.oldestChargeId, amount: '100.00' })])
   expect(postedPayments.summary).toMatchObject({ charges: '321.00', payments: '100.00', remaining: '221.00' })
   expect(executedRecoveryId).toMatch(/^[0-9a-f-]{36}$/)
+  let checkoutAttempts=0
+  await page.route(`**/api/appointments/${primary.appointmentId}/checkout`,async route=>{checkoutAttempts++;if(checkoutAttempts===1)return route.fulfill({status:503,contentType:'application/json',body:JSON.stringify({success:false,error:{code:'SYNTHETIC_CHECKOUT_RETRY'}})});return route.continue()})
+  await recoveredCheckout.getByRole('button',{name:'إعادة محاولة إتمام الخروج'}).click()
+  await expect(recoveredCheckout.getByText(/تم تسجيل التحصيل، لكن تعذر إتمام الخروج/)).toBeVisible()
   const checkoutResponse = page.waitForResponse((response) => response.url().endsWith(`/api/appointments/${primary.appointmentId}/checkout`) && response.request().method() === 'POST')
   await recoveredCheckout.getByRole('button', { name: 'إعادة محاولة إتمام الخروج' }).click()
   expect((await checkoutResponse).ok()).toBeTruthy()
@@ -190,6 +201,8 @@ test('Reception handoff uses the canonical patient account and remains safe acro
   expect(accountAfterCheckout.summary).toMatchObject({ charges: '321.00', payments: '100.00', remaining: '221.00' })
   expect(accountAfterCheckout.outstandingCharges).toHaveLength(2)
   expect(accountAfterCheckout.payments).toHaveLength(1)
+  expect(checkoutAttempts).toBe(2)
+  expect(accountAfterCheckout.payments[0].externalReference).toBe('SYNTHETIC-CHECKOUT-100')
 })
 
 test('Owner resolves future bookings before withdrawing availability or deactivating a Doctor', async ({ page, request }) => {
@@ -740,4 +753,112 @@ test('General Dentistry stays connected from Call Center booking through reports
   expect(afterRequest.summary).toMatchObject({ charges: '4150.00', payments: '4150.00', remaining: '0.00' })
 
   fs.writeFileSync(process.env.FULLSTACK_GENERAL_RESULT_PATH!, JSON.stringify({ patientId: patient.id, appointmentId: booked.id, visitId: visit.id, paymentId: payment.id, chargeId: charge.id, refundRequestId: refundRequest.id, billingUnitId: billingUnit.id, treatmentPaymentId: treatmentPayment.id, occupancyAppointmentId: occupancyBooking.id, businessDate: fixture.businessDate }))
+})
+
+test('Fractional payments settle, allocate and retry against the real patient account', async ({ page, request }) => {
+  const owner = await login(request, 'owner', ownerPassword)
+  await setHistoricalBusinessClock(page, new Date(`${fixture.businessDate}T09:00:00+03:00`))
+  await browserLogin(page, 'owner', ownerPassword)
+  const evidenceRoot = process.env.FULLSTACK_EVIDENCE_ROOT!
+  fs.mkdirSync(evidenceRoot, { recursive: true })
+  const results = []
+  for (const scenario of fixture.fractionalPayments) {
+    const accountUrl = `/api/finance/patient-accounts/${scenario.patientId}`
+    const before = await api(request, owner, 'get', accountUrl)
+    expect(before.summary).toMatchObject({ charges: scenario.total, payments: '0.00', remaining: scenario.total })
+    expect(before.outstandingCharges.map((row: any) => [row.id, row.remaining])).toEqual(scenario.chargeIds.map((id: string, index: number) => [id, scenario.charges[index]]))
+    await navigateWithinApp(page, `/patients/${scenario.patientId}?tab=account`)
+    const collect = page.getByRole('button', { name: 'تسجيل تحصيل', exact: true })
+    await expect(collect).toBeVisible()
+    await collect.click()
+    const workspace = page.getByRole('dialog', { name: 'مساحة الدفع والتحصيل' })
+    await workspace.getByLabel('طريقة الدفع').selectOption(scenario.method)
+    if (scenario.externalReference) {
+      await workspace.getByLabel('المرجع الخارجي', { exact: true }).fill(scenario.externalReference)
+    } else {
+      const daily = await api(request, owner, 'get', `/api/finance/daily-summary?branchId=${fixture.branch.id}&date=${fixture.businessDate}`)
+      if (daily.cashDay?.status !== 'OPEN') {
+        await workspace.getByRole('button', { name: 'فتح اليومية', exact: true }).click()
+      }
+    }
+
+    const amount = workspace.getByRole('textbox', { name: 'المبلغ' })
+    const review = workspace.getByRole('button', { name: 'مراجعة العملية' })
+    await expect(amount).toHaveValue(scenario.total)
+    await expect(review).toBeEnabled()
+    await workspace.getByRole('checkbox', { name: /استحقاق صناعي 2/ }).check()
+    await workspace.getByRole('checkbox', { name: /استحقاق صناعي 1/ }).check()
+    if (scenario.key === 'partial') {
+      for (const invalid of ['30.31', '0.101', '1e-1']) {
+        await amount.fill(invalid)
+        await expect(review).toBeDisabled()
+      }
+      await amount.fill('15.15')
+      await expect(review).toBeEnabled()
+      await amount.fill(scenario.payment)
+    } else {
+      await workspace.getByRole('button', { name: 'استخدام كامل المبلغ المتاح' }).click()
+      await expect(amount).toHaveValue(scenario.payment)
+    }
+    await review.click()
+    await expect(workspace.getByText(`${scenario.payment} ج.م`, { exact: true })).toBeVisible()
+    await expect(workspace.getByText('استحقاق صناعي 1، استحقاق صناعي 2', { exact: true })).toBeVisible()
+    const commandRequest = page.waitForRequest((candidate) => candidate.method() === 'POST' && candidate.url().endsWith('/api/financial-recovery-envelopes'))
+    let firstExecution: { envelopeId: string; paymentId: string } | undefined
+    if (scenario.key === 'full') {
+      await page.screenshot({ path: `${evidenceRoot}/fractional-review.png`, animations: 'disabled' })
+      // Commit through the real API and drop only the response delivered to the browser.
+      await page.route('**/api/financial-recovery-envelopes/*/execute', async (route) => {
+        const serverResponse = await route.fetch()
+        expect(serverResponse.ok(), await serverResponse.text()).toBeTruthy()
+        const data = (await serverResponse.json()).data
+        firstExecution = { envelopeId: data.envelope.id, paymentId: data.outcome.id }
+        await route.abort('failed')
+      }, { times: 1 })
+    }
+    await workspace.getByRole('button', { name: 'تأكيد وتسجيل العملية' }).click()
+    const payload = (await commandRequest).postDataJSON()
+    const expectedAllocations = scenario.chargeIds.map((chargeId: string, index: number) => ({ chargeId, amount: scenario.allocated[index] }))
+    expect(payload.command).toMatchObject({ patientId: scenario.patientId, method: scenario.method, amount: scenario.payment, allocations: expectedAllocations, externalReference: scenario.externalReference, idempotencyKey: expect.stringMatching(/^[0-9a-f-]{36}$/) })
+
+    let beforeRetry: any
+    if (scenario.key === 'full') {
+      const uncertain = page.getByRole('dialog', { name: 'حالة العملية غير مؤكدة' })
+      await expect(uncertain).toBeVisible()
+      expect(firstExecution?.envelopeId).toBe(payload.recoveryId)
+      beforeRetry = (await api(request, owner, 'get', accountUrl)).payments
+      expect(beforeRetry).toHaveLength(1)
+      expect(firstExecution?.paymentId).toBe(beforeRetry[0].id)
+      const retried = await clickAndCapture(page, (response) => response.url().endsWith(`/${payload.recoveryId}/execute`) && response.request().method() === 'POST', () => uncertain.getByRole('button', { name: 'إعادة إرسال نفس العملية' }).click())
+      expect(retried.envelope.id).toBe(firstExecution?.envelopeId)
+      expect(retried.outcome).toMatchObject({ status: 'RECORDED', result: { id: firstExecution?.paymentId } })
+    }
+
+    const success = page.getByRole('dialog', { name: 'تم تسجيل الدفعة بنجاح.' })
+    await expect(success.getByText(`باقي على المريض ${scenario.remaining} جنيه.`, { exact: true })).toBeVisible()
+    if (scenario.key !== 'small') {
+      const filename = scenario.key === 'full' ? 'fractional-success.png' : 'fractional-partial-success.png'
+      await page.screenshot({ path: `${evidenceRoot}/${filename}`, animations: 'disabled' })
+    }
+    const after = await api(request, owner, 'get', accountUrl)
+    expect(after.summary).toMatchObject({ charges: scenario.total, payments: scenario.payment, remaining: scenario.remaining })
+    expect(after.payments).toHaveLength(1)
+    if (beforeRetry) expect(after.payments).toEqual(beforeRetry)
+    const [payment] = after.payments
+    expect(payment).toMatchObject({ method: scenario.method, amount: scenario.payment, externalReference: scenario.externalReference })
+    expect(payment.allocations).toHaveLength(expectedAllocations.length)
+    expect(payment.allocations).toEqual(expect.arrayContaining(expectedAllocations.map((allocation: object) => expect.objectContaining(allocation))))
+    expect(after.outstandingCharges.map((row: any) => ({ chargeId: row.id, remaining: row.remaining }))).toEqual(scenario.key === 'partial' ? [{ chargeId: scenario.chargeIds[1], remaining: '0.01' }] : [])
+    results.push({ key: scenario.key, paymentId: payment.id, allocationIds: payment.allocations.map((allocation: any) => allocation.id), recoveryId: payload.recoveryId, idempotencyKey: payload.command.idempotencyKey })
+
+    await success.locator('[data-dialog-footer]').getByRole('button', { name: 'إغلاق', exact: true }).click()
+    if (scenario.method !== 'CARD') {
+      await page.getByRole('button', { name: 'استرداد (Refund)', exact: true }).click()
+      const refund = page.getByRole('dialog', { name: 'تسجيل استرداد' })
+      await expect(refund.getByRole('button', { name: scenario.method === 'CASH' ? 'نقدي' : 'إنستاباي', exact: true })).toBeVisible()
+      await expect(refund.getByRole('button', { name: scenario.method === 'CASH' ? 'إنستاباي' : 'نقدي', exact: true })).toHaveCount(0)
+      await refund.getByRole('button', { name: 'إلغاء', exact: true }).click()
+    }
+  }
+  fs.writeFileSync(process.env.FULLSTACK_FRACTIONAL_RESULT_PATH!, JSON.stringify(results))
 })

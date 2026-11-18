@@ -1104,6 +1104,9 @@ export class FinanceService {
             payment.status !== "POSTED"
           )
             throw this.notFound("PAYMENT_NOT_FOUND");
+          // The payment lock serializes creation. Execution locks the request before the payment.
+          if (await repo.hasOpenPaymentReversalRequest(context.clinic.id, sourcePaymentId))
+            throw this.conflict("PAYMENT_REVERSAL_REQUEST_ALREADY_OPEN");
           amount = money(payment.amount);
           method = payment.method;
         } else {

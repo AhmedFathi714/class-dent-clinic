@@ -50,7 +50,8 @@ test('foreground authorization verification preserves the unsaved clinical draft
     }
     await fulfill(route, session)
   })
-  await page.route('**/api/appointments?*', route => fulfill(route, { date: '2026-11-15', items: [appointment], counts: { WITH_DOCTOR: 1 }, doctors: [] }))
+  // The active Visit is from a previous day and absent from today's list.
+  await page.route('**/api/appointments?*', route => fulfill(route, { date: '2026-11-16', items: [], counts: {}, doctors: [] }))
   await page.route(`**/api/appointments/${appointmentId}/visit`, route => fulfill(route, visit))
   await page.route(`**/api/visits/${visitId}/draft`, async route => {
     draftWrites += 1
@@ -81,4 +82,13 @@ test('foreground authorization verification preserves the unsaved clinical draft
   await expect(note).toHaveValue('مسودة سريرية غير محفوظة أثناء التحقق')
   await expect.poll(() => draftWrites).toBe(1)
   await expect.poll(() => visit.doctorNotes).toBe('مسودة سريرية غير محفوظة أثناء التحقق')
+  await page.getByRole('button', { name: 'إيقاف الجلسة', exact: true }).click()
+  await expect(page.getByRole('dialog')).toContainText('إيقاف الجلسة قبل الإكمال؟')
+
+  // Checkout can end the current Patient relationship while the Doctor retains authorized access to this own finalized Visit.
+  visit = { ...visit, status: 'COMPLETED' }
+  await page.route(`**/api/patients/${patientId}/journey`, route => fulfill(route, { code: 'PATIENT_CLINICAL_ACCESS_FORBIDDEN', message: 'Current patient relationship ended' }, 403))
+  await page.reload()
+  await expect(page.getByRole('heading', { name: 'ملخص الزيارة', exact: true })).toBeVisible()
+  await expect(page.getByLabel('ملاحظات الطبيب الخاصة (اختياري)')).toHaveCount(0)
 })

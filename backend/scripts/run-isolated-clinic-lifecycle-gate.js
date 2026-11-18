@@ -46,6 +46,13 @@ async function count(db, table, where) {
   return Number(row?.count ?? 0)
 }
 
+async function verifyDatabaseIdentity(connection, databaseName) {
+  const { rows: [identity] } = await connection('SELECT current_database() AS name, inet_server_port() AS port')
+  if (identity.name !== databaseName || identity.port !== Number(baseConfig.connection.port)) {
+    throw new Error('Isolated lifecycle database identity mismatch')
+  }
+}
+
 async function seedReceptionHandoffBrowserFixtures(db, fixture) {
   const clinic = await db('clinics').where({ code: 'CLASS_DENT' }).first()
   const owner = await db('users').where({ clinic_id: clinic.id, username: 'owner' }).first()
@@ -135,6 +142,72 @@ async function seedDoctorAvailabilitySafetyBrowserFixture(db, fixture) {
   }
 }
 
+async function seedFractionalPaymentFixtures(db, fixture) {
+  const clinic = await db('clinics').where({ code: 'CLASS_DENT' }).first()
+  const owner = await db('users').where({ clinic_id: clinic.id, username: 'owner' }).first()
+  const services = await db('services').where({ clinic_id: clinic.id, status: 'ACTIVE' }).orderBy('created_at').orderBy('id').limit(2)
+  if (!owner || services.length !== 2) throw new Error('Fractional payment fixture references are incomplete')
+  const scenarios = [
+    { key: 'full', charges: ['10.10', '20.20'], total: '30.30', payment: '30.30', allocated: ['10.10', '20.20'], remaining: '0.00', method: 'INSTAPAY', externalReference: 'SYNTHETIC-FRACTIONAL-3030' },
+    { key: 'small', charges: ['0.10', '0.20'], total: '0.30', payment: '0.30', allocated: ['0.10', '0.20'], remaining: '0.00', method: 'CARD', externalReference: 'SYNTHETIC-FRACTIONAL-030' },
+    { key: 'partial', charges: ['10.10', '20.20'], total: '30.30', payment: '30.29', allocated: ['10.10', '20.19'], remaining: '0.01', method: 'CASH', externalReference: null },
+  ]
+  const businessStart = new Date(`${fixture.businessDate}T08:00:00+03:00`).getTime()
+  const results = []
+  for (const [index, scenario] of scenarios.entries()) {
+    const patientId = randomUUID(), appointmentId = randomUUID(), visitId = randomUUID()
+    const plannedStart = new Date(businessStart - (index + 10) * 86_400_000)
+    const plannedEnd = new Date(plannedStart.getTime() + 30 * 60_000)
+    const phone = `0100999940${index}`
+    await db('patients').insert({ id: patientId, clinic_id: clinic.id, file_number: `FR-${index + 1}`, full_name: `مريض تحصيل بالقروش صناعي ${index + 1}`, phone, normalized_phone: `2${phone}`, status: 'ACTIVE', created_by: owner.id, updated_by: owner.id })
+    await db('patient_registration_origins').insert({ clinic_id: clinic.id, patient_id: patientId, branch_id: fixture.branch.id, registered_by: owner.id, idempotency_key: `fractional-origin-${patientId}` })
+    await db('appointments').insert({ id: appointmentId, clinic_id: clinic.id, branch_id: fixture.branch.id, patient_id: patientId, doctor_id: fixture.doctor.id, planned_start_at: plannedStart, planned_end_at: plannedEnd, planned_duration_minutes: 30, source: 'RECEPTION', purpose: 'GENERAL_FOLLOW_UP', journey_state: 'COMPLETED', idempotency_key: `fractional-appointment-${patientId}`, created_by: owner.id })
+    await db('visits').insert({ id: visitId, clinic_id: clinic.id, branch_id: fixture.branch.id, appointment_id: appointmentId, patient_id: patientId, doctor_id: fixture.doctor.id, status: 'COMPLETED', started_at: plannedStart, ended_at: plannedEnd })
+    const chargeIds = []
+    for (const [order, amount] of scenario.charges.entries()) {
+      const lineId = randomUUID()
+      const service = services[order]
+      const name = `استحقاق صناعي ${order + 1}`
+      await db('visit_service_lines').insert({ id: lineId, clinic_id: clinic.id, visit_id: visitId, service_id: service.id, service_name_snapshot: name, reference_price: amount, actual_charge: amount, tooth_numbers: [], surfaces: [] })
+      const [charge] = await db('charges').insert({ clinic_id: clinic.id, patient_id: patientId, visit_id: visitId, service_line_id: lineId, doctor_id: fixture.doctor.id, service_id: service.id, service_name_snapshot: name, amount, finalized_at: new Date(plannedEnd.getTime() - (1 - order) * 60_000), source: 'PERFORMED_SERVICE' }).returning('id')
+      chargeIds.push(charge.id)
+    }
+    results.push({ ...scenario, patientId, chargeIds })
+  }
+  return results
+}
+
+async function reconcileFractionalPayments(db, scenarios, browserResults) {
+  const reconciliation = []
+  for (const scenario of scenarios) {
+    const result = browserResults.find((row) => row.key === scenario.key)
+    const payments = await db('payments').where({ patient_id: scenario.patientId })
+    const [payment] = payments
+    if (payments.length !== 1 || payment.id !== result?.paymentId || payment.status !== 'POSTED' || payment.amount !== scenario.payment || payment.method !== scenario.method || payment.external_reference !== scenario.externalReference || payment.idempotency_key !== result.idempotencyKey) {
+      throw new Error(`Fractional ${scenario.key} payment did not reconcile`)
+    }
+    const allocations = await db('payment_allocations').where({ payment_id: payment.id }).select('id', 'charge_id', 'amount')
+    const orderedAmounts = scenario.chargeIds.map((chargeId) => allocations.find((row) => row.charge_id === chargeId)?.amount)
+    const allocationIds = allocations.map((row) => row.id).sort()
+    const [allocationSum] = await db('payment_allocations').where({ payment_id: payment.id }).sum({ total: 'amount' })
+    if (allocations.length !== scenario.allocated.length || orderedAmounts.some((amount, index) => amount !== scenario.allocated[index]) || allocationIds.join(',') !== result.allocationIds.sort().join(',') || allocationSum.total !== payment.amount) {
+      throw new Error(`Fractional ${scenario.key} allocations did not reconcile`)
+    }
+    const balance = await db('patient_financial_balances').where({ patient_id: scenario.patientId }).first()
+    const envelopes = await db('financial_recovery_envelopes').where({ resource_type: 'PATIENT', resource_id: scenario.patientId }).select('id', 'idempotency_key', 'status')
+    if (balance?.outstanding_amount !== scenario.remaining || envelopes.length !== 1 || envelopes[0].id !== result.recoveryId || envelopes[0].idempotency_key !== result.idempotencyKey || envelopes[0].status !== 'COMPLETED') {
+      throw new Error(`Fractional ${scenario.key} balance or recovery did not reconcile`)
+    }
+    const policy = await db('finance_refund_source_policies').where({ source_payment_id: payment.id, revision: 1 }).first()
+    const expectedRestriction = { CASH: 'CASH_ONLY', INSTAPAY: 'INSTAPAY_ONLY', CARD: 'UNKNOWN' }[payment.method]
+    if (policy?.restriction !== expectedRestriction || policy?.collection_method !== payment.method) {
+      throw new Error(`Fractional ${scenario.key} source refund policy did not reconcile`)
+    }
+    reconciliation.push({ scenario: scenario.key, paymentRows: payments.length, paid: payment.amount, allocationRows: allocations.length, allocations: orderedAmounts, allocationTotal: allocationSum.total, balance: balance.outstanding_amount, recoveryEnvelopes: envelopes.length, preservedCommandKey: true, preservedExternalReference: true, refundRestriction: policy.restriction })
+  }
+  console.log(JSON.stringify({ fractionalPaymentReconciliation: reconciliation }))
+}
+
 async function reconcile(db, fixture, generalResult) {
   const generalAppointment = await db('appointments').where({ id: generalResult.appointmentId, patient_id: generalResult.patientId }).first()
   const generalVisit = await db('visits').where({ id: generalResult.visitId, patient_id: generalResult.patientId }).first()
@@ -201,6 +274,7 @@ async function main() {
   const fixtureFile = path.join(temporaryRoot, 'fixture.json')
   const generalResultFile = path.join(temporaryRoot, 'general-result.json')
   const orthoResultFile = path.join(temporaryRoot, 'ortho-result.json')
+  const fractionalResultFile = path.join(temporaryRoot, 'fractional-result.json')
   const environment = {
     ...process.env,
     NODE_ENV: 'test', RUN_DB_INTEGRATION: 'true', ALLOW_TEST_DB_RESET: 'true',
@@ -217,34 +291,69 @@ async function main() {
     FULLSTACK_LIFECYCLE: 'true', FULLSTACK_BASE_URL: `http://127.0.0.1:${webPort}`,
     FULLSTACK_EVIDENCE_ROOT: path.join(temporaryRoot, 'evidence'), FULLSTACK_RESULT_PATH: orthoResultFile,
     FULLSTACK_GENERAL_RESULT_PATH: generalResultFile,
+    FULLSTACK_FRACTIONAL_RESULT_PATH: fractionalResultFile,
   }
   assertSafeTestDatabase(environment)
-  const admin = new Client({ ...baseConfig.connection, database: process.env.DB_MAINTENANCE_NAME || 'postgres' })
+  const maintenanceDatabase = process.env.DB_MAINTENANCE_NAME || 'postgres'
+  const admin = new Client({ ...baseConfig.connection, database: maintenanceDatabase })
   let db, backend, frontend, created = false
   try {
     await admin.connect()
+    await verifyDatabaseIdentity(admin.query.bind(admin), maintenanceDatabase)
     await admin.query(`CREATE DATABASE ${quoteIdentifier(databaseName)}`)
     created = true
     db = knexFactory({ ...baseConfig, connection: { ...baseConfig.connection, database: databaseName }, pool: { min: 0, max: 4 } })
+    const verifyFixtureDatabase = () => verifyDatabaseIdentity(db.raw.bind(db), databaseName)
+    await verifyFixtureDatabase()
     await db.migrate.latest()
     Object.assign(process.env, environment)
+    await verifyFixtureDatabase()
     await db.seed.run()
+    await verifyFixtureDatabase()
     await run('npm', ['exec', '--', 'tsx', 'scripts/seed-confirmed-billing-uat.ts'], { cwd: backendRoot, env: environment })
     const fixture = JSON.parse(fs.readFileSync(fixtureFile, 'utf8'))
+    await verifyFixtureDatabase()
     fixture.receptionHandoffBrowser = await seedReceptionHandoffBrowserFixtures(db, fixture)
     fixture.doctorAvailabilitySafetyBrowser = await seedDoctorAvailabilitySafetyBrowserFixture(db, fixture)
+    if (process.env.OPERATIONAL_UI_ONLY !== 'true') fixture.fractionalPayments = await seedFractionalPaymentFixtures(db, fixture)
     const browserEnvironment = { ...environment, FULLSTACK_FIXTURE: JSON.stringify(fixture) }
     frontend = start('npm', ['exec', '--', 'vite', '--host', '127.0.0.1', '--port', String(webPort)], { cwd: frontendRoot, env: { ...browserEnvironment, VITE_API_PROXY_TARGET: `http://127.0.0.1:${apiPort}`, VITE_ENVIRONMENT_LABEL: 'بيئة اختبار معزولة — بيانات صناعية' } })
     backend = start('npm', ['exec', '--', 'tsx', 'src/server.ts'], { cwd: backendRoot, env: browserEnvironment })
     await Promise.all([waitFor(`http://127.0.0.1:${apiPort}/api/health/ready`), waitFor(`http://127.0.0.1:${webPort}/login`)])
-    await run('npm', ['exec', '--', 'playwright', 'test', '--config=playwright.lifecycle.config.ts'], { cwd: frontendRoot, env: browserEnvironment })
+    await verifyFixtureDatabase()
+    await run('npm', ['exec', '--', 'playwright', 'test', process.env.OPERATIONAL_UI_ONLY==='true'?'--config=playwright.operational-ui.config.ts':'--config=playwright.lifecycle.config.ts'], { cwd: frontendRoot, env: browserEnvironment })
+    if(process.env.OPERATIONAL_UI_ONLY==='true') {
+      const results=JSON.parse(fs.readFileSync(path.join(temporaryRoot,'evidence','operational-ui-result.json'),'utf8'))
+      const exception=await db('doctor_schedule_exceptions').where({id:results.exceptionId}).first()
+      const booking=await db('appointments').where({id:results.bookingId}).first()
+      const withdrawnVersion=await db('doctor_schedule_versions').where({id:results.withdrawnVersionId}).first()
+      const versionAudit=await db('audit_logs').where({entity_type:'DOCTOR_SCHEDULE',entity_id:results.withdrawnVersionId,action:'DOCTOR_SCHEDULE_VERSION_CANCELLED'}).first()
+      if(!withdrawnVersion.cancelled_at||!versionAudit)throw new Error('Future schedule version withdrawal/audit reconciliation failed')
+      const protectedOverride=await db('doctor_schedule_exceptions').where({id:results.protectedOverrideId}).first()
+      const protectedBooking=await db('appointments').where({id:results.protectedBookingId}).first()
+      if(protectedOverride.status!=='ACTIVE'||protectedOverride.version!==1||protectedBooking.version!==1||protectedBooking.outcome)throw new Error('Availability withdrawal did not preserve booking')
+      const audits=await db('audit_logs').where({entity_type:'DOCTOR_SCHEDULE',entity_id:results.exceptionId}).select('action')
+      if(exception.status!=='CANCELLED'||!booking||booking.outcome||!['DOCTOR_SCHEDULE_EXCEPTION_CREATED','DOCTOR_SCHEDULE_EXCEPTION_UPDATED','DOCTOR_SCHEDULE_EXCEPTION_CANCELLED'].every(action=>audits.some(row=>row.action===action)))throw new Error('Operational UI schedule/audit reconciliation failed')
+      if(process.env.OPERATIONAL_UI_EVIDENCE_ROOT){fs.mkdirSync(process.env.OPERATIONAL_UI_EVIDENCE_ROOT,{recursive:true});for(const name of ['availability-wide.png','availability-narrow.png'])fs.copyFileSync(path.join(temporaryRoot,'evidence',name),path.join(process.env.OPERATIONAL_UI_EVIDENCE_ROOT,name))}
+      console.log(JSON.stringify({operationalUiReconciliation:{exception:exception.status,bookingUnchanged:booking.version===1,mandatoryAuditActions:audits.length,persistentDatabaseChanged:false}}))
+      return
+    }
     const generalResult = JSON.parse(fs.readFileSync(generalResultFile, 'utf8'))
     await reconcile(db, fixture, generalResult)
+    await reconcileFractionalPayments(db, fixture.fractionalPayments, JSON.parse(fs.readFileSync(fractionalResultFile, 'utf8')))
+    if (process.env.FRACTIONAL_PAYMENT_EVIDENCE_ROOT) {
+      const target = process.env.FRACTIONAL_PAYMENT_EVIDENCE_ROOT
+      fs.mkdirSync(target, { recursive: true })
+      for (const name of ['fractional-review.png', 'fractional-success.png', 'fractional-partial-success.png']) {
+        fs.copyFileSync(path.join(environment.FULLSTACK_EVIDENCE_ROOT, name), path.join(target, name))
+      }
+    }
   } finally {
     await stop(backend)
     await stop(frontend)
     if (db) await db.destroy()
     if (created) {
+      await verifyDatabaseIdentity(admin.query.bind(admin), maintenanceDatabase)
       await admin.query('SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()', [databaseName])
       await admin.query(`DROP DATABASE ${quoteIdentifier(databaseName)}`)
     }

@@ -429,7 +429,7 @@ describe("JourneyService clinic operations rules", () => {
       transaction: async (work: (repo: typeof repository) => Promise<unknown>) => work(repository),
       lockAuthorizedDoctorAppointmentMutation: vi.fn().mockResolvedValue({ id: appointmentId, clinic_id: context.clinic.id, branch_id: context.branches[0].id, patient_id: randomUUID(), doctor_id: appointmentDoctorId, purpose: "ORTHODONTIC_FOLLOW_UP" }),
       doctorContext: vi.fn().mockResolvedValue({ user_id: context.user.id }),
-      createOrthodonticCase: vi.fn().mockResolvedValue({ id: randomUUID(), responsible_doctor_id: responsibleDoctorId }),
+      createOrthodonticCase: vi.fn().mockResolvedValue({ id: randomUUID(), origin_branch_id: context.branches[0].id, responsible_doctor_id: responsibleDoctorId }),
     };
     const service = new JourneyService(repository as never, {} as never);
     await expect(service.createOrthodonticCase(context, appointmentId, { diagnosisSummary: "Synthetic case" })).rejects.toMatchObject({ code: "ORTHODONTIC_CASE_DOCTOR_MISMATCH", statusCode: 403 });
@@ -437,15 +437,15 @@ describe("JourneyService clinic operations rules", () => {
 
   it("starts an orthodontic case from the normal dental examination without requiring a separate orthodontic exam", async () => {
     const context = contextWith(["visits.edit"], ["DOCTOR"]); const appointmentId = randomUUID(); const doctorId = randomUUID(); const patientId = randomUUID();
-    const created = { id: randomUUID(), patient_id: patientId, responsible_doctor_id: doctorId, version: 1 };
+    const created = { id: randomUUID(), origin_branch_id: context.branches[0].id, patient_id: patientId, responsible_doctor_id: doctorId, version: 1 };
     const repository: any = {
       transaction: async (work: (repo: typeof repository) => Promise<unknown>) => work(repository),
       lockAuthorizedDoctorAppointmentMutation: vi.fn().mockResolvedValue({ id: appointmentId, clinic_id: context.clinic.id, branch_id: context.branches[0].id, patient_id: patientId, doctor_id: doctorId, purpose: "DENTAL_EXAM" }),
-      createOrthodonticCase: vi.fn().mockResolvedValue(created),
+      createOrthodonticCase: vi.fn().mockResolvedValue({ ...created, source_visit_id: randomUUID() }),
     };
     const service = new JourneyService(repository as never, {} as never);
 
-    await expect(service.createOrthodonticCase(context, appointmentId, { diagnosisSummary: "Possible orthodontic case after general examination" })).resolves.toBe(created);
+    await expect(service.createOrthodonticCase(context, appointmentId, { diagnosisSummary: "Possible orthodontic case after general examination" })).resolves.toEqual(created);
     expect(repository.createOrthodonticCase).toHaveBeenCalledWith(expect.objectContaining({ patient_id: patientId, responsible_doctor_id: doctorId, origin_branch_id: context.branches[0].id }));
   });
 

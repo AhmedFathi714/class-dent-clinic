@@ -244,6 +244,14 @@ export class KnexFinanceRepository {
     return row;
   }
   financeRequestByKey(clinicId:string,key:string){return this.connection("finance_approval_requests").where({clinic_id:clinicId,idempotency_key:key}).first();}
+  async hasOpenPaymentReversalRequest(clinicId: string, paymentId: string): Promise<boolean> {
+    const request = await this.connection("finance_approval_requests")
+      .where({ clinic_id: clinicId, source_payment_id: paymentId, request_type: "PAYMENT_REVERSAL" })
+      .whereIn("status", ["PENDING", "APPROVED"])
+      .first("id");
+    return Boolean(request);
+  }
+
   lockFinanceRequest(clinicId:string,id:string){return this.connection("finance_approval_requests").where({clinic_id:clinicId,id}).forUpdate().first();}
   listFinanceRequests(clinicId:string,branchIds:string[],status?:string|string[],patientId?:string){
     const latestReconciliation = this.connection("finance_external_refund_reconciliations")
