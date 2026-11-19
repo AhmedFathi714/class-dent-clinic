@@ -10,7 +10,9 @@ export default defineConfig({
   use: {
     baseURL: process.env.FULLSTACK_BASE_URL ?? 'http://127.0.0.1:4182',
     locale: 'ar-EG',
-    trace: 'retain-on-failure',
-    screenshot: 'only-on-failure',
+    // Invitation tokens and entered credentials must not enter browser artifacts.
+    trace: 'off',
+    screenshot: 'off',
+    video: 'off',
   },
 })

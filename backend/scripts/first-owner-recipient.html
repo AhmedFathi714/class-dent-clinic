@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'none'; img-src 'none'; media-src 'none'; font-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; worker-src 'none'">
+<meta name="referrer" content="no-referrer">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Class Dent · Offline first Owner handoff</title>
+<style>
+body { font: 17px/1.5 system-ui,sans-serif; max-width: 720px; margin: 3rem auto; padding: 0 1.5rem; color: #172b35; background: #f6f7f5; overflow-wrap: anywhere; } h1 { font-size: 1.9rem; } section { background: white; border: 1px solid #ccd5d4; border-radius: 8px; padding: 1.4rem; margin: 1.5rem 0; } label { display: block; margin: 1rem 0; } input:not([type=checkbox]) { display: block; box-sizing: border-box; width: 100%; padding: .65rem; margin-top: .4rem; } button { padding: .7rem 1rem; margin: .4rem .4rem .4rem 0; cursor: pointer; } button:disabled { cursor: default; } pre { white-space: pre-wrap; overflow-wrap: anywhere; } [hidden] { display: none !important; } #status { min-height: 1.5em; } small { color: #384b54; }
+</style>
+<script src="first-owner-recipient.js" defer></script>
+<script src="first-owner-recipient-ui.js" defer></script>
+</head>
+<body>
+<noscript>This local utility requires JavaScript and WebCrypto. Use the complete verified files in a supported browser.</noscript>
+<h1>First Owner · Offline handoff</h1>
+<p>Open this verified tool locally on your private workstation, disconnected from the network. Your private key stays here. This tool has no network access or browser storage.</p>
+<p>Never share the key or temporary password, record this screen, or paste credentials into a terminal. Close this page when finished. Clearing removes page references; browsers cannot guarantee erasure from device memory.</p>
+<section aria-labelledby="key-title"><h2 id="key-title">Your recipient key</h2>
+<label>Verified SHA-256 fingerprint<input id="fingerprint" type="text" autocomplete="off" spellcheck="false" maxlength="64" placeholder="64 lowercase hex characters from your trusted channel"></label>
+<small>Use the fingerprint confirmed independently with the operator, not one copied from an untrusted envelope.</small>
+<label>Private key (PKCS8 PEM)<input id="private-key" type="file" accept=".pem"></label>
+</section>
+<section aria-labelledby="credential-title"><h2 id="credential-title">Open your credential</h2>
+<label>Encrypted envelope<input id="envelope" type="file" accept=".json"></label>
+<button id="open" type="button">Open locally</button>
+<div id="credential" hidden>
+<p id="identity"></p><p id="expiry"></p>
+<label>Temporary password<input id="password" type="password" readonly autocomplete="off" spellcheck="false"></label>
+<button id="reveal" type="button" aria-pressed="false">Reveal password</button>
+<p>Enter this in the verified Class Dent login page. Complete the mandatory password change. This temporary credential expires in 48 hours and becomes invalid after replacement.</p>
+</div>
+</section>
+<section aria-labelledby="recovery-title"><h2 id="recovery-title">Authorize lost or expired credential recovery</h2>
+<p>The operator provides a short-lived challenge for your original account. Review the account identifier with them through your trusted channel before signing. Signing authorizes a new credential and revokes previous sessions.</p>
+<label>Recovery challenge<input id="challenge" type="file" accept=".json"></label>
+<button id="review" type="button">Review challenge</button>
+<pre id="challenge-details"></pre>
+<label><input id="confirm" type="checkbox" disabled> I verified this is my original account and authorize recovery.</label>
+<button id="sign" type="button" disabled>Sign and download recovery request</button>
+<small>Only the signed challenge is downloaded. Send it to the authorized operator. The private key and password are never exported.</small>
+</section>
+<button id="clear" type="button">Clear all sensitive data</button>
+<p id="status" role="status" aria-live="polite"></p>
+<p><small>Visible credentials clear after two minutes, when this page becomes hidden, or when you leave it. Recovery is unavailable after first-login completion; use the normal Owner workflow.</small></p>
+</body></html>

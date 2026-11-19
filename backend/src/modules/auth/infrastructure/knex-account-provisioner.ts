@@ -16,6 +16,7 @@ export class KnexAccountProvisioner implements AccountProvisioner {
         phone: input.phone ?? null,
         password_hash: null,
         status: "INVITED",
+        onboarding_method: input.onboardingMethod ?? (input.invitation ? "INVITATION" : null),
       }).returning(["id", "username", "email", "display_name", "status"]);
 
       await this.connection("user_roles").insert(input.roleIds.map((roleId) => ({
@@ -28,7 +29,7 @@ export class KnexAccountProvisioner implements AccountProvisioner {
         user_id: user.id,
         branch_id: branchId,
       })));
-      await this.connection("auth_invitations").insert({
+      if (input.invitation) await this.connection("auth_invitations").insert({
         user_id: user.id,
         created_by_user_id: input.invitation.createdByUserId,
         token_hash: input.invitation.tokenHash,
@@ -52,6 +53,10 @@ export class KnexAccountProvisioner implements AccountProvisioner {
         email: String(user.email),
         name: String(user.display_name),
         status: user.status,
+        onboardingMethod: input.onboardingMethod ?? (input.invitation ? "INVITATION" : null),
+        canResendInvitation: input.onboardingMethod === "INVITATION" || Boolean(input.invitation),
+        mustChangePassword: false,
+        temporaryPasswordExpiresAt: null,
         roles,
         branches,
       };

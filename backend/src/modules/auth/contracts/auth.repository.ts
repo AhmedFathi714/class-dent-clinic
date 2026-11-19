@@ -1,5 +1,6 @@
 import type {
   AuthContext,
+  IssueTemporaryCredentialInput,
   ActiveSessionSummary,
   AccountMutationResult,
   AccountReferenceData,
@@ -16,9 +17,10 @@ export interface AuthRepository {
   findUserByIdentifier(identifier: string): Promise<AuthUserRecord | null>;
   findUserByEmail(email: string): Promise<AuthUserRecord | null>;
   findUserById(userId: string): Promise<AuthUserRecord | null>;
+  findUserForCredentialToken(kind: "INVITATION" | "RESET", tokenHash: string): Promise<AuthUserRecord | null>;
   getAuthContext(userId: string): Promise<(AuthContext & { isActive: boolean }) | null>;
   getAuthorizationStatus(userId: string, sessionId: string, now: Date): Promise<(AuthContext & { isActive: boolean }) | null>;
-  createRefreshSession(session: RefreshSessionRecord): Promise<void>;
+  createRefreshSession(session: RefreshSessionRecord, expectedPasswordHash: string): Promise<boolean>;
   findRefreshSession(sessionId: string): Promise<RefreshSessionRecord | null>;
   rotateRefreshSession(
     currentSessionId: string,
@@ -33,19 +35,20 @@ export interface AuthRepository {
 
   listAdminUsers(clinicId: string): Promise<AdminUserSummary[]>;
   listActiveSessions(userId: string, clinicId: string, now: Date): Promise<ActiveSessionSummary[] | null>;
-  revokeUserSession(sessionId: string, userId: string, clinicId: string, revokedAt: Date): Promise<boolean>;
-  getAccountReferenceData(clinicId: string): Promise<AccountReferenceData>;
+  revokeUserSession(sessionId: string, userId: string, clinicId: string, revokedAt: Date, actorUserId: string): Promise<boolean>;
+  getAccountReferenceData(clinicId: string, actorUserId: string): Promise<AccountReferenceData>;
   roleIdsBelongToClinic(clinicId: string, roleIds: string[]): Promise<boolean>;
   branchIdsBelongToClinic(clinicId: string, branchIds: string[]): Promise<boolean>;
   userIdentityExists(clinicId: string, username: string, email: string): Promise<boolean>;
   correctInvitedIdentity(input: CorrectInvitedIdentityInput): Promise<InvitedIdentityCorrectionResult | null>;
-  createInvitation(record: OneTimeTokenRecord & { createdByUserId: string }): Promise<void>;
+  createInvitation(record: OneTimeTokenRecord & { createdByUserId: string }): Promise<AuthUserRecord>;
   acceptInvitation(tokenHash: string, passwordHash: string, now: Date): Promise<string | null>;
 
-  createPasswordReset(record: OneTimeTokenRecord): Promise<void>;
+  createPasswordReset(record: OneTimeTokenRecord, actor?: { clinicId: string; actorUserId: string }): Promise<boolean>;
   completePasswordReset(tokenHash: string, passwordHash: string, now: Date): Promise<string | null>;
-  changeOwnPassword(userId: string, passwordHash: string, now: Date): Promise<void>;
-  setUserStatus(userId: string, clinicId: string, status: UserStatus, now: Date): Promise<AccountMutationResult<AdminUserSummary> | null>;
-  setUserRoles(userId: string, clinicId: string, roleIds: string[]): Promise<AccountMutationResult<AdminUserSummary> | null>;
-  setUserBranches(userId: string, clinicId: string, branchIds: string[]): Promise<AccountMutationResult<AdminUserSummary> | null>;
+  changeOwnPassword(userId: string, passwordHash: string, now: Date, expectedPasswordHash: string): Promise<boolean>;
+  issueTemporaryCredential(input: IssueTemporaryCredentialInput): Promise<void>;
+  setUserStatus(userId: string, clinicId: string, status: UserStatus, now: Date, actorUserId: string): Promise<AccountMutationResult<AdminUserSummary> | null>;
+  setUserRoles(userId: string, clinicId: string, roleIds: string[], actorUserId: string): Promise<AccountMutationResult<AdminUserSummary> | null>;
+  setUserBranches(userId: string, clinicId: string, branchIds: string[], actorUserId: string): Promise<AccountMutationResult<AdminUserSummary> | null>;
 }

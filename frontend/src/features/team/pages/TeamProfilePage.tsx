@@ -13,21 +13,23 @@ import { AuthApiError, authApi, type AccountReferenceData, type ActiveSession, t
 import { useAuth } from '../../auth/hooks/useAuth'
 import { doctorApi, employeeApi, TeamApiError } from '../api/teamApi'
 import { calculateAge } from '../model/teamPresentation'
+import { TemporaryCredentialDialog } from '../components/TemporaryCredentialDialog'
 import type { Employee } from '../model/types'
 
 export function TeamProfilePage() {
-  const { employeeId = '' } = useParams(); const navigate = useNavigate(); const client = useQueryClient(); const { accessToken, can } = useAuth(); const [editing, setEditing] = useState(false)
+  const { employeeId = '' } = useParams(); const navigate = useNavigate(); const client = useQueryClient(); const { accessToken, can, currentUser } = useAuth(); const [editing, setEditing] = useState(false)
   const employee = useQuery({ queryKey: ['employee', employeeId], queryFn: () => employeeApi.get(accessToken!, employeeId), enabled: Boolean(accessToken && employeeId) })
   const doctor = useQuery({ queryKey: ['doctor-by-employee', employeeId], queryFn: () => doctorApi.listForEmployee(accessToken!, employeeId), enabled: Boolean(accessToken && employeeId && can('doctors.view')) })
   const reference = useQuery({ queryKey: ['account-reference'], queryFn: () => authApi.accountReferenceData(accessToken!), enabled: Boolean(accessToken && can('users.manage')) })
+  const scopedReference = reference.data && { ...reference.data, branches: reference.data.branches.filter(branch => currentUser?.branches.some(allowed => allowed.id === branch.id)) }
   const refresh = async () => { await Promise.all([client.invalidateQueries({ queryKey: ['employee', employeeId] }), client.invalidateQueries({ queryKey: ['employees'] }), client.invalidateQueries({ queryKey: ['doctor-by-employee', employeeId] })]) }
   if (employee.isLoading) return <div className="page-container"><Card className="p-10 text-center text-sm text-ink-500">جاري تحميل ملف الموظف…</Card></div>
   if (!employee.data) return <div className="page-container"><Card className="p-10 text-center text-danger">تعذر تحميل ملف الموظف.</Card></div>
   const item = employee.data; const doctorProfile = doctor.data?.[0]
   return <div className="page-container space-y-6"><button onClick={() => navigate('/team')} className="flex items-center gap-2 text-sm font-semibold text-ink-600"><ArrowRight className="size-4" />العودة للفريق</button><header className="flex flex-wrap items-end justify-between gap-4"><div><h1 className="text-2xl font-bold">{item.fullName}</h1><p className="mt-2 text-sm text-ink-500">{item.jobTitle || item.department || 'ملف موظف'}</p></div><div className="flex flex-wrap gap-2"><Badge tone={item.employmentStatus === 'ACTIVE' ? 'success' : 'danger'}>{item.employmentStatus === 'ACTIVE' ? 'موظف نشط' : 'موظف غير نشط'}</Badge>{can('employees.update') && <Button variant="secondary" onClick={() => setEditing(!editing)}>{editing ? 'إلغاء التعديل' : 'تعديل الملف'}</Button>}</div></header>
-    {editing && <EmployeeEdit employee={item} reference={reference.data} onSaved={async () => { setEditing(false); await refresh() }} />}
+    {editing && <EmployeeEdit employee={item} reference={scopedReference} onSaved={async () => { setEditing(false); await refresh() }} />}
     <div className="grid gap-5 xl:grid-cols-2"><Section icon={<UserRound />} title="المعلومات الشخصية"><Details items={[["الاسم الكامل", item.fullName], ["تاريخ الميلاد", date(item.dateOfBirth)], ["العمر", calculateAge(item.dateOfBirth) === null ? '—' : `${calculateAge(item.dateOfBirth)} سنة`], ["الهاتف", item.phone || '—']]} /></Section><Section icon={<BriefcaseBusiness />} title="بيانات العمل"><Details items={[["المسمى الوظيفي", item.jobTitle || '—'], ["القسم", item.department || '—'], ["تاريخ التعيين", date(item.hireDate)], ["فروع العمل", item.workBranches.map((b) => b.name).join('، ') || '—']]} /></Section></div>
-    {item.account && <AccountSection employee={item} reference={reference.data} onUpdated={refresh} />}
+    {item.account && <AccountSection employee={item} reference={scopedReference} onUpdated={refresh} />}
     {doctorProfile ? <DoctorSection doctor={doctorProfile} onUpdated={refresh} /> : can('doctors.manage') ? <DoctorActivationAction employee={item} onUpdated={refresh} /> : null}
     <div className="flex flex-wrap gap-2">{item.employmentStatus === 'ACTIVE' && can('employees.deactivate') ? <Button className="bg-danger hover:bg-danger/90" onClick={() => void employmentAction(false)}>تعطيل الموظف</Button> : item.employmentStatus === 'INACTIVE' && can('employees.reactivate') ? <Button onClick={() => void employmentAction(true)}>إعادة تفعيل الموظف</Button> : null}</div>
   </div>
@@ -40,6 +42,7 @@ function EmployeeEdit({ employee, reference, onSaved }: { employee: Employee; re
 function AccountSection({ employee, reference, onUpdated }: { employee: Employee; reference?: AccountReferenceData; onUpdated: () => Promise<void> }) {
   const { accessToken, can } = useAuth()
   const account = employee.account!
+  const [temporaryOpen, setTemporaryOpen] = useState(false)
   const [roles, setRoles] = useState(account.roles.map((role) => role.id))
   const [branches, setBranches] = useState(account.branches.map((branch) => branch.id))
   useEffect(() => {
@@ -57,7 +60,7 @@ function AccountSection({ employee, reference, onUpdated }: { employee: Employee
         }
       : kind === 'reset'
         ? { title: 'إرسال رابط إعادة تعيين كلمة المرور؟', description: 'سيصل للموظف رابط آمن لاختيار كلمة مرور جديدة.', confirmLabel: 'إرسال الرابط', tone: 'warning' as const }
-        : { title: 'إعادة إرسال الدعوة؟', description: 'سيتم إلغاء الدعوة السابقة وإرسال رابط دعوة جديد.', confirmLabel: 'إرسال الدعوة', tone: 'warning' as const }
+        : { title: 'إعادة إرسال الدعوة؟', description: `تأكدت من ملكية الموظف للبريد ${account.email} وصحة العنوان. سيتم إلغاء الدعوة السابقة وإرسال رابط جديد لهذا العنوان.`, confirmLabel: 'إرسال الدعوة', tone: 'warning' as const }
     if (!await confirmAction(copy)) return
     try {
       if (kind === 'status') await authApi.setUserStatus(accessToken!, account.id, account.status === 'DISABLED')
@@ -72,11 +75,14 @@ function AccountSection({ employee, reference, onUpdated }: { employee: Employee
 
   return <Section icon={<ShieldCheck />} title="حساب النظام">
     <Details items={[["اسم المستخدم", account.username], ["البريد الإلكتروني", account.email], ["حالة الحساب", account.status], ["الأدوار", account.roles.map((role) => role.code).join('، ')], ["فروع الدخول", account.branches.map((branch) => branch.name).join('، ')]]} />
+    <p className="mt-4 text-sm font-semibold">{account.mustChangePassword ? 'في انتظار تغيير كلمة المرور المؤقتة' : account.status === 'INVITED' ? 'لم يبدأ استخدام الحساب بعد' : 'لا يوجد تغيير إلزامي لكلمة المرور'}</p>
+    {temporaryOpen && <TemporaryCredentialDialog account={account} onClose={() => setTemporaryOpen(false)} onUpdated={onUpdated} />}
     {can('users.manage') && <div className="mt-5 space-y-4 border-t border-black/10 pt-4">
-      {account.status === 'INVITED' && <InvitedIdentityCorrection account={account} accessToken={accessToken!} onUpdated={onUpdated} />}
+      {(account.status === 'INVITED' || (account.status === 'ACTIVE' && account.mustChangePassword)) && <InvitedIdentityCorrection account={account} accessToken={accessToken!} onUpdated={onUpdated} />}
       <div className="flex flex-wrap gap-2">
-        {account.status === 'INVITED' && <Button size="sm" variant="secondary" onClick={() => void action('invite')}>إعادة إرسال الدعوة</Button>}
-        {['ACTIVE', 'LOCKED'].includes(account.status) && <Button size="sm" variant="secondary" icon={<KeyRound className="size-4" />} onClick={() => void action('reset')}>إعادة تعيين كلمة المرور</Button>}
+        {(account.status === 'INVITED' || account.mustChangePassword) && employee.employmentStatus === 'ACTIVE' && account.status !== 'DISABLED' && <Button size="sm" variant="secondary" onClick={() => setTemporaryOpen(true)}>{account.mustChangePassword ? 'إعادة إصدار كلمة مرور مؤقتة' : 'إصدار كلمة مرور مؤقتة'}</Button>}
+        {account.status === 'INVITED' && account.canResendInvitation === true && <Button size="sm" variant="secondary" onClick={() => void action('invite')}>إعادة إرسال الدعوة</Button>}
+        {!account.mustChangePassword && ['ACTIVE', 'LOCKED'].includes(account.status) && <Button size="sm" variant="secondary" icon={<KeyRound className="size-4" />} onClick={() => void action('reset')}>إعادة تعيين كلمة المرور</Button>}
         <Button size="sm" variant="secondary" onClick={() => void action('status')}>{account.status === 'DISABLED' ? 'تفعيل حساب النظام' : 'تعطيل حساب النظام'}</Button>
       </div>
       {reference && <>
@@ -99,14 +105,9 @@ function InvitedIdentityCorrection({ account, accessToken, onUpdated }: { accoun
     onSuccess: async () => {
       setMessage('')
       await onUpdated()
-      await showSuccess('تم تصحيح بيانات الحساب وإرسال دعوة جديدة')
+      await showSuccess('تم حفظ تصحيح بيانات الحساب بدون إرسال بريد')
     },
     onError: async (error) => {
-      if (error instanceof AuthApiError && error.code === 'AUTH_INVITATION_DELIVERY_FAILED') {
-        await onUpdated()
-        setMessage('تم حفظ التصحيح وإلغاء الروابط القديمة، لكن تعذر إرسال الدعوة. استخدم «إعادة إرسال الدعوة» للمحاولة بأمان.')
-        return
-      }
       setMessage(error instanceof AuthApiError && error.code === 'AUTH_USER_EXISTS'
         ? 'البريد الإلكتروني أو اسم المستخدم مستخدم بالفعل في حساب آخر.'
         : 'تعذر تصحيح بيانات الحساب. راجع القيم وحاول مرة أخرى.')
@@ -115,14 +116,14 @@ function InvitedIdentityCorrection({ account, accessToken, onUpdated }: { accoun
 
   return <form className="rounded-xl border border-amber-300/60 bg-amber-50/70 p-4" onSubmit={(event: FormEvent) => { event.preventDefault(); mutation.mutate() }}>
     <h3 className="text-sm font-bold text-ink-950">تصحيح بيانات الحساب قبل التفعيل</h3>
-    <p className="mt-1 text-xs leading-5 text-ink-600">سيتم إلغاء كل روابط الدعوة وإعادة تعيين كلمة المرور السابقة، ثم إرسال دعوة جديدة للعنوان المصحح.</p>
+    <p className="mt-1 text-xs leading-5 text-ink-600">حفظ البيانات بدون إرسال بريد أو تغيير كلمة المرور المؤقتة. عند تغيير البريد تُلغى روابط البريد القديمة. للحسابات التي بدأت بدعوة، إرسال دعوة جديدة إجراء منفصل بعد التحقق من العنوان.</p>
     <div className="mt-4 grid gap-3 sm:grid-cols-2">
       <Input id="invited-account-email" label="البريد الإلكتروني المصحح" type="email" autoComplete="off" required value={form.email} onChange={(event) => setForm({ ...form, email: event.target.value })} />
       <Input id="invited-account-username" label="اسم المستخدم المصحح" autoComplete="off" required value={form.username} onChange={(event) => setForm({ ...form, username: event.target.value })} />
     </div>
     {message && <p className="mt-3 text-sm font-semibold text-danger" role="alert">{message}</p>}
     <Button className="mt-4" size="sm" type="submit" disabled={mutation.isPending || (form.email === account.email && form.username === account.username)}>
-      {mutation.isPending ? 'جاري الحفظ…' : 'حفظ التصحيح وإرسال دعوة جديدة'}
+      {mutation.isPending ? 'جاري الحفظ…' : 'حفظ التصحيح'}
     </Button>
   </form>
 }

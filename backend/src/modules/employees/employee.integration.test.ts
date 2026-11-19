@@ -67,7 +67,7 @@ describe.skipIf(!runDatabaseTests)("Employee PostgreSQL integration", () => {
   let createdUserId: string;
 
   const ownerContext = (permissions = ["employees.view", "employees.create", "employees.update", "employees.deactivate", "employees.reactivate"]): AuthContext => ({
-    user: { id: actorUserId, username: "employee.test.owner", email: "employee.test.owner@example.invalid", name: "Test Owner", initials: "T", status: "ACTIVE" },
+    user: { mustChangePassword: false, temporaryPasswordExpiresAt: null, id: actorUserId, username: "employee.test.owner", email: "employee.test.owner@example.invalid", name: "Test Owner", initials: "T", status: "ACTIVE" },
     clinic: { id: clinicA, name: "Employee Test Clinic" },
     branches: [{ id: branchA, name: "Branch A" }, { id: branchA2, name: "Branch A2" }],
     roles: ["OWNER"],
@@ -115,7 +115,7 @@ describe.skipIf(!runDatabaseTests)("Employee PostgreSQL integration", () => {
       status: "ACTIVE",
     });
     await db("user_roles").insert({ clinic_id: clinicA, user_id: actorUserId, role_id: ownerRole });
-    await db("user_branches").insert({ clinic_id: clinicA, user_id: actorUserId, branch_id: branchA });
+    await db("user_branches").insert([{ clinic_id: clinicA, user_id: actorUserId, branch_id: branchA }, { clinic_id: clinicA, user_id: actorUserId, branch_id: branchA2 }]);
     await db("employees").insert({
       id: actorEmployeeId,
       clinic_id: clinicA,
@@ -236,7 +236,11 @@ describe.skipIf(!runDatabaseTests)("Employee PostgreSQL integration", () => {
       .rejects.toMatchObject({ statusCode: 404 });
     const employee = await service.get(ownerContext(), createdEmployeeId);
     expect(employee.account).toMatchObject({ id: createdUserId, username: "employee.101" });
-    expect(JSON.stringify(employee)).not.toMatch(/password|token|salary/i);
+    const { mustChangePassword, temporaryPasswordExpiresAt, ...accountWithoutOnboardingState } = employee.account!;
+    expect(mustChangePassword).toBe(false);
+    expect(temporaryPasswordExpiresAt).toBeNull();
+    // Only these two explicit non-secret state fields may contain "password" in their names.
+    expect(JSON.stringify({ ...employee, account: accountWithoutOnboardingState })).not.toMatch(/password|token|salary/i);
   });
 
   it("commits provisioning before invitation delivery and leaves resendable INVITED state", async () => {
@@ -269,7 +273,7 @@ describe.skipIf(!runDatabaseTests)("Employee PostgreSQL integration", () => {
     expect(inactive.employmentStatus).toBe("INACTIVE");
     expect((await db("users").select("status").where({ id: createdUserId }).first()).status).toBe("DISABLED");
     expect(await db("auth_sessions").where({ user_id: createdUserId }).whereNull("revoked_at").first()).toBeUndefined();
-    const blocked = await new KnexAuthRepository().setUserStatus(createdUserId, clinicA, "ACTIVE", new Date());
+    const blocked = await new KnexAuthRepository().setUserStatus(createdUserId, clinicA, "ACTIVE", new Date(), actorUserId);
     expect(blocked).toEqual({ blockedReason: "EMPLOYEE_INACTIVE" });
     const active = await service.reactivate(ownerContext(), createdEmployeeId);
     expect(active.employmentStatus).toBe("ACTIVE");
@@ -411,6 +415,8 @@ describe.skipIf(!runDatabaseTests)("Employee PostgreSQL integration", () => {
   it("serializes concurrent Owner archival and always preserves one active Owner", async () => {
     const second = await service.createWithAccount(ownerContext(), {
       ...validInput("second-owner"),
+      workBranchIds: [branchA, branchA2],
+      accessBranchIds: [branchA, branchA2],
       fullName: "Second Owner Fixture",
       username: "owner.second.fixture",
       email: "owner.second.fixture@example.invalid",
@@ -437,7 +443,11 @@ describe.skipIf(!runDatabaseTests)("Employee PostgreSQL integration", () => {
     ]);
     expect(outcomes.filter((result) => result.status === "fulfilled")).toHaveLength(1);
     expect(outcomes.filter((result) => result.status === "rejected")).toHaveLength(1);
-    expect(outcomes.find((result) => result.status === "rejected")).toMatchObject({ reason: { code: "EMPLOYEE_LAST_OWNER_PROTECTED" } });
+    // The losing request now fails live authorization after its actor is deactivated.
+    expect(outcomes.find((result) => result.status === "rejected")).toMatchObject({ reason: { code: "AUTH_FORBIDDEN" } });
+    const survivor = await db("users").where({clinic_id: clinicA, status: "ACTIVE"}).whereIn("id", [actorUserId, second.account.id]).first("id");
+    await expect(service.deactivate(survivor.id === actorUserId ? ownerContext() : secondContext, survivor.id === actorUserId ? actorEmployeeId : second.employee.id))
+      .rejects.toMatchObject({code: "EMPLOYEE_LAST_OWNER_PROTECTED"});
     const activeOwners = await db("users as account")
       .join("user_roles", "user_roles.user_id", "account.id")
       .join("roles", "roles.id", "user_roles.role_id")

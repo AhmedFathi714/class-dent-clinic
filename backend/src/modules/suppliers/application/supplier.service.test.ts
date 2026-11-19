@@ -4,7 +4,7 @@ import type { AuthContext } from "../../auth/auth.types";
 import { SupplierService } from "./supplier.service";
 
 const context = (): AuthContext => ({
-  user: { id: randomUUID(), username: "supplier.fixture", email: "supplier.fixture@example.invalid", name: "Supplier Fixture", initials: "SF", status: "ACTIVE" },
+  user: { mustChangePassword: false, temporaryPasswordExpiresAt: null, id: randomUUID(), username: "supplier.fixture", email: "supplier.fixture@example.invalid", name: "Supplier Fixture", initials: "SF", status: "ACTIVE" },
   clinic: { id: randomUUID(), name: "Fixture" },
   branches: [{ id: randomUUID(), name: "Fixture Branch" }],
   roles: ["OWNER"],

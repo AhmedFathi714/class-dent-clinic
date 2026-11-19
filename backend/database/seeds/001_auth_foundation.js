@@ -226,6 +226,22 @@ const roleDefinitions = [
   { code: "FINANCE_VIEWER", name: "مراجع مالي" },
 ];
 
+// Reference-only export for clean release initialization. Importing this module
+// never invokes the development seed or creates any demonstration identities.
+exports.authorizationCatalog = {
+  permissions,
+  roles: roleDefinitions,
+  // Owner uses all registered active permissions, including those added by migrations.
+  ownerPermissionExclusions: ["finance.viewer.read"],
+  grants: {
+    RECEPTION: receptionPermissions,
+    DOCTOR: doctorPermissions,
+    CALL_CENTER: callCenterPermissions,
+    CONFIRMATION_AGENT: confirmationAgentPermissions,
+    FINANCE_VIEWER: ["finance.viewer.read"],
+  },
+};
+
 /** @param {import('knex').Knex} knex */
 exports.seed = async function seed(knex) {
   if (process.env.NODE_ENV === "production") {

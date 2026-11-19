@@ -10,6 +10,10 @@ interface ApiErrorEnvelope {
 }
 
 export interface ManagedUser {
+  onboardingMethod?: 'TEMPORARY_PASSWORD' | 'INVITATION' | null
+  canResendInvitation?: boolean
+  mustChangePassword?: boolean
+  temporaryPasswordExpiresAt?: string | null
   id: string
   username: string
   email: string
@@ -87,6 +91,9 @@ function refreshSession() {
 }
 
 export const authApi = {
+  issueTemporaryCredential: (accessToken: string, userId: string, input: { emailVerified: boolean; handoffConfirmed: boolean; reason: string }) => request<{ temporaryPassword: string; expiresAt: string }>(`/users/${userId}/temporary-credential`, {
+    method: 'POST', headers: { Authorization: `Bearer ${accessToken}` }, body: JSON.stringify(input), cache: 'no-store',
+  }),
   login: (identifier: string, password: string) => request<AuthResponse>('/login', {
     method: 'POST',
     body: JSON.stringify({ identifier, password }),

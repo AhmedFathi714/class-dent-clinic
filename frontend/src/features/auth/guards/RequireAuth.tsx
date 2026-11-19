@@ -2,6 +2,7 @@ import type { ReactNode } from 'react'
 import { Navigate, useLocation } from 'react-router-dom'
 import { BrandMark } from '../../../shared/components/BrandMark'
 import { useAuth } from '../hooks/useAuth'
+import { ChangePasswordPage } from '../pages/ChangePasswordPage'
 
 export function RequireAuth({ children }: { children: ReactNode }) {
   const { currentUser, isLoading, authorizationFreshness, retryAuthorization } = useAuth()
@@ -19,6 +20,7 @@ export function RequireAuth({ children }: { children: ReactNode }) {
   }
 
   if (!currentUser) return <Navigate to="/login" replace state={{ from: location.pathname }} />
+  if (currentUser.mustChangePassword) return <ChangePasswordPage forced />
   const checking = authorizationFreshness === 'FOREGROUND_BLOCKED'
   const unavailable = authorizationFreshness === 'TEMPORARILY_UNAVAILABLE' || authorizationFreshness === 'STALE_BLOCKED'
   const privateContentBlocked = checking || unavailable

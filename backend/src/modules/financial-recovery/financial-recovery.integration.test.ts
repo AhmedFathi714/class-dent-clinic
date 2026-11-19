@@ -18,7 +18,7 @@ describe.skipIf(!enabled)('Financial recovery envelopes PostgreSQL integration',
   let executeCount = 0
   const now = new Date('2026-11-06T10:00:00.000Z')
   const context = (userId = receptionId, branches = [branchId], permissions = ['payments.create']): AuthContext => ({
-    user: { id: userId, username: 'fixture', email: 'fixture@example.invalid', name: 'Fixture', initials: 'F', status: 'ACTIVE' },
+    user: { mustChangePassword: false, temporaryPasswordExpiresAt: null, id: userId, username: 'fixture', email: 'fixture@example.invalid', name: 'Fixture', initials: 'F', status: 'ACTIVE' },
     clinic: { id: clinicId, name: 'Synthetic Clinic' },
     branches: branches.map((id) => ({ id, name: 'Synthetic Branch' })),
     roles: userId === ownerId ? ['OWNER'] : ['RECEPTION'],

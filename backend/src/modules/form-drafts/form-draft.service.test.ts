@@ -4,7 +4,7 @@ import type { AuthContext } from '../auth/auth.types'
 import { FormDraftService } from './form-draft.service'
 
 const context = (permissions = ['appointments.create']): AuthContext => ({
-  user: { id: randomUUID(), username: 'fixture', email: 'fixture@example.invalid', name: 'Fixture', initials: 'F', status: 'ACTIVE' },
+  user: { mustChangePassword: false, temporaryPasswordExpiresAt: null, id: randomUUID(), username: 'fixture', email: 'fixture@example.invalid', name: 'Fixture', initials: 'F', status: 'ACTIVE' },
   clinic: { id: randomUUID(), name: 'Fixture Clinic' },
   branches: [{ id: randomUUID(), name: 'Fixture Branch' }],
   roles: ['RECEPTION'],

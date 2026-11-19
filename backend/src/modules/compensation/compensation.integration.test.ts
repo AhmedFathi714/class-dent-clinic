@@ -19,7 +19,7 @@ describe.skipIf(!enabled)("Deferred Compensation PostgreSQL contract", () => {
   let today = "";
 
   const context = (): AuthContext => ({
-    user: { id: ownerId, username: "uat2.compensation", email: "uat2.compensation@example.invalid", name: "UAT2 Compensation", initials: "U", status: "ACTIVE" },
+    user: { mustChangePassword: false, temporaryPasswordExpiresAt: null, id: ownerId, username: "uat2.compensation", email: "uat2.compensation@example.invalid", name: "UAT2 Compensation", initials: "U", status: "ACTIVE" },
     clinic: { id: clinicId, name: "Class Dent" },
     branches: [{ id: branchId, name: "UAT2 Payroll" }],
     roles: ["OWNER"],

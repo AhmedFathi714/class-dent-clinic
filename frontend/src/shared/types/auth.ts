@@ -145,6 +145,8 @@ export interface CurrentUser {
   name: string
   initials: string
   status: UserStatus
+  mustChangePassword?: boolean
+  temporaryPasswordExpiresAt?: string | null
   roles: UserRole[]
   permissions: Permission[]
   clinic: {
@@ -158,7 +160,7 @@ export interface CurrentUser {
 }
 
 export interface AuthResponse {
-  user: Pick<CurrentUser, 'id' | 'username' | 'email' | 'name' | 'initials' | 'status'>
+  user: Pick<CurrentUser, 'id' | 'username' | 'email' | 'name' | 'initials' | 'status' | 'mustChangePassword' | 'temporaryPasswordExpiresAt'>
   clinic: CurrentUser['clinic']
   branches: CurrentUser['branches']
   roles: UserRole[]

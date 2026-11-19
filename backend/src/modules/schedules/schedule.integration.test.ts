@@ -71,7 +71,7 @@ describe.skipIf(!enabled)("Doctor Schedule PostgreSQL integration", () => {
   let firstVersionId = ""; let exceptionId = ""; let availableOverrideId = "";
 
   const context = (permissions = ["doctor_schedules.view", "doctor_schedules.manage", "doctor_schedule_exceptions.manage"]): AuthContext => ({
-    user: { id: actorId, username: "schedule.owner", email: "schedule.owner@example.invalid", name: "Schedule Owner", initials: "S", status: "ACTIVE" },
+    user: { mustChangePassword: false, temporaryPasswordExpiresAt: null, id: actorId, username: "schedule.owner", email: "schedule.owner@example.invalid", name: "Schedule Owner", initials: "S", status: "ACTIVE" },
     clinic: { id: clinicA, name: "Schedule A" }, branches: [{ id: branchA, name: "A" }, { id: branchA2, name: "A2" }], roles: ["OWNER"], permissions,
   });
   const interval = (branchId = branchA, weekdayIso = 1, startMinute = 960, endMinute = 1320) => ({ branchId, weekdayIso, startMinute, endMinute });
@@ -101,7 +101,7 @@ describe.skipIf(!enabled)("Doctor Schedule PostgreSQL integration", () => {
       { id: restrictedRoleId, clinic_id: clinicA, code: "FINANCE_VIEWER", name: "Restricted Viewer" },
     ]);
     const permissionRows = await db("permissions").select("id", "code").whereIn("code", [
-      "appointments.create", "appointments.reschedule", "appointments.outcome.correct",
+      "users.manage", "appointments.create", "appointments.reschedule", "appointments.outcome.correct",
       "doctor_schedules.view", "doctor_schedules.manage", "doctor_schedule_exceptions.manage",
     ]);
     await db("role_permissions").insert(permissionRows.map((permission) => ({ clinic_id: clinicA, role_id: schedulerRoleId, permission_id: permission.id })));
@@ -115,6 +115,8 @@ describe.skipIf(!enabled)("Doctor Schedule PostgreSQL integration", () => {
       { clinic_id: clinicA, user_id: ownerGuardUserId, role_id: schedulerRoleId },
     ]);
     await db("user_branches").insert([
+      { clinic_id: clinicA, user_id: ownerGuardUserId, branch_id: branchA },
+      { clinic_id: clinicA, user_id: ownerGuardUserId, branch_id: branchA2 },
       { clinic_id: clinicA, user_id: actorId, branch_id: branchA },
       { clinic_id: clinicA, user_id: actorId, branch_id: branchA2 },
     ]);
@@ -137,6 +139,7 @@ describe.skipIf(!enabled)("Doctor Schedule PostgreSQL integration", () => {
   });
 
   afterAll(async () => {
+    await db("security_audit_events").whereIn("clinic_id", [clinicA, clinicB]).delete();
     await db("appointment_outcome_corrections").whereIn("clinic_id", [clinicA, clinicB]).delete();
     await db("appointment_history").whereIn("clinic_id", [clinicA, clinicB]).delete();
     await db("appointments").whereIn("clinic_id", [clinicA, clinicB]).delete();
@@ -459,7 +462,7 @@ describe.skipIf(!enabled)("Doctor Schedule PostgreSQL integration", () => {
     });
     try {
       await barrier.reached;
-      await auth.setUserRoles(actorId, clinicA, [restrictedRoleId]);
+      await auth.setUserRoles(actorId, clinicA, [restrictedRoleId], ownerGuardUserId);
       barrier.release();
       await expect(booking).rejects.toMatchObject({ statusCode: 403, code: "AUTH_FORBIDDEN" });
       expect(await db("appointments").where({ clinic_id: clinicA, idempotency_key: key })).toHaveLength(0);
@@ -484,7 +487,7 @@ describe.skipIf(!enabled)("Doctor Schedule PostgreSQL integration", () => {
     });
     try {
       await barrier.reached;
-      await auth.setUserBranches(actorId, clinicA, [branchA2]);
+      await auth.setUserBranches(actorId, clinicA, [branchA2], ownerGuardUserId);
       barrier.release();
       await expect(booking).rejects.toMatchObject({ statusCode: 403, code: "AUTH_FORBIDDEN" });
       expect(await db("appointments").where({ clinic_id: clinicA, idempotency_key: key })).toHaveLength(0);
@@ -506,7 +509,7 @@ describe.skipIf(!enabled)("Doctor Schedule PostgreSQL integration", () => {
     const mutation = journey.reschedule(context(["appointments.reschedule"]), appointmentId, { expectedVersion: 1, branchId: branchA, doctorId, startsLocal: "2026-10-12T21:00", reason: "Synthetic revoked authorization" });
     try {
       await barrier.reached;
-      await auth.setUserRoles(actorId, clinicA, [restrictedRoleId]);
+      await auth.setUserRoles(actorId, clinicA, [restrictedRoleId], ownerGuardUserId);
       barrier.release();
       await expect(mutation).rejects.toMatchObject({ statusCode: 403, code: "AUTH_FORBIDDEN" });
       expect(await db("appointments").where({ id: appointmentId }).first()).toMatchObject({ version: 1, planned_start_at: originalStart, planned_end_at: originalEnd });
@@ -526,7 +529,7 @@ describe.skipIf(!enabled)("Doctor Schedule PostgreSQL integration", () => {
     const mutation = journey.correctOutcome(context(["appointments.outcome.correct"]), appointmentId, { expectedVersion: 1, reason: "Synthetic correction" });
     try {
       await barrier.reached;
-      await auth.setUserBranches(actorId, clinicA, [branchA2]);
+      await auth.setUserBranches(actorId, clinicA, [branchA2], ownerGuardUserId);
       barrier.release();
       await expect(mutation).rejects.toMatchObject({ statusCode: 403, code: "AUTH_FORBIDDEN" });
       expect(await db("appointments").where({ id: appointmentId }).first()).toMatchObject({ outcome: "CANCELLED", version: 1 });
@@ -547,7 +550,7 @@ describe.skipIf(!enabled)("Doctor Schedule PostgreSQL integration", () => {
     });
     try {
       await barrier.reached;
-      const revocation = auth.setUserBranches(actorId, clinicA, [branchA2]);
+      const revocation = auth.setUserBranches(actorId, clinicA, [branchA2], ownerGuardUserId);
       await Promise.resolve();
       barrier.release();
       await expect(booking).resolves.toMatchObject({ patientId, doctorId, branchId: branchA });
@@ -592,11 +595,11 @@ describe.skipIf(!enabled)("Doctor Schedule PostgreSQL integration", () => {
     await db("patients").insert({ id: patientId, clinic_id: clinicA, file_number: `SC-${patientId.slice(0,6)}`, full_name: "Disabled Replay Fixture", phone: "01000000017", normalized_phone: "201000000017", status: "ACTIVE", created_by: actorId });
     try {
       await expect(journey.createAppointment(context(["appointments.create"]), bookingInput)).resolves.toMatchObject({ patientId, branchId: branchA });
-      await expect(auth.setUserStatus(actorId, clinicA, "DISABLED", now)).resolves.toMatchObject({ value: expect.objectContaining({ status: "DISABLED" }) });
+      await expect(auth.setUserStatus(actorId, clinicA, "DISABLED", now, ownerGuardUserId)).resolves.toMatchObject({ value: expect.objectContaining({ status: "DISABLED" }) });
       await expect(journey.createAppointment(context(["appointments.create"]), bookingInput)).rejects.toMatchObject({ statusCode: 403, code: "AUTH_FORBIDDEN" });
       expect(await db("appointments").where({ clinic_id: clinicA, idempotency_key: key })).toHaveLength(1);
     } finally {
-      await auth.setUserStatus(actorId, clinicA, "ACTIVE", now);
+      await auth.setUserStatus(actorId, clinicA, "ACTIVE", now, ownerGuardUserId);
       const ids = db("appointments").select("id").where({ clinic_id: clinicA, idempotency_key: key });
       await db("appointment_history").where({ clinic_id: clinicA }).whereIn("appointment_id", ids).delete();
       await db("appointments").where({ clinic_id: clinicA, idempotency_key: key }).delete();

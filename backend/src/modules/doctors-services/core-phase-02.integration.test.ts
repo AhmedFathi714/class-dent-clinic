@@ -42,7 +42,7 @@ describe.skipIf(!enabled)("Doctor and Service PostgreSQL integration", () => {
       "services.manage",
     ],
   ): AuthContext => ({
-    user: {
+    user: { mustChangePassword: false, temporaryPasswordExpiresAt: null,
       id: actorId,
       username: "core2.owner",
       email: "core2.owner@example.invalid",

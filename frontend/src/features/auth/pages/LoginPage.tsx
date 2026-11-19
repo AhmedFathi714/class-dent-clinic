@@ -27,12 +27,13 @@ export function LoginPage() {
     try {
       const user = await login(identifier.trim(), password)
       const requestedPath = (location.state as { from?: string } | null)?.from
-      const destination = requestedPath && requestedPath !== '/login'
+      const destination = user.mustChangePassword ? '/account/change-password' : requestedPath && requestedPath !== '/login'
         ? requestedPath
         : defaultWorkspace(user.permissions)
       navigate(destination, { replace: true })
     } catch (loginError) {
       if (loginError instanceof AuthApiError && loginError.code === 'AUTH_ACCOUNT_LOCKED') setError('الحساب مقفول. تواصل مع مدير النظام لإعادة تنشيطه.')
+      else if (loginError instanceof AuthApiError && loginError.code === 'AUTH_TEMPORARY_PASSWORD_EXPIRED') setError('انتهت صلاحية كلمة المرور المؤقتة. اطلب من Owner إصدار كلمة مرور مؤقتة جديدة.')
       else if (loginError instanceof AuthApiError && loginError.code === 'AUTH_ACCOUNT_DISABLED') setError('الحساب معطّل. تواصل مع مدير النظام.')
       else setError(loginError instanceof AuthApiError && loginError.status === 401
         ? 'بيانات الدخول غير صحيحة. راجع اسم المستخدم وكلمة المرور.'

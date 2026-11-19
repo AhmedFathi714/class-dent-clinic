@@ -1,0 +1,20 @@
+# Staff onboarding and clean release implementation plan
+
+Goal: extend existing Auth with Owner-issued 48-hour temporary credentials and mandatory password change; prepare an empty launch candidate without inventing staff identities.
+
+Base: c3371b83978c008a8836cd89b227b12eaa50dfa6. Only this new worktree may change. No commits, staging, deployment or existing UAT/database changes.
+
+Architecture: reuse existing employee/account provisioning, AuthService, repository/session validation and React auth provider. Add one forward migration for credential state. No parallel authentication system. Retain invitation onboarding as existing alternative; manual temporary issuance sends no email. Owner explicitly attests verified email and authorized handoff, password returned only in issuance response, never retrievable. Require a single assigned role for alternating staff in operational procedure; Owner can change role per shift using existing live revocation.
+
+Disaster review: every protected HTTP business route must reject restricted sessions, including direct API requests and status/refresh races. Internal application services trust the authenticated context supplied by the route; any future non-HTTP entry point must apply the same forced-change guard. Expired credentials fail closed. Concurrent issue/change must compare the stored credential under lock, revoke sessions and consume outstanding tokens atomically. Audit must commit with credential mutation. Disabled/inactive identities cannot be implicitly enabled. Never issue temporary credentials to the last usable Owner or permit self-reset lockout. New password hashing must preserve legacy verification without truncating Unicode/long secrets. Do not send credentials to external services or store plaintext. Clean initialization must reject non-empty targets and never run demo seeds.
+
+- [x] Authentication slice: RED integration/unit tests for issue/login/restriction/expiry/reissue/atomic password change; minimal migration, repository/service/controllers and employee manual-handoff creation mode; GREEN tests.
+- [x] Password slice: RED tests for 15 Unicode code points, 64+ characters, passphrases/spaces, blocklist and legacy hash compatibility; implement bounded policy and secure long-password hashing behind existing PasswordHasher; GREEN tests.
+- [x] UI slice: existing account management gets explicit one-time manual issuance and status; RequireAuth blocks all workspaces until forced change; shared password guidance; tests and real-browser onboarding.
+- [x] Clean environment: fresh disposable PostgreSQL, migrate all versions, initialize verified foundation only, no users without verified identifiers; retain separate synthetic test DB for role/empty-state verification. Produce roster/provisioning/config/backup runbook.
+- [x] Verification: fresh/upgrade migrations, focused and broader auth/security/finance/clinical suites, frontend tests/build/lint, browser first-login and URL manipulation; source/migration manifests and independent security review.
+
+Confirmed configuration: one Class Dent clinic and MAIN / فيصل branch, verified against user-approved product identity and historical migration. Missing launch inputs: all eight verified emails, full names for Employee A/B, final account identifiers and approved doctor hours/effective dates, approved service/catalog/pricing configuration, domain/TLS/SMTP and production secrets. Real provisioning additionally requires the approved first-Owner recipient handoff workstation/tool and the production provisioning review gate. No invented records. Known days are planning information, not enabled schedules.
+
+
+Final verification evidence is external to source under `/Users/ahmedfathi/.codex/recovery-rehearsals/staff-onboarding-20261118`; the final QA handoff and manifest there define the precise candidate. Independent formal QA and source commit authorization remain pending. Current clean candidate contains no staff accounts or business data; synthetic onboarding/role/browser fixtures are in separate databases. Production deployment and real eight-person activation are not claimed complete.

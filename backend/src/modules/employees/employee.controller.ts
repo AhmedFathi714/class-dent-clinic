@@ -10,7 +10,7 @@ import {
 
 const CREATE_FIELDS = [
   "fullName", "phone", "dateOfBirth", "hireDate", "jobTitle", "department",
-  "workBranchIds", "email", "username", "roleIds", "accessBranchIds",
+  "workBranchIds", "email", "username", "roleIds", "accessBranchIds", "onboardingMethod",
 ];
 const UPDATE_FIELDS = [
   "fullName", "phone", "dateOfBirth", "hireDate", "jobTitle", "department", "workBranchIds", "expectedVersion",

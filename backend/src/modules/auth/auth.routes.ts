@@ -23,6 +23,7 @@ export function createAuthRouter(dependencies: AuthRouterDependencies): Router {
   const accounts = new AccountAdminController(accountAdminService);
   const router = Router();
   const authenticated = requireAuth(authService);
+  const restrictedAuth = requireAuth(authService, { allowPasswordChangeRequired: true });
   const manageUsers = requirePermission("users.manage");
 
   router.post("/login", authRateLimit(rateLimiter, {
@@ -32,14 +33,16 @@ export function createAuthRouter(dependencies: AuthRouterDependencies): Router {
     key: (request) => `${requestIp(request)}:${String(request.body?.identifier ?? "").trim().toLowerCase()}`,
   }), auth.login);
   router.post("/refresh", authRateLimit(rateLimiter, { action: "REFRESH", limit: 60, windowMs: minutes(15) }), auth.refresh);
-  router.post("/logout", authenticated, auth.logout);
-  router.get("/me", authenticated, auth.me);
+  router.post("/logout", restrictedAuth, auth.logout);
+  router.get("/me", restrictedAuth, auth.me);
   router.get("/status", auth.status);
 
   router.post("/invitations/accept", authRateLimit(rateLimiter, { action: "ACCEPT_INVITATION", limit: 5, windowMs: minutes(15) }), auth.acceptInvitation);
   router.post("/forgot-password", authRateLimit(rateLimiter, { action: "FORGOT_PASSWORD", limit: 5, windowMs: minutes(60) }), auth.requestForgotPassword);
   router.post("/reset-password", authRateLimit(rateLimiter, { action: "RESET_PASSWORD", limit: 5, windowMs: minutes(15) }), auth.completePasswordReset);
-  router.post("/change-password", authenticated, authRateLimit(rateLimiter, { action: "CHANGE_PASSWORD", limit: 5, windowMs: minutes(15) }), auth.changeOwnPassword);
+  router.post("/change-password", restrictedAuth, authRateLimit(rateLimiter, { action: "CHANGE_PASSWORD", limit: 5, windowMs: minutes(15) }), auth.changeOwnPassword);
+
+  router.post("/users/:userId/temporary-credential", authenticated, manageUsers, authRateLimit(rateLimiter, { action: "ISSUE_TEMPORARY_CREDENTIAL", limit: 10, windowMs: minutes(15) }), auth.issueTemporaryCredential);
 
   router.get("/users", authenticated, manageUsers, accounts.listUsers);
   router.get("/users/:userId/sessions", authenticated, manageUsers, accounts.listActiveSessions);

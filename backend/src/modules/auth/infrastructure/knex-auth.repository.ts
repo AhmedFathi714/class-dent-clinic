@@ -1,3 +1,6 @@
+import { canResendInvitation } from "./knex-invitation-eligibility";
+import { lockAccountManagementScope } from "./knex-account-management-scope";
+import { AppError } from "../../../shared/errors/appError";
 import type { Knex } from "knex";
 import { db } from "../../../shared/database/knex";
 import type {
@@ -6,6 +9,7 @@ import type {
   ActiveSessionSummary,
   AdminUserSummary,
   AuthContext,
+  IssueTemporaryCredentialInput,
   AuthUserRecord,
   CorrectInvitedIdentityInput,
   InvitedIdentityCorrectionResult,
@@ -25,7 +29,10 @@ interface UserRow {
   display_name: string;
   password_hash: string | null;
   status: UserStatus;
+  must_change_password: boolean;
+  temporary_password_expires_at: Date | null;
   failed_login_attempts: number;
+  onboarding_method: "INVITATION" | "TEMPORARY_PASSWORD" | null;
 }
 
 export class KnexAuthRepository implements AuthRepository {
@@ -49,6 +56,13 @@ export class KnexAuthRepository implements AuthRepository {
     return row ? this.mapUser(row) : null;
   }
 
+  async findUserForCredentialToken(kind: "INVITATION" | "RESET", tokenHash: string): Promise<AuthUserRecord | null> {
+    const table = kind === "INVITATION" ? "auth_invitations" : "password_reset_tokens";
+    const row = await db(table).join("users", "users.id", `${table}.user_id`)
+      .select("users.*").where(`${table}.token_hash`, tokenHash).whereNull(`${table}.used_at`).first();
+    return row ? this.mapUser(row) : null;
+  }
+
   async getAuthContext(userId: string): Promise<(AuthContext & { isActive: boolean }) | null> {
     const user = await db<UserRow>("users").where({ id: userId }).first();
     if (!user) return null;
@@ -56,6 +70,7 @@ export class KnexAuthRepository implements AuthRepository {
     const clinic = await db("clinics").select("id", "name").where({ id: user.clinic_id, is_active: true }).first();
     if (!clinic) return null;
 
+    const inactiveEmployee = await db("employees").where({ user_id: userId, employment_status: "INACTIVE" }).first("id");
     const [branches, roleRows, permissionRows] = await Promise.all([
       db("branches")
         .select("branches.id", "branches.name")
@@ -89,12 +104,14 @@ export class KnexAuthRepository implements AuthRepository {
         name: user.display_name,
         initials: user.display_name.trim().charAt(0),
         status: user.status,
+        mustChangePassword: user.must_change_password,
+        temporaryPasswordExpiresAt: user.temporary_password_expires_at?.toISOString() ?? null,
       },
       clinic,
       branches,
       roles: roleRows.map((row) => row.code),
       permissions: permissionRows.map((row) => row.code),
-      isActive: user.status === "ACTIVE",
+      isActive: user.status === "ACTIVE" && !inactiveEmployee,
     };
   }
 
@@ -106,6 +123,8 @@ export class KnexAuthRepository implements AuthRepository {
         users.email,
         users.display_name,
         users.status,
+        users.must_change_password,
+        users.temporary_password_expires_at,
         clinics.id AS clinic_id,
         clinics.name AS clinic_name,
         COALESCE((
@@ -141,6 +160,7 @@ export class KnexAuthRepository implements AuthRepository {
         AND auth_sessions.revoked_at IS NULL
         AND auth_sessions.expires_at > ?
       WHERE users.id = ?
+        AND NOT EXISTS (SELECT 1 FROM employees WHERE employees.user_id = users.id AND employees.employment_status = 'INACTIVE')
       LIMIT 1
     `, [sessionId, now, userId]);
     const row = result.rows?.[0];
@@ -153,6 +173,8 @@ export class KnexAuthRepository implements AuthRepository {
         name: row.display_name,
         initials: String(row.display_name).trim().charAt(0),
         status: row.status,
+        mustChangePassword: row.must_change_password,
+        temporaryPasswordExpiresAt: row.temporary_password_expires_at?.toISOString() ?? null,
       },
       clinic: { id: row.clinic_id, name: row.clinic_name },
       branches: row.branches ?? [],
@@ -162,8 +184,13 @@ export class KnexAuthRepository implements AuthRepository {
     };
   }
 
-  async createRefreshSession(session: RefreshSessionRecord): Promise<void> {
-    await db("auth_sessions").insert(this.toSessionRow(session));
+  async createRefreshSession(session: RefreshSessionRecord, expectedPasswordHash: string): Promise<boolean> {
+    return db.transaction(async (transaction) => {
+      const user = await transaction<UserRow>("users").where({ id: session.userId }).forUpdate().first();
+      if (!user || user.password_hash !== expectedPasswordHash || !await this.hasUsableCredential(transaction, user, new Date())) return false;
+      await transaction("auth_sessions").insert(this.toSessionRow(session));
+      return true;
+    });
   }
 
   async findRefreshSession(sessionId: string): Promise<RefreshSessionRecord | null> {
@@ -173,6 +200,8 @@ export class KnexAuthRepository implements AuthRepository {
 
   async rotateRefreshSession(currentSessionId: string, nextSession: RefreshSessionRecord, revokedAt: Date): Promise<boolean> {
     return db.transaction(async (transaction) => {
+      const user = await transaction<UserRow>("users").where({ id: nextSession.userId }).forUpdate().first();
+      if (!user || !await this.hasUsableCredential(transaction, user, revokedAt)) return false;
       const revokedCount = await transaction("auth_sessions")
         .where({ id: currentSessionId })
         .whereNull("revoked_at")
@@ -262,21 +291,24 @@ export class KnexAuthRepository implements AuthRepository {
     });
   }
 
-  async revokeUserSession(sessionId: string, userId: string, clinicId: string, revokedAt: Date): Promise<boolean> {
-    const count = await db("auth_sessions")
-      .where({ id: sessionId, user_id: userId })
-      .whereNull("revoked_at")
-      .whereExists(db("users").select(db.raw("1")).whereRaw("users.id = auth_sessions.user_id").andWhere("users.clinic_id", clinicId))
-      .update({ revoked_at: revokedAt, revoked_reason: "OWNER_TERMINATED" });
-    return count === 1;
+  async revokeUserSession(sessionId: string, userId: string, clinicId: string, revokedAt: Date, actorUserId: string): Promise<boolean> {
+    return db.transaction(async (transaction) => {
+      await lockAccountManagementScope(transaction, {clinicId, actorUserId, targetUserId: userId, permission: "users.manage"});
+      const count = await transaction("auth_sessions").where({id: sessionId, user_id: userId}).whereNull("revoked_at")
+        .update({revoked_at: revokedAt, revoked_reason: "OWNER_TERMINATED"});
+      if (count === 1) await this.recordAdminMutation(transaction, clinicId, actorUserId, userId, "SESSION_TERMINATED");
+      return count === 1;
+    });
   }
 
-  async getAccountReferenceData(clinicId: string): Promise<AccountReferenceData> {
-    const [roles, branches] = await Promise.all([
-      db("roles").select("id", "code", "name").where({ clinic_id: clinicId, is_active: true }).orderBy("name"),
-      db("branches").select("id", "name").where({ clinic_id: clinicId, is_active: true }).orderBy("name"),
-    ]);
-    return { roles, branches };
+  async getAccountReferenceData(clinicId: string, actorUserId: string): Promise<AccountReferenceData> {
+    return db.transaction(async (transaction) => {
+      const branchIds = await lockAccountManagementScope(transaction, {clinicId, actorUserId, permission: "users.manage"});
+      const roles = await transaction("roles").select("id", "code", "name").where({clinic_id: clinicId, is_active: true}).orderBy("name");
+      const branches = await transaction("branches").select("id", "name").where({clinic_id: clinicId, is_active: true})
+        .whereIn("id", branchIds).orderBy("name");
+      return {roles, branches};
+    });
   }
 
   async roleIdsBelongToClinic(clinicId: string, roleIds: string[]): Promise<boolean> {
@@ -312,27 +344,11 @@ export class KnexAuthRepository implements AuthRepository {
   async correctInvitedIdentity(input: CorrectInvitedIdentityInput): Promise<InvitedIdentityCorrectionResult | null> {
     try {
       return await db.transaction(async (transaction) => {
-        await this.lockClinicAccountChanges(transaction, input.clinicId);
-        const targetEmployees = await transaction("employees")
-          .select("id")
-          .where({ clinic_id: input.clinicId, user_id: input.userId });
-        if (targetEmployees.length !== 1) return null;
-        const targetEmployee = await transaction("employees")
-          .select("id")
-          .where({ clinic_id: input.clinicId, id: targetEmployees[0].id })
-          .forUpdate()
-          .first();
-        if (!targetEmployee) return null;
-        const lockedUsers = await transaction<UserRow>("users")
-          .where({ clinic_id: input.clinicId })
-          .whereIn("id", [...new Set([input.createdByUserId, input.userId])].sort())
-          .orderBy("id")
-          .forUpdate();
-        const actor = lockedUsers.find((row) => row.id === input.createdByUserId);
-        const user = lockedUsers.find((row) => row.id === input.userId);
-        if (!actor || actor.status !== "ACTIVE" || !user) return null;
-        if (!await this.canManageInvitedIdentity(transaction, input.clinicId, actor.id, user.id, String(targetEmployee.id))) return null;
-        if (user.status !== "INVITED") return { blockedReason: "NOT_INVITED" } as const;
+        await lockAccountManagementScope(transaction, { clinicId: input.clinicId, actorUserId: input.createdByUserId, targetUserId: input.userId, permission: "users.manage" });
+        if (!await transaction("employees").where({clinic_id: input.clinicId, user_id: input.userId}).first("id")) return null;
+        const user = await transaction<UserRow>("users").where({id: input.userId, clinic_id: input.clinicId}).first();
+        if (!user) return null;
+        if (user.status !== "INVITED" && !(user.status === "ACTIVE" && user.must_change_password)) return { blockedReason: "NOT_INVITED" } as const;
 
         const username = input.username ?? user.username;
         const email = input.email ?? String(user.email ?? "");
@@ -357,27 +373,18 @@ export class KnexAuthRepository implements AuthRepository {
           email,
           updated_at: input.now,
         });
-        await transaction("auth_invitations")
-          .where({ user_id: input.userId })
-          .whereNull("used_at")
-          .update({ used_at: input.now });
-        await transaction("password_reset_tokens")
-          .where({ user_id: input.userId })
-          .whereNull("used_at")
-          .update({ used_at: input.now });
-        await transaction("auth_invitations").insert({
-          user_id: input.userId,
-          created_by_user_id: input.createdByUserId,
-          token_hash: input.invitation.tokenHash,
-          expires_at: input.invitation.expiresAt,
-          used_at: null,
-        });
+        if (changedFields.includes("email")) {
+          await transaction("auth_invitations").where({user_id: input.userId}).whereNull("used_at").update({used_at: input.now});
+          await transaction("password_reset_tokens").where({user_id: input.userId}).whereNull("used_at").update({used_at: input.now});
+        }
+        await this.recordAdminMutation(transaction, input.clinicId, input.createdByUserId, input.userId, "INVITED_ACCOUNT_IDENTITY_CORRECTED", {changedFields});
         return {
           value: await this.findAdminUserById(input.userId, input.clinicId, transaction),
           changedFields,
         };
       });
     } catch (error) {
+      if (error instanceof AppError && ["AUTH_FORBIDDEN", "AUTH_USER_NOT_FOUND"].includes(error.code)) return null;
       const constraint = typeof error === "object" && error !== null && "constraint" in error
         ? String(error.constraint)
         : "";
@@ -395,8 +402,15 @@ export class KnexAuthRepository implements AuthRepository {
     }
   }
 
-  async createInvitation(record: OneTimeTokenRecord & { createdByUserId: string }): Promise<void> {
-    await db.transaction(async (transaction) => {
+  async createInvitation(record: OneTimeTokenRecord & { createdByUserId: string }): Promise<AuthUserRecord> {
+    return db.transaction(async (transaction) => {
+      const reference = await transaction("users").where({id: record.userId}).first("clinic_id");
+      if (!reference) throw new AppError("User not found", 404, "AUTH_USER_NOT_FOUND");
+      await lockAccountManagementScope(transaction, {clinicId: reference.clinic_id, actorUserId: record.createdByUserId, targetUserId: record.userId, permission: "users.manage"});
+      const user = await transaction<UserRow>("users").where({id: record.userId}).first();
+      if (!user || !await canResendInvitation(transaction, user))
+        throw new AppError("Email invitation was not selected for this account", 409, "AUTH_INVITATION_NOT_AVAILABLE");
+      if (user.onboarding_method === null) await transaction("users").where({id: user.id}).update({onboarding_method: "INVITATION"});
       const now = new Date();
       await transaction("auth_invitations").where({ user_id: record.userId }).whereNull("used_at").update({ used_at: now });
       await transaction("auth_invitations").insert({
@@ -406,18 +420,21 @@ export class KnexAuthRepository implements AuthRepository {
         expires_at: record.expiresAt,
         used_at: null,
       });
+      await this.recordAdminMutation(transaction, reference.clinic_id, record.createdByUserId, record.userId, "INVITATION_REISSUE_REQUESTED");
+      return this.mapUser({...user, onboarding_method: "INVITATION"});
     });
   }
 
   async acceptInvitation(tokenHash: string, passwordHash: string, now: Date): Promise<string | null> {
     return db.transaction(async (transaction) => {
-      const invitation = await transaction("auth_invitations as invitations")
-        .join("users", "users.id", "invitations.user_id")
-        .select("invitations.id", "invitations.user_id", "invitations.expires_at", "invitations.used_at", "users.status")
-        .where("invitations.token_hash", tokenHash)
-        .forUpdate()
-        .first();
-      if (!invitation || invitation.used_at || new Date(invitation.expires_at) <= now || invitation.status !== "INVITED") return null;
+      const reference = await transaction("auth_invitations").where({ token_hash: tokenHash }).first("user_id");
+      if (!reference) return null;
+      const user = await transaction<UserRow>("users").where({ id: reference.user_id }).forUpdate().first();
+      if (!user || user.status !== "INVITED") return null;
+      const inactive = await transaction("employees").where({ user_id: user.id, employment_status: "INACTIVE" }).first("id");
+      if (inactive) return null;
+      const invitation = await transaction("auth_invitations").where({ token_hash: tokenHash }).forUpdate().first();
+      if (!invitation || invitation.used_at || new Date(invitation.expires_at) <= now) return null;
 
       await transaction("auth_invitations").where({ id: invitation.id }).update({ used_at: now });
       await transaction("users").where({ id: invitation.user_id }).update({
@@ -432,28 +449,31 @@ export class KnexAuthRepository implements AuthRepository {
     });
   }
 
-  async createPasswordReset(record: OneTimeTokenRecord): Promise<void> {
-    await db.transaction(async (transaction) => {
+  async createPasswordReset(record: OneTimeTokenRecord, actor?: { clinicId: string; actorUserId: string }): Promise<boolean> {
+    return db.transaction(async (transaction) => {
+      if (actor) await lockAccountManagementScope(transaction, {...actor, targetUserId: record.userId, permission: "users.manage"});
+      const user = await transaction<UserRow>("users").where({ id: record.userId }).forUpdate().first();
+      if (!user || user.must_change_password || !["ACTIVE", "LOCKED"].includes(user.status)) return false;
       const now = new Date();
       await transaction("password_reset_tokens").where({ user_id: record.userId }).whereNull("used_at").update({ used_at: now });
       await transaction("password_reset_tokens").insert({
-        user_id: record.userId,
-        token_hash: record.tokenHash,
-        expires_at: record.expiresAt,
-        used_at: null,
+        user_id: record.userId, token_hash: record.tokenHash, expires_at: record.expiresAt, used_at: null,
       });
+      if (actor) await this.recordAdminMutation(transaction, actor.clinicId, actor.actorUserId, record.userId, "PASSWORD_RESET_REQUESTED_BY_ADMIN");
+      return true;
     });
   }
 
   async completePasswordReset(tokenHash: string, passwordHash: string, now: Date): Promise<string | null> {
     return db.transaction(async (transaction) => {
-      const reset = await transaction("password_reset_tokens as resets")
-        .join("users", "users.id", "resets.user_id")
-        .select("resets.id", "resets.user_id", "resets.expires_at", "resets.used_at", "users.status")
-        .where("resets.token_hash", tokenHash)
-        .forUpdate()
-        .first();
-      if (!reset || reset.used_at || new Date(reset.expires_at) <= now || !["ACTIVE", "LOCKED"].includes(reset.status)) return null;
+      const reference = await transaction("password_reset_tokens").where({ token_hash: tokenHash }).first("user_id");
+      if (!reference) return null;
+      const user = await transaction<UserRow>("users").where({ id: reference.user_id }).forUpdate().first();
+      if (!user || user.must_change_password || !["ACTIVE", "LOCKED"].includes(user.status)) return null;
+      const inactive = await transaction("employees").where({ user_id: user.id, employment_status: "INACTIVE" }).first("id");
+      if (inactive) return null;
+      const reset = await transaction("password_reset_tokens").where({ token_hash: tokenHash }).forUpdate().first();
+      if (!reset || reset.used_at || new Date(reset.expires_at) <= now) return null;
 
       await transaction("password_reset_tokens").where({ user_id: reset.user_id }).whereNull("used_at").update({ used_at: now });
       await transaction("users").where({ id: reset.user_id }).update({
@@ -472,24 +492,79 @@ export class KnexAuthRepository implements AuthRepository {
     });
   }
 
-  async changeOwnPassword(userId: string, passwordHash: string, now: Date): Promise<void> {
-    await db.transaction(async (transaction) => {
+  async changeOwnPassword(userId: string, passwordHash: string, now: Date, expectedPasswordHash: string): Promise<boolean> {
+    return db.transaction(async (transaction) => {
+      const user = await transaction<UserRow>("users").where({ id: userId }).forUpdate().first();
+      if (!user || user.password_hash !== expectedPasswordHash || !await this.hasUsableCredential(transaction, user, now)) return false;
       await transaction("users").where({ id: userId }).update({
         password_hash: passwordHash,
         password_changed_at: now,
+        must_change_password: false,
+        temporary_password_expires_at: null,
         failed_login_attempts: 0,
         updated_at: now,
       });
-      await transaction("auth_sessions").where({ user_id: userId }).whereNull("revoked_at").update({
-        revoked_at: now,
-        revoked_reason: "PASSWORD_CHANGED",
+      await this.invalidateCredentials(transaction, userId, now, "PASSWORD_CHANGED");
+      await transaction("security_audit_events").insert({
+        clinic_id: user.clinic_id, actor_user_id: userId, target_user_id: userId,
+        action: "PASSWORD_CHANGED", metadata: JSON.stringify({ completedOnboarding: user.must_change_password }),
+      });
+      return true;
+    });
+  }
+
+  async issueTemporaryCredential(input: IssueTemporaryCredentialInput): Promise<void> {
+    await db.transaction(async (transaction) => {
+      await lockAccountManagementScope(transaction, {clinicId: input.clinicId, actorUserId: input.actorUserId, targetUserId: input.userId, permission: "users.manage", requireOwner: true});
+      await this.lockClinicAccountChanges(transaction, input.clinicId);
+      const employee = await transaction("employees").where({ clinic_id: input.clinicId, user_id: input.userId }).forUpdate().first();
+      if (!employee) throw new AppError("Employee account not found", 404, "AUTH_USER_NOT_FOUND");
+      const users = await transaction<UserRow>("users").where({ clinic_id: input.clinicId })
+        .whereIn("id", [input.actorUserId, input.userId].sort()).orderBy("id").forUpdate();
+      const actor = users.find((user) => user.id === input.actorUserId);
+      const target = users.find((user) => user.id === input.userId);
+      const owner = await transaction("user_roles").join("roles", "roles.id", "user_roles.role_id")
+        .where({ "user_roles.user_id": input.actorUserId, "roles.clinic_id": input.clinicId, "roles.code": "OWNER", "roles.is_active": true }).first();
+      if (!actor || !target || !owner || actor.must_change_password || !await this.hasUsableCredential(transaction, actor, input.now) ||
+        !await this.canManageInvitedIdentity(transaction, input.clinicId, actor.id, target.id, String(employee.id)))
+        throw new AppError("Owner authorization is required", 403, "AUTH_FORBIDDEN");
+      if (actor.id === target.id) throw new AppError("Cannot issue your own credential", 409, "AUTH_CANNOT_ISSUE_SELF");
+      if (employee.employment_status !== "ACTIVE") throw new AppError("Employee is inactive", 409, "AUTH_EMPLOYEE_INACTIVE");
+      if (!target.email || target.status === "DISABLED" || (target.status !== "INVITED" && !target.must_change_password))
+        throw new AppError("Temporary credential is not available for this account", 409, "AUTH_TEMPORARY_CREDENTIAL_NOT_AVAILABLE");
+      if (await this.wouldRemoveLastActiveOwner(transaction, target.id, input.clinicId))
+        throw new AppError("A usable Owner account must remain", 409, "AUTH_LAST_OWNER_REQUIRED");
+      await transaction("users").where({ id: target.id }).update({
+        password_hash: input.passwordHash, status: "ACTIVE", must_change_password: true, onboarding_method: "TEMPORARY_PASSWORD",
+        temporary_password_expires_at: input.expiresAt, password_changed_at: input.now,
+        failed_login_attempts: 0, locked_at: null, updated_at: input.now,
+      });
+      await this.invalidateCredentials(transaction, target.id, input.now, "TEMPORARY_CREDENTIAL_ISSUED");
+      await transaction("security_audit_events").insert({
+        clinic_id: input.clinicId, actor_user_id: actor.id, target_user_id: target.id,
+        action: "TEMPORARY_CREDENTIAL_ISSUED",
+        metadata: JSON.stringify({ emailVerified: true, handoffConfirmed: true, reason: input.reason, expiresAt: input.expiresAt.toISOString(), reissued: target.must_change_password }),
       });
     });
   }
 
-  async setUserStatus(userId: string, clinicId: string, status: UserStatus, now: Date): Promise<AccountMutationResult<AdminUserSummary> | null> {
+  private async hasUsableCredential(transaction: Knex.Transaction, user: UserRow, now: Date): Promise<boolean> {
+    if (user.status !== "ACTIVE" || !user.password_hash || (user.must_change_password && (!user.temporary_password_expires_at || user.temporary_password_expires_at.getTime() <= Math.max(now.getTime(), Date.now())))) return false;
+    const inactive = await transaction("employees").where({ user_id: user.id, employment_status: "INACTIVE" }).first("id");
+    const clinic = await transaction("clinics").where({ id: user.clinic_id, is_active: true }).first("id");
+    return !inactive && Boolean(clinic);
+  }
+
+  private async invalidateCredentials(transaction: Knex.Transaction, userId: string, now: Date, reason: string): Promise<void> {
+    await transaction("auth_sessions").where({ user_id: userId }).whereNull("revoked_at").update({ revoked_at: now, revoked_reason: reason });
+    await transaction("auth_invitations").where({ user_id: userId }).whereNull("used_at").update({ used_at: now });
+    await transaction("password_reset_tokens").where({ user_id: userId }).whereNull("used_at").update({ used_at: now });
+  }
+
+  async setUserStatus(userId: string, clinicId: string, status: UserStatus, now: Date, actorUserId: string): Promise<AccountMutationResult<AdminUserSummary> | null> {
     return db.transaction(async (transaction) => {
-      return setAccountStatus(
+      await lockAccountManagementScope(transaction, {clinicId, actorUserId, targetUserId: userId, permission: "users.manage"});
+      const result = await setAccountStatus(
         transaction,
         userId,
         clinicId,
@@ -497,11 +572,14 @@ export class KnexAuthRepository implements AuthRepository {
         now,
         () => this.findAdminUserById(userId, clinicId, transaction),
       );
+      if (result && !("blockedReason" in result)) await this.recordAdminMutation(transaction, clinicId, actorUserId, userId, status === "DISABLED" ? "ACCOUNT_DISABLED" : "ACCOUNT_REACTIVATED");
+      return result;
     });
   }
 
-  async setUserRoles(userId: string, clinicId: string, roleIds: string[]): Promise<AccountMutationResult<AdminUserSummary> | null> {
+  async setUserRoles(userId: string, clinicId: string, roleIds: string[], actorUserId: string): Promise<AccountMutationResult<AdminUserSummary> | null> {
     return db.transaction(async (transaction) => {
+      await lockAccountManagementScope(transaction, {clinicId, actorUserId, targetUserId: userId, permission: "users.manage"});
       await this.lockClinicAccountChanges(transaction, clinicId);
       const user = await transaction<UserRow>("users").where({ id: userId, clinic_id: clinicId }).forUpdate().first();
       if (!user) return null;
@@ -518,12 +596,14 @@ export class KnexAuthRepository implements AuthRepository {
       }
       await transaction("user_roles").where({ user_id: userId }).delete();
       await transaction("user_roles").insert(roleIds.map((roleId) => ({ clinic_id: clinicId, user_id: userId, role_id: roleId })));
+      await this.recordAdminMutation(transaction, clinicId, actorUserId, userId, "ROLES_CHANGED", {roleIds});
       return { value: await this.findAdminUserById(userId, clinicId, transaction) };
     });
   }
 
-  async setUserBranches(userId: string, clinicId: string, branchIds: string[]): Promise<AccountMutationResult<AdminUserSummary> | null> {
+  async setUserBranches(userId: string, clinicId: string, branchIds: string[], actorUserId: string): Promise<AccountMutationResult<AdminUserSummary> | null> {
     return db.transaction(async (transaction) => {
+      await lockAccountManagementScope(transaction, {clinicId, actorUserId, targetUserId: userId, permission: "users.manage", requestedBranchIds: branchIds});
       await this.lockClinicAccountChanges(transaction, clinicId);
       const user = await transaction<UserRow>("users").where({ id: userId, clinic_id: clinicId }).forUpdate().first();
       if (!user) return null;
@@ -534,6 +614,7 @@ export class KnexAuthRepository implements AuthRepository {
       }
       await transaction("user_branches").where({ user_id: userId }).delete();
       await transaction("user_branches").insert(branchIds.map((branchId) => ({ clinic_id: clinicId, user_id: userId, branch_id: branchId })));
+      await this.recordAdminMutation(transaction, clinicId, actorUserId, userId, "BRANCH_ACCESS_CHANGED", {branchIds});
       return { value: await this.findAdminUserById(userId, clinicId, transaction) };
     });
   }
@@ -557,6 +638,8 @@ export class KnexAuthRepository implements AuthRepository {
   }
 
   private async wouldRemoveLastActiveOwner(transaction: Knex.Transaction, userId: string, clinicId: string): Promise<boolean> {
+    const target = await transaction("users").where({ id: userId, status: "ACTIVE", must_change_password: false }).first("id");
+    if (!target) return false;
     const targetIsOwner = await transaction("user_roles")
       .join("roles", "roles.id", "user_roles.role_id")
       .where("user_roles.user_id", userId)
@@ -568,6 +651,9 @@ export class KnexAuthRepository implements AuthRepository {
       .join("roles", "roles.id", "user_roles.role_id")
       .where("users.clinic_id", clinicId)
       .andWhere("users.status", "ACTIVE")
+      .andWhere("users.must_change_password", false)
+      .whereNotNull("users.password_hash")
+      .whereNotExists(transaction("employees").select(transaction.raw("1")).whereRaw("employees.user_id = users.id").andWhere("employees.employment_status", "INACTIVE"))
       .andWhere("roles.code", "OWNER")
       .countDistinct("users.id as count");
     return Number(count) <= 1;
@@ -626,9 +712,13 @@ export class KnexAuthRepository implements AuthRepository {
     return [...targetBranchIds].every((branchId) => actorBranchIds.has(branchId));
   }
 
+  private async recordAdminMutation(transaction: Knex.Transaction, clinicId: string, actorUserId: string, userId: string, action: string, metadata: Record<string, unknown> = {}): Promise<void> {
+    await transaction("security_audit_events").insert({clinic_id: clinicId, actor_user_id: actorUserId, target_user_id: userId, action, metadata: JSON.stringify(metadata)});
+  }
+
   private async findAdminUserById(userId: string, clinicId: string, connection: Knex | Knex.Transaction): Promise<AdminUserSummary> {
     const user = await connection("users")
-      .select("id", "username", "email", "display_name", "status")
+      .select("id", "username", "email", "display_name", "status", "must_change_password", "temporary_password_expires_at", "onboarding_method")
       .where({ id: userId, clinic_id: clinicId })
       .first();
     const [roles, branches] = await Promise.all([
@@ -644,7 +734,7 @@ export class KnexAuthRepository implements AuthRepository {
         .orderByRaw("CASE WHEN branches.code = 'MAIN' THEN 0 ELSE 1 END")
         .orderBy("branches.name"),
     ]);
-    return { ...this.mapAdminUser(user), roles, branches };
+    return { ...this.mapAdminUser(user), canResendInvitation: await canResendInvitation(connection, user), roles, branches };
   }
 
   private toSessionRow(session: RefreshSessionRecord) {
@@ -702,6 +792,9 @@ export class KnexAuthRepository implements AuthRepository {
       initials: row.display_name.trim().charAt(0),
       passwordHash: row.password_hash,
       status: row.status,
+      onboardingMethod: row.onboarding_method ?? null,
+      mustChangePassword: row.must_change_password,
+      temporaryPasswordExpiresAt: row.temporary_password_expires_at?.toISOString() ?? null,
       failedLoginAttempts: Number(row.failed_login_attempts),
     };
   }
@@ -713,6 +806,9 @@ export class KnexAuthRepository implements AuthRepository {
       email: String(row.email ?? ""),
       name: String(row.display_name),
       status: row.status as UserStatus,
+      onboardingMethod: row.onboarding_method as AdminUserSummary["onboardingMethod"] ?? null,
+      mustChangePassword: Boolean(row.must_change_password),
+      temporaryPasswordExpiresAt: row.temporary_password_expires_at ? new Date(String(row.temporary_password_expires_at)).toISOString() : null,
       roles: [],
       branches: [],
     };

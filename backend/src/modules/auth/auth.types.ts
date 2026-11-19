@@ -1,7 +1,10 @@
 export const USER_STATUSES = ["INVITED", "ACTIVE", "LOCKED", "DISABLED"] as const;
 export type UserStatus = (typeof USER_STATUSES)[number];
 
+export type OnboardingMethod = "INVITATION" | "TEMPORARY_PASSWORD";
+
 export interface AuthUserRecord {
+  onboardingMethod?: OnboardingMethod | null;
   id: string;
   clinicId: string;
   username: string;
@@ -10,6 +13,8 @@ export interface AuthUserRecord {
   initials: string;
   passwordHash: string | null;
   status: UserStatus;
+  mustChangePassword: boolean;
+  temporaryPasswordExpiresAt: string | null;
   failedLoginAttempts: number;
 }
 
@@ -21,6 +26,8 @@ export interface AuthContext {
     name: string;
     initials: string;
     status: UserStatus;
+    mustChangePassword: boolean;
+    temporaryPasswordExpiresAt: string | null;
   };
   clinic: { id: string; name: string };
   branches: Array<{ id: string; name: string }>;
@@ -67,6 +74,7 @@ export interface OneTimeTokenRecord {
 }
 
 export interface CreateInvitedUserInput {
+  onboardingMethod?: OnboardingMethod;
   clinicId: string;
   username: string;
   email: string;
@@ -74,15 +82,19 @@ export interface CreateInvitedUserInput {
   phone?: string;
   roleIds: string[];
   branchIds: string[];
-  invitation: Omit<OneTimeTokenRecord, "userId"> & { createdByUserId: string };
+  invitation?: Omit<OneTimeTokenRecord, "userId"> & { createdByUserId: string };
 }
 
 export interface AdminUserSummary {
+  canResendInvitation?: boolean;
+  onboardingMethod?: OnboardingMethod | null;
   id: string;
   username: string;
   email: string;
   name: string;
   status: UserStatus;
+  mustChangePassword: boolean;
+  temporaryPasswordExpiresAt: string | null;
   roles: Array<{ id: string; code: string }>;
   branches: Array<{ id: string; name: string }>;
 }
@@ -102,10 +114,19 @@ export interface CorrectInvitedIdentityInput {
   username?: string;
   email?: string;
   createdByUserId: string;
-  invitation: Omit<OneTimeTokenRecord, "userId">;
   now: Date;
 }
 
 export type InvitedIdentityCorrectionResult =
   | { value: AdminUserSummary; changedFields: Array<"username" | "email">; blockedReason?: never }
   | { value?: never; changedFields?: never; blockedReason: "NOT_INVITED" | "UNCHANGED" };
+
+export interface IssueTemporaryCredentialInput {
+  clinicId: string;
+  actorUserId: string;
+  userId: string;
+  passwordHash: string;
+  expiresAt: Date;
+  now: Date;
+  reason: string;
+}

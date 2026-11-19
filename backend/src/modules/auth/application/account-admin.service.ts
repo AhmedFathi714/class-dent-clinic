@@ -20,7 +20,7 @@ export class AccountAdminService {
   }
 
   getReferenceData(actor: AuthContext) {
-    return this.repository.getAccountReferenceData(actor.clinic.id);
+    return this.repository.getAccountReferenceData(actor.clinic.id, actor.user.id);
   }
 
   async listActiveSessions(actor: AuthContext, userId: string) {
@@ -45,6 +45,7 @@ export class AccountAdminService {
         userId,
         actor.clinic.id,
         new Date(),
+        actor.user.id,
       ))
     ) {
       throw new AppError(
@@ -53,27 +54,12 @@ export class AccountAdminService {
         "AUTH_SESSION_NOT_FOUND",
       );
     }
-    await this.audit.record({
-      clinicId: actor.clinic.id,
-      actorUserId: actor.user.id,
-      targetUserId: userId,
-      action: "SESSION_TERMINATED",
-    });
+
   }
 
   async resendInvitation(actor: AuthContext, userId: string): Promise<void> {
-    const user = await this.repository.findUserById(userId);
-    if (!user || user.clinicId !== actor.clinic.id)
-      throw new AppError("User not found", 404, "AUTH_USER_NOT_FOUND");
-    if (user.status !== "INVITED")
-      throw new AppError(
-        "User is not awaiting an invitation",
-        409,
-        "AUTH_USER_NOT_INVITED",
-      );
-
     const token = this.oneTimeTokens.create();
-    await this.repository.createInvitation({
+    const user = await this.repository.createInvitation({
       userId,
       createdByUserId: actor.user.id,
       tokenHash: token.hash,
@@ -113,7 +99,6 @@ export class AccountAdminService {
     const username = input.username === undefined ? undefined : this.username(input.username);
     const email = input.email === undefined ? undefined : this.email(input.email);
 
-    const token = this.oneTimeTokens.create();
     let result;
     try {
       result = await this.repository.correctInvitedIdentity({
@@ -122,11 +107,6 @@ export class AccountAdminService {
         username,
         email,
         createdByUserId: actor.user.id,
-        invitation: {
-          tokenHash: token.hash,
-          expiresAt: this.invitationExpiry(),
-          usedAt: null,
-        },
         now: new Date(),
       });
     } catch (error) {
@@ -146,34 +126,6 @@ export class AccountAdminService {
       );
     }
 
-    await this.audit.record({
-      clinicId: actor.clinic.id,
-      actorUserId: actor.user.id,
-      targetUserId: userId,
-      action: "INVITED_ACCOUNT_IDENTITY_CORRECTED",
-      metadata: { changedFields: result.changedFields },
-    });
-    try {
-      await this.emailSender.sendInvitation({
-        email: result.value.email,
-        name: result.value.name,
-        token: token.value,
-      });
-    } catch (error) {
-      await this.recordDeliveryFailure(actor, userId, "INVITATION", "IDENTITY_CORRECTION", error);
-      throw new AppError(
-        "Account identity was corrected but the invitation could not be delivered",
-        503,
-        "AUTH_INVITATION_DELIVERY_FAILED",
-      );
-    }
-    await this.audit.record({
-      clinicId: actor.clinic.id,
-      actorUserId: actor.user.id,
-      targetUserId: userId,
-      action: "INVITATION_RESENT",
-      metadata: { deliveryPurpose: "INVITATION", deliveryAttempt: "IDENTITY_CORRECTION" },
-    });
     return result.value;
   }
 
@@ -194,6 +146,7 @@ export class AccountAdminService {
       actor.clinic.id,
       enabled ? "ACTIVE" : "DISABLED",
       new Date(),
+      actor.user.id,
     );
     if (!result)
       throw new AppError("User not found", 404, "AUTH_USER_NOT_FOUND");
@@ -210,12 +163,6 @@ export class AccountAdminService {
         "AUTH_EMPLOYEE_INACTIVE",
       );
     }
-    await this.audit.record({
-      clinicId: actor.clinic.id,
-      actorUserId: actor.user.id,
-      targetUserId: userId,
-      action: enabled ? "ACCOUNT_REACTIVATED" : "ACCOUNT_DISABLED",
-    });
     return result.value;
   }
 
@@ -231,14 +178,14 @@ export class AccountAdminService {
         "AUTH_INVALID_ROLES",
       );
     }
-    const reference = await this.repository.getAccountReferenceData(actor.clinic.id);
+    const reference = await this.repository.getAccountReferenceData(actor.clinic.id, actor.user.id);
     const requested = new Set(roleIds);
     assertAllowedRoleCombination(
       reference.roles.filter((role) => requested.has(role.id)).map((role) => role.code),
     );
     const result = await this.repository.setUserRoles(userId, actor.clinic.id, [
       ...new Set(roleIds),
-    ]);
+    ], actor.user.id);
     if (!result)
       throw new AppError("User not found", 404, "AUTH_USER_NOT_FOUND");
     if ("blockedReason" in result) {
@@ -254,13 +201,6 @@ export class AccountAdminService {
         "EMPLOYEE_BRANCH_ACCESS_INVALID",
       );
     }
-    await this.audit.record({
-      clinicId: actor.clinic.id,
-      actorUserId: actor.user.id,
-      targetUserId: userId,
-      action: "ROLES_CHANGED",
-      metadata: { roleIds },
-    });
     return result.value;
   }
 
@@ -283,6 +223,7 @@ export class AccountAdminService {
       userId,
       actor.clinic.id,
       [...new Set(branchIds)],
+      actor.user.id,
     );
     if (!result)
       throw new AppError("User not found", 404, "AUTH_USER_NOT_FOUND");
@@ -292,13 +233,6 @@ export class AccountAdminService {
         409,
         "EMPLOYEE_BRANCH_ACCESS_INVALID",
       );
-    await this.audit.record({
-      clinicId: actor.clinic.id,
-      actorUserId: actor.user.id,
-      targetUserId: userId,
-      action: "BRANCH_ACCESS_CHANGED",
-      metadata: { branchIds },
-    });
     return result.value;
   }
 
@@ -309,14 +243,14 @@ export class AccountAdminService {
     const user = await this.repository.findUserById(userId);
     if (!user || user.clinicId !== actor.clinic.id)
       throw new AppError("User not found", 404, "AUTH_USER_NOT_FOUND");
-    if (!user.email || !["ACTIVE", "LOCKED"].includes(user.status))
+    if (!user.email || user.mustChangePassword || !["ACTIVE", "LOCKED"].includes(user.status))
       throw new AppError(
         "Password reset is not available for this account",
         409,
         "AUTH_RESET_NOT_AVAILABLE",
       );
     const token = this.oneTimeTokens.create();
-    await this.repository.createPasswordReset({
+    const created = await this.repository.createPasswordReset({
       userId,
       tokenHash: token.hash,
       expiresAt: new Date(
@@ -324,7 +258,8 @@ export class AccountAdminService {
           Number(process.env.PASSWORD_RESET_TTL_MINUTES ?? 30) * 60_000,
       ),
       usedAt: null,
-    });
+    }, { clinicId: actor.clinic.id, actorUserId: actor.user.id });
+    if (!created) throw new AppError("Password reset is no longer available", 409, "AUTH_RESET_NOT_AVAILABLE");
     try {
       await this.emailSender.sendPasswordReset({
         email: user.email,
@@ -339,12 +274,7 @@ export class AccountAdminService {
         "AUTH_RESET_DELIVERY_FAILED",
       );
     }
-    await this.audit.record({
-      clinicId: actor.clinic.id,
-      actorUserId: actor.user.id,
-      targetUserId: userId,
-      action: "PASSWORD_RESET_REQUESTED_BY_ADMIN",
-    });
+
   }
 
   private invitationExpiry(): Date {

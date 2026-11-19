@@ -23,7 +23,7 @@ describe.skipIf(!enabled)('Connected operations PostgreSQL integration', () => {
   const now = new Date('2026-10-17T09:00:00.000Z')
   let clinicId = '', branchId = '', ownerId = '', doctorId = '', doctorEmployeeId = '', patientId = '', appointmentId = '', supplierId = ''
   const permissions = ['operations.work.view', 'operations.work.snooze', 'communications.view', 'communications.create', 'communications.reconcile', 'communications.preferences.manage', 'waitlist.view', 'waitlist.manage', 'waitlist.contact', 'laboratory.view', 'laboratory.manage', 'laboratory.review', 'patient_links.manage', 'appointments.view', 'appointments.create']
-  const context = (): AuthContext => ({ user: { id: ownerId, username: 'owner', email: 'owner@example.invalid', name: 'Synthetic Owner', initials: 'SO', status: 'ACTIVE' }, clinic: { id: clinicId, name: 'Class Dent' }, branches: [{ id: branchId, name: 'Synthetic Operations' }], roles: ['OWNER'], permissions })
+  const context = (): AuthContext => ({ user: { mustChangePassword: false, temporaryPasswordExpiresAt: null, id: ownerId, username: 'owner', email: 'owner@example.invalid', name: 'Synthetic Owner', initials: 'SO', status: 'ACTIVE' }, clinic: { id: clinicId, name: 'Class Dent' }, branches: [{ id: branchId, name: 'Synthetic Operations' }], roles: ['OWNER'], permissions })
 
   beforeAll(async () => {
     clinicId = (await db('clinics').where({ code: 'CLASS_DENT' }).first()).id

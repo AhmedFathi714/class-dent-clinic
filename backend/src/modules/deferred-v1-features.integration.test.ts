@@ -43,7 +43,7 @@ describe.skipIf(!enabled)("V1 deferred backend endpoint containment", () => {
     const user = await db("users").where({ clinic_id: clinic.id, username: "owner" }).first();
     const branches = await db("branches").select("id", "name").where({ clinic_id: clinic.id, is_active: true });
     owner = {
-      user: { id: user.id, username: user.username, email: user.email, name: user.display_name, initials: "O", status: "ACTIVE" },
+      user: { mustChangePassword: false, temporaryPasswordExpiresAt: null, id: user.id, username: user.username, email: user.email, name: user.display_name, initials: "O", status: "ACTIVE" },
       clinic: { id: clinic.id, name: clinic.name },
       branches,
       roles: ["OWNER"],

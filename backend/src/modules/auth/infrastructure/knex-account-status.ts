@@ -44,6 +44,8 @@ export async function setAccountStatus(
 }
 
 async function wouldRemoveLastActiveOwner(transaction: Knex.Transaction, userId: string, clinicId: string): Promise<boolean> {
+  const target = await transaction("users").where({ id: userId, status: "ACTIVE", must_change_password: false }).whereNotNull("password_hash").first("id");
+  if (!target) return false;
   const targetIsOwner = await transaction("user_roles")
     .join("roles", "roles.id", "user_roles.role_id")
     .where("user_roles.user_id", userId)
@@ -55,6 +57,9 @@ async function wouldRemoveLastActiveOwner(transaction: Knex.Transaction, userId:
     .join("roles", "roles.id", "user_roles.role_id")
     .where("users.clinic_id", clinicId)
     .andWhere("users.status", "ACTIVE")
+    .andWhere("users.must_change_password", false)
+    .whereNotNull("users.password_hash")
+    .whereNotExists(transaction("employees").select(transaction.raw("1")).whereRaw("employees.user_id = users.id").andWhere("employees.employment_status", "INACTIVE"))
     .andWhere("roles.code", "OWNER")
     .countDistinct("users.id as count");
   return Number(count) <= 1;

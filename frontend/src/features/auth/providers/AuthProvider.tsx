@@ -20,6 +20,8 @@ function authorizationScope(user: CurrentUser | null) {
   return [
     user.id,
     user.clinic.id,
+    String(user.mustChangePassword === true),
+    user.temporaryPasswordExpiresAt ?? '',
     [...user.branches].map((branch) => branch.id).sort().join(','),
     [...user.roles].sort().join(','),
     [...user.permissions].sort().join(','),
@@ -212,8 +214,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     await clearSession()
   }, [accessToken, clearSession])
 
-  const can = useCallback((permission?: Permission) => hasPermission(currentUser?.permissions ?? [], permission), [currentUser])
-  const canAny = useCallback((permissions?: readonly Permission[]) => hasAnyPermission(currentUser?.permissions ?? [], permissions), [currentUser])
+  const can = useCallback((permission?: Permission) => !currentUser?.mustChangePassword && hasPermission(currentUser?.permissions ?? [], permission), [currentUser])
+  const canAny = useCallback((permissions?: readonly Permission[]) => !currentUser?.mustChangePassword && hasAnyPermission(currentUser?.permissions ?? [], permissions), [currentUser])
   const authorizationScopeKey = useMemo(() => authorizationScope(currentUser), [currentUser])
   const retryAuthorization = useCallback(() => setRetrySequence((value) => value + 1), [])
 

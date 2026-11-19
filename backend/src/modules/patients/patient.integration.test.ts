@@ -171,7 +171,7 @@ describe.skipIf(!runDatabaseTests)("Patient PostgreSQL integration", () => {
       }>();
     expect(user).toBeTruthy();
     const context: AuthContext = {
-      user: {
+      user: { mustChangePassword: false, temporaryPasswordExpiresAt: null,
         id: user!.id,
         username: user!.username,
         email: user!.email,
@@ -211,7 +211,7 @@ describe.skipIf(!runDatabaseTests)("Patient PostgreSQL integration", () => {
 
   it("persists medical safety information with clinic scope and optimistic concurrency", async () => {
     const user = await db("users").select("id", "clinic_id", "username", "email", "display_name").where("status", "ACTIVE").first<any>();
-    const context: AuthContext = { user: { id: user.id, username: user.username, email: user.email, name: user.display_name, initials: "I", status: "ACTIVE" }, clinic: { id: user.clinic_id, name: "Integration Clinic" }, branches: [], roles: ["OWNER"], permissions: ["patients.view", "patients.view_clinical", "clinical.visit.edit"] };
+    const context: AuthContext = { user: { mustChangePassword: false, temporaryPasswordExpiresAt: null, id: user.id, username: user.username, email: user.email, name: user.display_name, initials: "I", status: "ACTIVE" }, clinic: { id: user.clinic_id, name: "Integration Clinic" }, branches: [], roles: ["OWNER"], permissions: ["patients.view", "patients.view_clinical", "clinical.visit.edit"] };
     const service = new PatientService(new KnexPatientRepository(db), new KnexPatientUnitOfWork(db), new PostgresPatientHistoryReader(db));
     const repository = new KnexPatientRepository(db);
     const patient = await repository.create(user.clinic_id, user.id, { fullName: "اختبار السلامة الطبية", phone: "01096665555", normalizedPhone: "201096665555", secondaryPhone: null, email: null, dateOfBirth: null, gender: null, address: null, emergencyContactName: null, emergencyContactPhone: null, emergencyContactRelationship: null, occupation: null, referralSource: null, referralSourceNote: null });
@@ -238,7 +238,7 @@ describe.skipIf(!runDatabaseTests)("Patient PostgreSQL integration", () => {
     const patient = await repository.create(user.clinic_id, user.id, { fullName: "Synthetic Branch Privacy", phone: "01095554444", normalizedPhone: "201095554444", secondaryPhone: null, email: null, dateOfBirth: null, gender: null, address: null, emergencyContactName: null, emergencyContactPhone: null, emergencyContactRelationship: null, occupation: null, referralSource: null, referralSourceNote: null });
     createdPatientIds.push(patient.id);
     await connectPatientToBranch(patient.id, branches[1].id);
-    const ownerA: AuthContext = { user: { id: user.id, username: user.username, email: user.email, name: user.display_name, initials: "O", status: "ACTIVE" }, clinic: { id: user.clinic_id, name: "Integration Clinic" }, branches: [{ id: branches[0].id, name: branches[0].name }], roles: ["OWNER"], permissions: ["patients.view", "patients.view_clinical"] };
+    const ownerA: AuthContext = { user: { mustChangePassword: false, temporaryPasswordExpiresAt: null, id: user.id, username: user.username, email: user.email, name: user.display_name, initials: "O", status: "ACTIVE" }, clinic: { id: user.clinic_id, name: "Integration Clinic" }, branches: [{ id: branches[0].id, name: branches[0].name }], roles: ["OWNER"], permissions: ["patients.view", "patients.view_clinical"] };
     const ownerB = { ...ownerA, branches: [{ id: branches[1].id, name: branches[1].name }] };
     const app = express();
     app.use(express.json());
@@ -358,7 +358,7 @@ describe.skipIf(!runDatabaseTests)("Patient PostgreSQL integration", () => {
     createdAppointmentIds.push(appointmentId);
 
     const context: AuthContext = {
-      user: { id: doctor.user_id, username: doctor.username, email: doctor.email, name: doctor.display_name, initials: "D", status: "ACTIVE" },
+      user: { mustChangePassword: false, temporaryPasswordExpiresAt: null, id: doctor.user_id, username: doctor.username, email: doctor.email, name: doctor.display_name, initials: "D", status: "ACTIVE" },
       clinic: { id: doctor.clinic_id, name: "Integration Clinic" },
       branches: [{ id: doctor.branch_id, name: doctor.branch_name }],
       roles: ["DOCTOR"],
@@ -433,7 +433,7 @@ describe.skipIf(!runDatabaseTests)("Patient PostgreSQL integration", () => {
     expect(branches).toHaveLength(2);
 
     const ownerA: AuthContext = {
-      user: { id: user.id, username: user.username, email: user.email, name: user.display_name, initials: "O", status: "ACTIVE" },
+      user: { mustChangePassword: false, temporaryPasswordExpiresAt: null, id: user.id, username: user.username, email: user.email, name: user.display_name, initials: "O", status: "ACTIVE" },
       clinic: { id: user.clinic_id, name: "Integration Clinic" },
       branches: [{ id: branches[0].id, name: branches[0].name }],
       roles: ["OWNER"],

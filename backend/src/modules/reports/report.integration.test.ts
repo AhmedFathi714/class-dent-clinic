@@ -21,7 +21,7 @@ describe.skipIf(!enabled)("Reports PostgreSQL integration", () => {
     const clinic = await db("clinics").where({ code: "CLASS_DENT" }).first();
     const user = await db("users").where({ clinic_id: clinic.id, username: "owner" }).first();
     const branches = await db("branches").select("id", "name").where({ clinic_id: clinic.id, is_active: true });
-    context = { user: { id: user.id, username: user.username, email: user.email, name: user.display_name, initials: "O", status: "ACTIVE" }, clinic: { id: clinic.id, name: clinic.name }, branches, roles: ["OWNER"], permissions: ["reports.view"] };
+    context = { user: { mustChangePassword: false, temporaryPasswordExpiresAt: null, id: user.id, username: user.username, email: user.email, name: user.display_name, initials: "O", status: "ACTIVE" }, clinic: { id: clinic.id, name: clinic.name }, branches, roles: ["OWNER"], permissions: ["reports.view"] };
   });
 
   afterAll(async () => { await db.destroy(); });

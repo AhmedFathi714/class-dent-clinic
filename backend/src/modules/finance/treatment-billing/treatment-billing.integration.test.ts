@@ -30,7 +30,7 @@ describe.skipIf(!enabled)("Treatment billing and clinical execution PostgreSQL i
   let sourceVisitSequence = 0;
 
   const doctorContext = (): AuthContext => ({
-    user: { id: doctorUserId, username: "synthetic.doctor", email: "synthetic.doctor@example.invalid", name: "Synthetic Doctor", initials: "SD", status: "ACTIVE" },
+    user: { mustChangePassword: false, temporaryPasswordExpiresAt: null, id: doctorUserId, username: "synthetic.doctor", email: "synthetic.doctor@example.invalid", name: "Synthetic Doctor", initials: "SD", status: "ACTIVE" },
     clinic: { id: clinicId, name: "Class Dent" },
     branches: [{ id: branchId, name: "Synthetic Treatment Branch" }],
     roles: ["DOCTOR"],

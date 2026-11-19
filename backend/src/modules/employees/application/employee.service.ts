@@ -27,6 +27,7 @@ export interface CreateEmployeeWithAccountInput {
   username?: unknown;
   roleIds?: unknown;
   accessBranchIds?: unknown;
+  onboardingMethod?: unknown;
 }
 
 export interface UpdateEmployeeInput {
@@ -66,7 +67,9 @@ export class EmployeeService {
     const email = this.email(input.email);
     const roleIds = this.idList(input.roleIds, "roleIds");
     const accessBranchIds = this.idList(input.accessBranchIds, "accessBranchIds");
-    const token = this.oneTimeTokens.create();
+    if (input.onboardingMethod !== undefined && !["INVITATION", "TEMPORARY_PASSWORD"].includes(String(input.onboardingMethod))) throw this.invalid("onboardingMethod");
+    const manual = input.onboardingMethod === "TEMPORARY_PASSWORD";
+    if (manual && !context.roles.includes("OWNER")) throw new AppError("Owner authorization is required", 403, "AUTH_FORBIDDEN");
     const clinicId = context.clinic.id;
 
     let result;
@@ -80,7 +83,10 @@ export class EmployeeService {
         if (!owner && accessBranchIds.some((branchId) => !employeeFields.workBranchIds.includes(branchId))) {
           throw this.invalid("accessBranchIds", "EMPLOYEE_BRANCH_ACCESS_INVALID");
         }
+        await employees.authorizeMutation(clinicId, context.user.id, "employees.create", [...employeeFields.workBranchIds, ...accessBranchIds], undefined, manual);
+        const token = manual ? null : this.oneTimeTokens.create();
         const account = await accounts.createInvitedAccount({
+          onboardingMethod: manual ? "TEMPORARY_PASSWORD" : "INVITATION",
           clinicId,
           username,
           email,
@@ -88,25 +94,28 @@ export class EmployeeService {
           phone: employeeFields.phone ?? undefined,
           roleIds,
           branchIds: accessBranchIds,
-          invitation: {
+          invitation: token ? {
             createdByUserId: context.user.id,
             tokenHash: token.hash,
             expiresAt: this.invitationExpiry(),
             usedAt: null,
-          },
+          } : undefined,
         });
         const employee = await employees.create(clinicId, context.user.id, account.id, employeeFields);
         await audit.record({ clinicId, actorUserId: context.user.id, employeeId: employee.id, action: "EMPLOYEE_CREATED" });
         await audit.recordAccountCreated(clinicId, context.user.id, account.id);
-        return { employee, account };
+        return { employee, account, token };
       });
     } catch (error) {
       if (error instanceof AuthIdentityConflictError) throw new AppError("Username or email already exists", 409, "AUTH_USER_EXISTS");
       throw error;
     }
 
+    const deliveryToken = result.token;
+    if (!deliveryToken) return { employee: result.employee, account: result.account };
+
     try {
-      await this.emailSender.sendInvitation({ email: result.account.email, name: result.employee.fullName, token: token.value });
+      await this.emailSender.sendInvitation({ email: result.account.email, name: result.employee.fullName, token: deliveryToken.value });
     } catch (error) {
       await this.securityAudit.record({
         clinicId,
@@ -131,13 +140,14 @@ export class EmployeeService {
       action: "INVITATION_SENT",
       metadata: { deliveryPurpose: "INVITATION", deliveryAttempt: "INITIAL" },
     });
-    return result;
+    return { employee: result.employee, account: result.account };
   }
 
   async update(context: AuthContext, employeeId: string, input: UpdateEmployeeInput) {
     this.assertUuid(employeeId);
     const { fields, expectedVersion } = this.validateUpdate(input);
     return this.unitOfWork.execute(async ({ employees, audit }) => {
+      await employees.authorizeMutation(context.clinic.id, context.user.id, "employees.update", fields.workBranchIds, employeeId);
       if (fields.workBranchIds) {
         if (!await employees.branchIdsBelongToClinic(context.clinic.id, fields.workBranchIds)) {
           throw this.invalid("workBranchIds", "EMPLOYEE_BRANCH_ACCESS_INVALID");
@@ -173,6 +183,7 @@ export class EmployeeService {
   private async changeEmploymentStatus(context: AuthContext, employeeId: string, active: boolean) {
     this.assertUuid(employeeId);
     return this.unitOfWork.execute(async ({ employees, audit }) => {
+      await employees.authorizeMutation(context.clinic.id, context.user.id, active ? "employees.reactivate" : "employees.deactivate", undefined, employeeId);
       const result = active
         ? await employees.reactivate(context.clinic.id, employeeId, context.user.id)
         : await employees.deactivate(context.clinic.id, employeeId, context.user.id, new Date());

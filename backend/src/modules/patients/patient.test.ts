@@ -39,7 +39,7 @@ const ALL_PERMISSIONS = [
 
 function context(clinicId: string, userId: string, permissions = ALL_PERMISSIONS): AuthContext {
   return {
-    user: { id: userId, username: "tester", email: "test@example.com", name: "Tester", initials: "T", status: "ACTIVE" },
+    user: { mustChangePassword: false, temporaryPasswordExpiresAt: null, id: userId, username: "tester", email: "test@example.com", name: "Tester", initials: "T", status: "ACTIVE" },
     clinic: { id: clinicId, name: "Clinic" },
     branches: [{ id: BRANCH_A, name: "Main" }],
     roles: ["OWNER"],

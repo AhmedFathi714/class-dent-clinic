@@ -112,3 +112,20 @@ describe('authApi refresh', () => {
     })
   })
 })
+
+describe('temporary credential handoff', () => {
+  afterEach(() => vi.unstubAllGlobals())
+  it('uses an authenticated POST body and returns the one-time response without putting secrets in the URL', async () => {
+    const payload = { temporaryPassword: 'synthetic-one-time-value', expiresAt: '2026-11-20T00:00:00.000Z' }
+    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({ success: true, data: payload })))
+    vi.stubGlobal('fetch', fetchMock)
+    const result = await authApi.issueTemporaryCredential('test-token', 'staff-id', { emailVerified: true, handoffConfirmed: true, reason: 'Synthetic verified handoff' })
+    expect(result).toEqual(payload)
+    const [url, init] = fetchMock.mock.calls[0]
+    expect(url).toBe('/api/auth/users/staff-id/temporary-credential')
+    expect(init.method).toBe('POST')
+    expect(new Headers(init.headers).get('Authorization')).toBe('Bearer test-token')
+    expect(new Headers(init.headers).get('Content-Type')).toBe('application/json')
+    expect(JSON.parse(init.body)).toEqual({ emailVerified: true, handoffConfirmed: true, reason: 'Synthetic verified handoff' })
+  })
+})

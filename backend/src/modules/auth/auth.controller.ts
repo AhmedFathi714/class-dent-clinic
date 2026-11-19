@@ -49,10 +49,21 @@ function sessionClient(req: Request) {
 export class AuthController {
   constructor(private readonly service: AuthService) {}
 
+  issueTemporaryCredential = async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    res.setHeader("Cache-Control", "private, no-store, max-age=0");
+    res.setHeader("Pragma", "no-cache");
+    try {
+      if (!req.auth) throw new AppError("Authentication is required", 401, "AUTH_UNAUTHENTICATED");
+      this.assertAllowedFields(req.body, ["emailVerified", "handoffConfirmed", "reason"]);
+      const data = await this.service.issueTemporaryCredential(req.auth, String(req.params.userId), req.body);
+      res.status(200).json({ success: true, data });
+    } catch (error) { next(error); }
+  };
+
   login = async (req: Request, res: Response, next: NextFunction) => {
     try {
       const identifier = this.requiredString(req.body?.identifier, "Username/email is required");
-      const password = this.requiredString(req.body?.password, "Password is required");
+      const password = this.password(req.body?.password);
       const session = await this.service.login(identifier, password, sessionClient(req));
       setRefreshCookie(res, session.refreshToken);
       res.status(200).json({ success: true, data: publicSession(session) });
@@ -63,7 +74,7 @@ export class AuthController {
     try {
       await this.service.acceptInvitation(
         this.requiredString(req.body?.token, "Invitation token is required"),
-        this.requiredString(req.body?.password, "Password is required"),
+        this.password(req.body?.password),
       );
       res.status(204).send();
     } catch (error) { next(error); }
@@ -83,7 +94,7 @@ export class AuthController {
     try {
       await this.service.completePasswordReset(
         this.requiredString(req.body?.token, "Reset token is required"),
-        this.requiredString(req.body?.password, "Password is required"),
+        this.password(req.body?.password),
       );
       clearRefreshCookie(res);
       res.status(204).send();
@@ -96,8 +107,8 @@ export class AuthController {
       this.assertAllowedFields(req.body, ["currentPassword", "newPassword"]);
       await this.service.changeOwnPassword(
         req.auth,
-        this.requiredString(req.body?.currentPassword, "Current password is required"),
-        this.requiredString(req.body?.newPassword, "New password is required"),
+        this.password(req.body?.currentPassword),
+        this.password(req.body?.newPassword),
       );
       clearRefreshCookie(res);
       res.status(204).send();
@@ -141,6 +152,11 @@ export class AuthController {
     } catch (error) { next(error); }
   };
 
+  private password(value: unknown): string {
+    if (typeof value !== "string" || !value || value.length > 1024) throw new AppError("Password is required", 400, "AUTH_INVALID_INPUT");
+    return value;
+  }
+
   private requiredString(value: unknown, message: string): string {
     if (typeof value !== "string" || !value.trim()) throw new AppError(message, 400, "AUTH_INVALID_INPUT");
     return value.trim();
@@ -152,7 +168,7 @@ export class AuthController {
     }
     const unexpectedFields = Object.keys(body).filter((field) => !allowedFields.includes(field));
     if (unexpectedFields.length > 0) {
-      throw new AppError("Only currentPassword and newPassword are accepted", 400, "AUTH_INVALID_INPUT");
+      throw new AppError("Request contains unsupported fields", 400, "AUTH_INVALID_INPUT");
     }
   }
 }

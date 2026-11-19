@@ -15,7 +15,7 @@ describe.skipIf(!enabled)('Secure form drafts PostgreSQL integration', () => {
   let databaseNow = new Date(0)
   const service = new FormDraftService(new FormDraftRepository(db), () => databaseNow)
   const context = (userId: string, branches = [branchId]): AuthContext => ({
-    user: { id: userId, username: 'fixture', email: 'fixture@example.invalid', name: 'Fixture', initials: 'F', status: 'ACTIVE' },
+    user: { mustChangePassword: false, temporaryPasswordExpiresAt: null, id: userId, username: 'fixture', email: 'fixture@example.invalid', name: 'Fixture', initials: 'F', status: 'ACTIVE' },
     clinic: { id: clinicId, name: 'Class Dent' },
     branches: branches.map((id) => ({ id, name: 'Fixture Branch' })),
     roles: userId === ownerId ? ['OWNER'] : ['RECEPTION'],

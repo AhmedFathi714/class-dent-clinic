@@ -2,6 +2,7 @@ import express from "express";
 import request from "supertest";
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { AppError } from "../../shared/errors/appError";
+import { requireAuth } from "../../shared/middleware/auth.middleware";
 import { errorMiddleware } from "../../shared/middleware/error.middleware";
 import { AccountAdminService } from "./application/account-admin.service";
 import { AuthService } from "./application/auth.service";
@@ -27,6 +28,7 @@ import { CryptoOneTimeTokenService } from "./infrastructure/crypto-one-time-toke
 import { JwtTokenService } from "./infrastructure/jwt-token.service";
 
 class MemoryAuthRepository implements AuthRepository {
+  audit?: SecurityAuditWriter;
   users = new Map<string, AuthUserRecord>();
   sessions = new Map<string, RefreshSessionRecord>();
   invitations = new Map<string, OneTimeTokenRecord>();
@@ -49,13 +51,18 @@ class MemoryAuthRepository implements AuthRepository {
     return this.users.get(userId) ?? null;
   }
 
+  async findUserForCredentialToken(kind: "INVITATION" | "RESET", tokenHash: string) {
+    const token = (kind === "INVITATION" ? this.invitations : this.resets).get(tokenHash);
+    return token && !token.usedAt ? this.users.get(token.userId) ?? null : null;
+  }
+
   async getAuthContext(userId: string) {
     const user = this.users.get(userId);
     if (!user) return null;
     const assignedRoleIds = this.roleIds.get(userId) ?? [];
     const roles = assignedRoleIds.map((id) => id === "role-owner" ? "OWNER" : id === "role-confirmation" ? "CONFIRMATION_AGENT" : id === "role-finance-viewer" ? "FINANCE_VIEWER" : "RECEPTION");
     return {
-      user: { id: user.id, username: user.username, email: user.email, name: user.name, initials: user.initials, status: user.status },
+      user: { id: user.id, username: user.username, email: user.email, name: user.name, initials: user.initials, status: user.status, mustChangePassword: user.mustChangePassword, temporaryPasswordExpiresAt: user.temporaryPasswordExpiresAt },
       clinic: { id: user.clinicId, name: "Class Dent" },
       branches: [{ id: "branch-1", name: "الشيخ زايد" }],
       roles,
@@ -70,7 +77,7 @@ class MemoryAuthRepository implements AuthRepository {
     return this.getAuthContext(userId);
   }
 
-  async createRefreshSession(session: RefreshSessionRecord) { this.sessions.set(session.id, session); }
+  async createRefreshSession(session: RefreshSessionRecord, expectedPasswordHash: string) { if (this.users.get(session.userId)?.passwordHash !== expectedPasswordHash) return false; this.sessions.set(session.id, session); return true; }
   async findRefreshSession(sessionId: string) { return this.sessions.get(sessionId) ?? null; }
 
   async rotateRefreshSession(currentId: string, next: RefreshSessionRecord, revokedAt: Date) {
@@ -132,12 +139,13 @@ class MemoryAuthRepository implements AuthRepository {
         expiresAt: session.expiresAt,
       }));
   }
-  async revokeUserSession(sessionId: string, userId: string, clinicId: string, revokedAt: Date) {
+  async revokeUserSession(sessionId: string, userId: string, clinicId: string, revokedAt: Date, actorUserId: string) {
     const user = this.users.get(userId);
     const session = this.sessions.get(sessionId);
     if (!user || user.clinicId !== clinicId || !session || session.userId !== userId || session.revokedAt) return false;
     session.revokedAt = revokedAt;
     session.revokedReason = "OWNER_TERMINATED";
+    await this.audit?.record({clinicId, actorUserId, targetUserId: userId, action: "SESSION_TERMINATED"});
     return true;
   }
   async getAccountReferenceData(_clinicId: string) { return { roles: [{ id: "role-owner", code: "OWNER", name: "Owner" }, { id: "role-reception", code: "RECEPTION", name: "Reception" }, { id: "role-confirmation", code: "CONFIRMATION_AGENT", name: "Confirmation Agent" }, { id: "role-finance-viewer", code: "FINANCE_VIEWER", name: "Finance Viewer" }], branches: [{ id: "branch-1", name: "الشيخ زايد" }] }; }
@@ -160,7 +168,7 @@ class MemoryAuthRepository implements AuthRepository {
     if (!actor || actor.status !== "ACTIVE" || !actorPermissions.includes("users.manage") ||
       !target || target.clinicId !== input.clinicId || targetBranches.size === 0 ||
       [...targetBranches].some((branchId) => !actorBranches.has(branchId))) return null;
-    if (target.status !== "INVITED") return { blockedReason: "NOT_INVITED" } as const;
+    if (target.status !== "INVITED" && !target.mustChangePassword) return { blockedReason: "NOT_INVITED" } as const;
     const username = input.username ?? target.username;
     const email = input.email ?? target.email;
     const changedFields: Array<"username" | "email"> = [];
@@ -172,15 +180,19 @@ class MemoryAuthRepository implements AuthRepository {
     if (conflict) throw new AuthIdentityConflictError();
     target.username = username;
     target.email = email;
-    for (const invitation of this.invitations.values()) if (invitation.userId === target.id) invitation.usedAt = input.now;
-    for (const reset of this.resets.values()) if (reset.userId === target.id) reset.usedAt = input.now;
-    this.invitations.set(input.invitation.tokenHash, { userId: target.id, ...input.invitation });
+    if (changedFields.includes("email")) {
+      for (const invitation of this.invitations.values()) if (invitation.userId === target.id) invitation.usedAt = input.now;
+      for (const reset of this.resets.values()) if (reset.userId === target.id) reset.usedAt = input.now;
+    }
+
+    await this.audit?.record({clinicId: input.clinicId, actorUserId: input.createdByUserId, targetUserId: input.userId, action: "INVITED_ACCOUNT_IDENTITY_CORRECTED", metadata: {changedFields}});
     return { value: this.summary(target), changedFields };
   }
 
   async createInvitation(record: OneTimeTokenRecord & { createdByUserId: string }) {
     for (const invitation of this.invitations.values()) if (invitation.userId === record.userId) invitation.usedAt = new Date();
     this.invitations.set(record.tokenHash, record);
+    return this.users.get(record.userId)!;
   }
 
   async acceptInvitation(tokenHash: string, passwordHash: string, now: Date) {
@@ -196,6 +208,7 @@ class MemoryAuthRepository implements AuthRepository {
   async createPasswordReset(record: OneTimeTokenRecord) {
     for (const reset of this.resets.values()) if (reset.userId === record.userId) reset.usedAt = new Date();
     this.resets.set(record.tokenHash, record);
+    return true;
   }
 
   async completePasswordReset(tokenHash: string, passwordHash: string, now: Date) {
@@ -210,32 +223,49 @@ class MemoryAuthRepository implements AuthRepository {
     return user.id;
   }
 
-  async changeOwnPassword(userId: string, passwordHash: string, now: Date) {
-    this.users.get(userId)!.passwordHash = passwordHash;
+  async changeOwnPassword(userId: string, passwordHash: string, now: Date, expectedPasswordHash: string) {
+    const user = this.users.get(userId)!;
+    if (user.passwordHash !== expectedPasswordHash) return false;
+    user.passwordHash = passwordHash;
+    user.mustChangePassword = false;
+    user.temporaryPasswordExpiresAt = null;
     await this.revokeAllRefreshSessions(userId, now, "PASSWORD_CHANGED");
+    return true;
   }
 
-  async setUserStatus(userId: string, clinicId: string, status: UserStatus, now: Date) {
+  async issueTemporaryCredential(input: import("./auth.types").IssueTemporaryCredentialInput) {
+    const user = this.users.get(input.userId)!;
+    user.passwordHash = input.passwordHash;
+    user.status = "ACTIVE";
+    user.mustChangePassword = true;
+    user.temporaryPasswordExpiresAt = input.expiresAt.toISOString();
+    await this.revokeAllRefreshSessions(user.id, input.now, "TEMPORARY_CREDENTIAL_ISSUED");
+  }
+
+  async setUserStatus(userId: string, clinicId: string, status: UserStatus, now: Date, actorUserId: string) {
     const user = this.users.get(userId);
     if (!user || user.clinicId !== clinicId) return null;
     if (user.status === "ACTIVE" && status !== "ACTIVE" && this.roleIds.get(userId)?.includes("role-owner") && this.activeOwnerCount() <= 1) return { blockedReason: "LAST_ACTIVE_OWNER" } as const;
     user.status = status === "ACTIVE" && !user.passwordHash ? "INVITED" : status;
     if (user.status !== "ACTIVE") await this.revokeAllRefreshSessions(userId, now, user.status);
+    await this.audit?.record({clinicId, actorUserId, targetUserId: userId, action: status === "DISABLED" ? "ACCOUNT_DISABLED" : "ACCOUNT_REACTIVATED"});
     return { value: this.summary(user) };
   }
 
-  async setUserRoles(userId: string, clinicId: string, roleIds: string[]) {
+  async setUserRoles(userId: string, clinicId: string, roleIds: string[], actorUserId: string) {
     const target = this.users.get(userId);
     if (!target || target.clinicId !== clinicId) return null;
     if (target.status === "ACTIVE" && this.roleIds.get(userId)?.includes("role-owner") && !roleIds.includes("role-owner") && this.activeOwnerCount() <= 1) return { blockedReason: "LAST_ACTIVE_OWNER" } as const;
     this.roleIds.set(userId, roleIds);
+    await this.audit?.record({clinicId, actorUserId, targetUserId: userId, action: "ROLES_CHANGED", metadata: {roleIds}});
     return { value: this.summary(target) };
   }
 
-  async setUserBranches(userId: string, clinicId: string, branchIds: string[]) {
+  async setUserBranches(userId: string, clinicId: string, branchIds: string[], actorUserId: string) {
     const target = this.users.get(userId);
     if (!target || target.clinicId !== clinicId) return null;
     this.branchIds.set(userId, branchIds);
+    await this.audit?.record({clinicId, actorUserId, targetUserId: userId, action: "BRANCH_ACCESS_CHANGED", metadata: {branchIds}});
     return { value: this.summary(target) };
   }
 
@@ -244,7 +274,7 @@ class MemoryAuthRepository implements AuthRepository {
   private summary(user: AuthUserRecord): AdminUserSummary {
     const roles = (this.roleIds.get(user.id) ?? []).map((id) => ({ id, code: id === "role-owner" ? "OWNER" : id === "role-confirmation" ? "CONFIRMATION_AGENT" : id === "role-finance-viewer" ? "FINANCE_VIEWER" : "RECEPTION" }));
     const branches = (this.branchIds.get(user.id) ?? []).map((id) => ({ id, name: "الشيخ زايد" }));
-    return { id: user.id, username: user.username, email: user.email, name: user.name, status: user.status, roles, branches };
+    return { id: user.id, username: user.username, email: user.email, name: user.name, status: user.status, mustChangePassword: user.mustChangePassword, temporaryPasswordExpiresAt: user.temporaryPasswordExpiresAt, roles, branches };
   }
 }
 
@@ -315,6 +345,8 @@ function user(id: string, username: string, status: UserStatus = "ACTIVE"): Auth
     passwordHash: status === "INVITED" ? null : "hashed:ReceptionDev!2026",
     status,
     failedLoginAttempts: 0,
+    mustChangePassword: false,
+    temporaryPasswordExpiresAt: null,
   };
 }
 
@@ -338,18 +370,60 @@ describe("complete auth lifecycle", () => {
     repository.users.set("owner-1", user("owner-1", "owner"));
     notifier = new FakeNotifier();
     audit = new FakeAudit();
+    repository.audit = audit;
     oneTimeTokens = new FakeOneTimeTokens();
     authService = new AuthService(repository, new FakePasswordHasher(), new FakeTokenService(), oneTimeTokens, notifier, audit);
     adminService = new AccountAdminService(repository, oneTimeTokens, notifier, audit);
     app = express();
     app.use(express.json());
     app.use("/api/auth", createAuthRouter({ authService, accountAdminService: adminService, rateLimiter: new AllowRateLimiter() }));
+    app.get("/api/business", requireAuth(authService), (_req, res) => res.json({ ok: true }));
     app.use(errorMiddleware);
   });
 
   async function login(identifier = "reception") {
     return request(app).post("/api/auth/login").send({ identifier, password: "ReceptionDev!2026" });
   }
+
+  it("blocks every business route for a temporary session while allowing minimal auth", async () => {
+    Object.assign(repository.users.get("user-1")!, { mustChangePassword: true, temporaryPasswordExpiresAt: new Date(Date.now() + 48 * 3600000).toISOString() });
+    const session = await login();
+    expect(session.status).toBe(200);
+    expect(session.body.data.user.mustChangePassword).toBe(true);
+    const header = `Bearer ${session.body.data.accessToken}`;
+    await request(app).get("/api/auth/me").set("Authorization", header).expect(200);
+    await request(app).get("/api/auth/status").set("Authorization", header).expect(200);
+    const denied = await request(app).get("/api/business").set("Authorization", header);
+    expect(denied.status).toBe(403);
+    expect(denied.body.error.code).toBe("AUTH_PASSWORD_CHANGE_REQUIRED");
+    await request(app).post("/api/auth/logout").set("Authorization", header).expect(204);
+  });
+
+  it("fails closed on temporary expiry during login, refresh and restoration", async () => {
+    const session = await login();
+    Object.assign(repository.users.get("user-1")!, { mustChangePassword: true, temporaryPasswordExpiresAt: new Date(Date.now() - 1000).toISOString() });
+    expect((await login()).status).toBe(401);
+    await request(app).get("/api/auth/me").set("Authorization", `Bearer ${session.body.data.accessToken}`).expect(401);
+    await request(app).get("/api/auth/status").set("Authorization", `Bearer ${session.body.data.accessToken}`).expect(401);
+    await request(app).post("/api/auth/refresh").set("Cookie", session.headers["set-cookie"][0].split(";")[0]).expect(401);
+  });
+
+  it("issues an Owner-only one-time credential without sending mail or exposing a retrieval route", async () => {
+    repository.users.set("user-1", user("user-1", "reception", "INVITED"));
+    const owner = await login("owner");
+    const issued = await request(app).post("/api/auth/users/user-1/temporary-credential")
+      .set("Authorization", `Bearer ${owner.body.data.accessToken}`)
+      .send({ emailVerified: true, handoffConfirmed: true, reason: "Verified staff handoff" });
+    expect(issued.status).toBe(200);
+    expect(issued.headers["cache-control"]).toContain("no-store");
+    expect(typeof issued.body.data.temporaryPassword).toBe("string");
+    expect(issued.body.data.temporaryPassword.length).toBe(24);
+    const session = await request(app).post("/api/auth/login").send({ identifier: "reception", password: issued.body.data.temporaryPassword });
+    expect(session.status).toBe(200);
+    expect(session.body.data.user.mustChangePassword).toBe(true);
+    await request(app).get("/api/auth/users/user-1/temporary-credential").set("Authorization", `Bearer ${owner.body.data.accessToken}`).expect(404);
+    expect(notifier.invitations).toHaveLength(0);
+  });
 
   it("logs in an active user and returns roles, permissions, branch and an access token", async () => {
     const response = await login();
@@ -432,6 +506,21 @@ describe("complete auth lifecycle", () => {
     expect(audit.events.at(-1)?.action).toBe("SESSION_TERMINATED");
   });
 
+  it("applies account-specific password blocklisting to invitation and reset", async () => {
+    const invited = user("invited-context", "longsyntheticidentity", "INVITED");
+    repository.users.set(invited.id, invited);
+    const invitationToken = oneTimeTokens.create().value;
+    repository.invitations.set(oneTimeTokens.hash(invitationToken), { userId: invited.id, tokenHash: oneTimeTokens.hash(invitationToken), expiresAt: new Date(Date.now() + 60000), usedAt: null });
+    const accepted = await request(app).post("/api/auth/invitations/accept").send({ token: invitationToken, password: "longsyntheticidentity2026!" });
+    expect(accepted.status).toBe(400);
+    expect(accepted.body.error.code).toBe("AUTH_PASSWORD_BLOCKED");
+    repository.users.get("user-1")!.username = "longsyntheticidentity";
+    await request(app).post("/api/auth/forgot-password").send({ email: "reception@classdent.local" }).expect(202);
+    const reset = await request(app).post("/api/auth/reset-password").send({ token: notifier.resets[0].token, password: "longsyntheticidentity2026!" });
+    expect(reset.status).toBe(400);
+    expect(reset.body.error.code).toBe("AUTH_PASSWORD_BLOCKED");
+  });
+
   it("accepts an invitation once", async () => {
     const invited = user("invited-1", "invited", "INVITED");
     repository.users.set(invited.id, invited);
@@ -442,8 +531,8 @@ describe("complete auth lifecycle", () => {
       expiresAt: new Date(Date.now() + 60_000),
       usedAt: null,
     });
-    await request(app).post("/api/auth/invitations/accept").send({ token: invitationToken, password: "NewSecure1Pass" }).expect(204);
-    await request(app).post("/api/auth/invitations/accept").send({ token: invitationToken, password: "NewSecure1Pass" }).expect(400);
+    await request(app).post("/api/auth/invitations/accept").send({ token: invitationToken, password: "NewSecure1Passphrase" }).expect(204);
+    await request(app).post("/api/auth/invitations/accept").send({ token: invitationToken, password: "NewSecure1Passphrase" }).expect(400);
     expect(repository.users.get(invited.id)?.status).toBe("ACTIVE");
   });
 
@@ -481,13 +570,8 @@ describe("complete auth lifecycle", () => {
     });
     expect(repository.invitations.get("hash:old-invitation")?.usedAt).toBeInstanceOf(Date);
     expect(repository.resets.get("hash:old-reset")?.usedAt).toBeInstanceOf(Date);
-    expect(notifier.invitations.at(-1)?.email).toBe("corrected.user@example.invalid");
-    expect(audit.events.at(-2)).toMatchObject({
-      actorUserId: "owner-1",
-      targetUserId: invited.id,
-      action: "INVITED_ACCOUNT_IDENTITY_CORRECTED",
-      metadata: { changedFields: ["username", "email"] },
-    });
+    expect(notifier.invitations).toHaveLength(0);
+    expect(repository.invitations.size).toBe(1);
     expect(JSON.stringify(audit.events)).not.toContain("corrected.user@example.invalid");
     expect(JSON.stringify(audit.events)).not.toContain("opaque-");
   });
@@ -578,7 +662,7 @@ describe("complete auth lifecycle", () => {
       .expect(403);
   });
 
-  it("preserves a corrected invited identity and records a safe delivery failure when replacement mail fails", async () => {
+  it("saves identity without dispatching mail even when SMTP is unavailable", async () => {
     const invited = user("invited-correction-failure", "mistyped-again", "INVITED");
     repository.users.set(invited.id, invited);
     repository.roleIds.set(invited.id, ["role-reception"]);
@@ -590,19 +674,11 @@ describe("complete auth lifecycle", () => {
       .patch(`/api/auth/users/${invited.id}/invited-identity`)
       .set("Authorization", `Bearer ${owner.body.data.accessToken}`)
       .send({ email: "corrected-failure@example.invalid" })
-      .expect(503)
-      .expect(({ body }) => expect(body.error.code).toBe("AUTH_INVITATION_DELIVERY_FAILED"));
+      .expect(200);
 
     expect(repository.users.get(invited.id)?.email).toBe("corrected-failure@example.invalid");
-    expect(audit.events.at(-1)).toMatchObject({
-      action: "INVITATION_DELIVERY_FAILED",
-      metadata: {
-        deliveryPurpose: "INVITATION",
-        deliveryAttempt: "IDENTITY_CORRECTION",
-        failureClass: "AUTHENTICATION",
-        retryable: false,
-      },
-    });
+    expect(notifier.invitations).toHaveLength(0);
+    expect(repository.invitations.size).toBe(0);
     expect(JSON.stringify(audit.events)).not.toContain("corrected-failure@example.invalid");
   });
 
@@ -702,13 +778,13 @@ describe("complete auth lifecycle", () => {
     const ownerHash = repository.users.get("owner-1")?.passwordHash;
     await request(app).post("/api/auth/change-password")
       .set("Authorization", `Bearer ${session.body.data.accessToken}`)
-      .send({ currentPassword: "wrong", newPassword: "ChangedSecure1" })
+      .send({ currentPassword: "wrong", newPassword: "ChangedSecure1Passphrase" })
       .expect(401);
     await request(app).post("/api/auth/change-password")
       .set("Authorization", `Bearer ${session.body.data.accessToken}`)
       .send({
         currentPassword: "ReceptionDev!2026",
-        newPassword: "ChangedSecure1",
+        newPassword: "ChangedSecure1Passphrase",
         userId: "owner-1",
         email: "owner@classdent.local",
         username: "owner",
@@ -719,9 +795,9 @@ describe("complete auth lifecycle", () => {
 
     await request(app).post("/api/auth/change-password")
       .set("Authorization", `Bearer ${session.body.data.accessToken}`)
-      .send({ currentPassword: "ReceptionDev!2026", newPassword: "ChangedSecure1" })
+      .send({ currentPassword: "ReceptionDev!2026", newPassword: "ChangedSecure1Passphrase" })
       .expect(204);
-    expect(repository.users.get("user-1")?.passwordHash).toBe("hashed:ChangedSecure1");
+    expect(repository.users.get("user-1")?.passwordHash).toBe("hashed:ChangedSecure1Passphrase");
     expect(repository.users.get("owner-1")?.passwordHash).toBe(ownerHash);
     await request(app).get("/api/auth/me").set("Authorization", `Bearer ${session.body.data.accessToken}`).expect(401);
   });

@@ -27,10 +27,11 @@
   "scripts": {
     "dev": "node scripts/start-local-environment.js development",
     "dev:uat": "node scripts/start-local-environment.js human-uat",
-    "build": "tsc",
+    "build": "node scripts/build-production.js",
     "start": "node dist/src/server.js",
     "typecheck": "tsc --noEmit",
     "test": "vitest run --dir src",
+    "test:production-build": "node --test scripts/production-build.test.js",
     "test:journey:isolated": "node scripts/run-isolated-journey-test.js",
     "test:integration:isolated": "node scripts/run-isolated-journey-test.js --all",
     "test:fullstack:finance-agreements": "node scripts/run-isolated-fullstack-finance-gate.js",

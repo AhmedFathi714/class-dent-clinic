@@ -128,7 +128,7 @@ describe.skipIf(!runDatabaseTests)("CRM PostgreSQL integration", () => {
       end_minute: 1320,
     })));
     context = {
-      user: { id: actorUserId, username: "crm-test", email: "crm@test.invalid", name: "CRM Test", initials: "CT", status: "ACTIVE" },
+      user: { mustChangePassword: false, temporaryPasswordExpiresAt: null, id: actorUserId, username: "crm-test", email: "crm@test.invalid", name: "CRM Test", initials: "CT", status: "ACTIVE" },
       clinic: { id: clinicId, name: "Class Dent" },
       branches: [{ id: branchId, name: "Test Branch" }],
       roles: ["CALL_CENTER"],

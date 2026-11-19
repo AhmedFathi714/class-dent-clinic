@@ -28,7 +28,7 @@ describe.skipIf(!enabled)("Finance V1 PostgreSQL integration", () => {
   const now = new Date("2026-10-13T10:00:00.000Z");
   let clinicId = ""; let branchId = ""; let ownerId = ""; let receptionId = ""; let doctorId = ""; let serviceIds: string[] = []; let patientId = ""; let serviceLineIds: string[] = [];
   const permissions = ["patient_accounts.view", "payments.view", "payments.create", "payments.reverse", "payments.external_reference.correct", "patient_credits.create", "patient_credits.apply", "financial_adjustments.create", "refunds.create", "refunds.view", "finance_requests.view", "finance_requests.create", "finance_requests.review", "finance_requests.execute"];
-  const context = (overrides: Partial<AuthContext> = {}): AuthContext => ({ user: { id: ownerId, username: "finance.fixture", email: "finance.fixture@example.invalid", name: "Finance Fixture", initials: "F", status: "ACTIVE" }, clinic: { id: clinicId, name: "Class Dent" }, branches: [{ id: branchId, name: "Fixture Branch" }], roles: ["OWNER"], permissions, ...overrides });
+  const context = (overrides: Partial<AuthContext> = {}): AuthContext => ({ user: { mustChangePassword: false, temporaryPasswordExpiresAt: null, id: ownerId, username: "finance.fixture", email: "finance.fixture@example.invalid", name: "Finance Fixture", initials: "F", status: "ACTIVE" }, clinic: { id: clinicId, name: "Class Dent" }, branches: [{ id: branchId, name: "Fixture Branch" }], roles: ["OWNER"], permissions, ...overrides });
   const service = new FinanceService(new KnexFinanceRepository(db), () => now);
   let fixtureSequence = 0;
 
@@ -241,7 +241,7 @@ describe.skipIf(!enabled)("Finance V1 PostgreSQL integration", () => {
         idempotencyKey: `b2-payment-${fixture.patientId}`,
       });
       const receptionist = context({
-        user: { id: receptionId, username: "reception", email: "reception@example.invalid", name: "Reception Fixture", initials: "R", status: "ACTIVE" },
+        user: { mustChangePassword: false, temporaryPasswordExpiresAt: null, id: receptionId, username: "reception", email: "reception@example.invalid", name: "Reception Fixture", initials: "R", status: "ACTIVE" },
         branches: [branch],
         roles: ["RECEPTION"],
         permissions: ["finance_requests.create", "finance_requests.view"],
@@ -642,7 +642,7 @@ describe.skipIf(!enabled)("Finance V1 PostgreSQL integration", () => {
     await db("branches").insert({ id: payoutBranchId, clinic_id: clinicId, name: "Synthetic Payout Branch", code: `PAYOUT_${randomUUID().slice(0, 8)}`, is_active: true });
     await db("cash_days").insert({ clinic_id: clinicId, branch_id: payoutBranchId, business_date: "2026-10-13", opening_cash: "150.00", status: "OPEN", version: 1, opened_by: ownerId, opened_at: now });
     const payoutContext = context({ branches: [{ id: payoutBranchId, name: "Synthetic Payout Branch" }] });
-    const receptionContext = context({ user: { id: receptionId, username: "reception", email: "reception@example.invalid", name: "Reception Fixture", initials: "R", status: "ACTIVE" }, branches: payoutContext.branches, roles: ["RECEPTION"], permissions: ["finance_requests.create", "finance_requests.view", "finance_requests.execute"] });
+    const receptionContext = context({ user: { mustChangePassword: false, temporaryPasswordExpiresAt: null, id: receptionId, username: "reception", email: "reception@example.invalid", name: "Reception Fixture", initials: "R", status: "ACTIVE" }, branches: payoutContext.branches, roles: ["RECEPTION"], permissions: ["finance_requests.create", "finance_requests.view", "finance_requests.execute"] });
     const fixture = await createChargedPatient([], payoutBranchId);
     const credit = await service.receivePrepayment(payoutContext, { patientId: fixture.patientId, branchId: payoutBranchId, amount: "1600.00", method: "CASH", idempotencyKey: `payout-credit-${fixture.patientId}` });
     const journey = new JourneyService(new KnexJourneyRepository(db), new ScheduleService(new KnexScheduleRepository(db)), () => now);
@@ -682,7 +682,7 @@ describe.skipIf(!enabled)("Finance V1 PostgreSQL integration", () => {
     });
     const allocation = await db("payment_allocations").where({ clinic_id: clinicId, payment_id: payment.id }).first();
     const receptionContext = context({
-      user: { id: receptionId, username: "reception", email: "reception@example.invalid", name: "Reception Fixture", initials: "R", status: "ACTIVE" },
+      user: { mustChangePassword: false, temporaryPasswordExpiresAt: null, id: receptionId, username: "reception", email: "reception@example.invalid", name: "Reception Fixture", initials: "R", status: "ACTIVE" },
       roles: ["RECEPTION"],
       permissions: ["finance_requests.create", "finance_requests.view"],
       branches: policyContext.branches,
@@ -859,7 +859,7 @@ describe.skipIf(!enabled)("Finance V1 PostgreSQL integration", () => {
     await db("cash_days").insert({ clinic_id: clinicId, branch_id: instapayBranchId, business_date: "2026-10-13", opening_cash: "150.00", status: "OPEN", version: 1, opened_by: ownerId, opened_at: now });
     const ownerContext = context({ branches: [{ id: instapayBranchId, name: "Synthetic InstaPay Refund Branch" }] });
     const receptionContext = context({
-      user: { id: receptionId, username: "reception", email: "reception@example.invalid", name: "Reception Fixture", initials: "R", status: "ACTIVE" },
+      user: { mustChangePassword: false, temporaryPasswordExpiresAt: null, id: receptionId, username: "reception", email: "reception@example.invalid", name: "Reception Fixture", initials: "R", status: "ACTIVE" },
       branches: ownerContext.branches,
       roles: ["RECEPTION"],
       permissions: ["finance_requests.create", "finance_requests.view"],
@@ -1086,7 +1086,7 @@ describe.skipIf(!enabled)("Finance V1 PostgreSQL integration", () => {
     await db("branches").insert({ id: scenarioBranchId, clinic_id: clinicId, name: "Synthetic Numerical Branch", code: `NUM_${randomUUID().slice(0, 8)}`, is_active: true });
     await db("cash_days").insert({ clinic_id: clinicId, branch_id: scenarioBranchId, business_date: "2026-10-13", opening_cash: "250.00", status: "OPEN", version: 1, opened_by: ownerId, opened_at: now });
     const scenarioContext = context({ branches: [{ id: scenarioBranchId, name: "Synthetic Numerical Branch" }] });
-    const receptionContext = context({ user: { id: receptionId, username: "reception", email: "reception@example.invalid", name: "Reception Fixture", initials: "R", status: "ACTIVE" }, branches: scenarioContext.branches, roles: ["RECEPTION"], permissions: ["finance_requests.create", "finance_requests.view", "finance_requests.execute"] });
+    const receptionContext = context({ user: { mustChangePassword: false, temporaryPasswordExpiresAt: null, id: receptionId, username: "reception", email: "reception@example.invalid", name: "Reception Fixture", initials: "R", status: "ACTIVE" }, branches: scenarioContext.branches, roles: ["RECEPTION"], permissions: ["finance_requests.create", "finance_requests.view", "finance_requests.execute"] });
     const scenarioPatientId = randomUUID();
     await db("patients").insert({ id: scenarioPatientId, clinic_id: clinicId, file_number: null, full_name: "Synthetic Numerical Patient", phone: "01000000442", normalized_phone: "201000000442", status: "ACTIVE", created_by: ownerId, updated_by: ownerId });
     await db("patient_registration_origins").insert({ clinic_id: clinicId, patient_id: scenarioPatientId, branch_id: scenarioBranchId, registered_by: ownerId, idempotency_key: `numerical-origin-${scenarioPatientId}` });
@@ -1129,7 +1129,7 @@ describe.skipIf(!enabled)("Finance V1 PostgreSQL integration", () => {
     await db("cash_days").insert({ clinic_id: clinicId, branch_id: refundBranchId, business_date: "2026-10-13", opening_cash: "0.00", status: "OPEN", version: 1, opened_by: ownerId, opened_at: now });
     const refundContext = context({ branches: [{ id: refundBranchId, name: "Synthetic Exact Refund Branch" }] });
     const receptionContext = context({
-      user: { id: receptionId, username: "reception", email: "reception@example.invalid", name: "Reception Fixture", initials: "R", status: "ACTIVE" },
+      user: { mustChangePassword: false, temporaryPasswordExpiresAt: null, id: receptionId, username: "reception", email: "reception@example.invalid", name: "Reception Fixture", initials: "R", status: "ACTIVE" },
       branches: refundContext.branches,
       roles: ["RECEPTION"],
       permissions: ["patient_accounts.view", "patient_credits.create", "finance_requests.create", "finance_requests.view", "finance_requests.execute"],
@@ -1173,7 +1173,7 @@ describe.skipIf(!enabled)("Finance V1 PostgreSQL integration", () => {
 
   it("keeps a rejected financial request at zero financial effect", async () => {
     const fixture = await createChargedPatient(["300.00"]);
-    const receptionContext = context({ user: { id: receptionId, username: "reception", email: "reception@example.invalid", name: "Reception Fixture", initials: "R", status: "ACTIVE" }, roles: ["RECEPTION"], permissions: ["finance_requests.create", "finance_requests.view", "finance_requests.execute"] });
+    const receptionContext = context({ user: { mustChangePassword: false, temporaryPasswordExpiresAt: null, id: receptionId, username: "reception", email: "reception@example.invalid", name: "Reception Fixture", initials: "R", status: "ACTIVE" }, roles: ["RECEPTION"], permissions: ["finance_requests.create", "finance_requests.view", "finance_requests.execute"] });
     const request = await service.createFinanceRequest(receptionContext, { type: "DISCOUNT", patientId: fixture.patientId, branchId, chargeId: fixture.charges[0].id, amount: "50.00", reason: "Synthetic rejected request", idempotencyKey: `rejected-request-${fixture.patientId}` });
     await service.rejectFinanceRequest(context({ permissions: ["finance_requests.review"] }), request.id, { reason: "Synthetic rejection" });
     expect(await db("financial_adjustments").where({ charge_id: fixture.charges[0].id }).first()).toBeUndefined();
@@ -1182,7 +1182,7 @@ describe.skipIf(!enabled)("Finance V1 PostgreSQL integration", () => {
 
   it("keeps financial request approval separate from idempotent execution", async () => {
     const fixture = await createChargedPatient(["400.00"]);
-    const receptionContext = context({ user: { id: receptionId, username: "reception", email: "reception@example.invalid", name: "Reception Fixture", initials: "R", status: "ACTIVE" }, roles: ["RECEPTION"], permissions: ["finance_requests.create", "finance_requests.view", "finance_requests.execute"] });
+    const receptionContext = context({ user: { mustChangePassword: false, temporaryPasswordExpiresAt: null, id: receptionId, username: "reception", email: "reception@example.invalid", name: "Reception Fixture", initials: "R", status: "ACTIVE" }, roles: ["RECEPTION"], permissions: ["finance_requests.create", "finance_requests.view", "finance_requests.execute"] });
     const request = await service.createFinanceRequest(receptionContext, { type: "DISCOUNT", patientId: fixture.patientId, branchId, chargeId: fixture.charges[0].id, amount: "100.00", reason: "Synthetic approval request", idempotencyKey: `approval-request-${fixture.patientId}` });
     expect(request.status).toBe("PENDING");
     expect(await db("financial_adjustments").where({ charge_id: fixture.charges[0].id }).first()).toBeUndefined();
@@ -1200,7 +1200,7 @@ describe.skipIf(!enabled)("Finance V1 PostgreSQL integration", () => {
   it("rejects a Finance Request execution key pre-used by a different financial command", async () => {
     const fixture = await createChargedPatient(["400.00", "400.00"]);
     const receptionContext = context({
-      user: { id: receptionId, username: "reception", email: "reception@example.invalid", name: "Reception Fixture", initials: "R", status: "ACTIVE" },
+      user: { mustChangePassword: false, temporaryPasswordExpiresAt: null, id: receptionId, username: "reception", email: "reception@example.invalid", name: "Reception Fixture", initials: "R", status: "ACTIVE" },
       roles: ["RECEPTION"],
       permissions: ["finance_requests.create", "finance_requests.view", "finance_requests.execute"],
     });
@@ -1249,7 +1249,7 @@ describe.skipIf(!enabled)("Finance V1 PostgreSQL integration", () => {
   it("serializes a Finance Request execution racing a direct changed-target command", async () => {
     const fixture = await createChargedPatient(["400.00", "400.00"]);
     const receptionContext = context({
-      user: { id: receptionId, username: "reception", email: "reception@example.invalid", name: "Reception Fixture", initials: "R", status: "ACTIVE" },
+      user: { mustChangePassword: false, temporaryPasswordExpiresAt: null, id: receptionId, username: "reception", email: "reception@example.invalid", name: "Reception Fixture", initials: "R", status: "ACTIVE" },
       roles: ["RECEPTION"],
       permissions: ["finance_requests.create", "finance_requests.view", "finance_requests.execute"],
     });

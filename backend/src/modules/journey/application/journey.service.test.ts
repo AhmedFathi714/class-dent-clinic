@@ -77,7 +77,7 @@ describe("JourneyService contact separation", () => {
     };
     const service = new JourneyService(repository as never, {} as never, () => new Date("2026-10-13T10:00:00.000Z"));
     const context: AuthContext = {
-      user: { id: randomUUID(), username: "call.center.fixture", email: "call.center@example.invalid", name: "Call Center Fixture", initials: "C", status: "ACTIVE" },
+      user: { mustChangePassword: false, temporaryPasswordExpiresAt: null, id: randomUUID(), username: "call.center.fixture", email: "call.center@example.invalid", name: "Call Center Fixture", initials: "C", status: "ACTIVE" },
       clinic: { id: clinicId, name: "Fixture Clinic" },
       branches: [{ id: branchId, name: "Fixture Branch" }],
       roles: ["CALL_CENTER"],
@@ -95,7 +95,7 @@ describe("JourneyService contact separation", () => {
 
 function contextWith(permissions: string[], roles: AuthContext["roles"] = ["OWNER"]): AuthContext {
   return {
-    user: { id: randomUUID(), username: "fixture", email: "fixture@example.invalid", name: "Fixture", initials: "F", status: "ACTIVE" },
+    user: { mustChangePassword: false, temporaryPasswordExpiresAt: null, id: randomUUID(), username: "fixture", email: "fixture@example.invalid", name: "Fixture", initials: "F", status: "ACTIVE" },
     clinic: { id: randomUUID(), name: "Fixture Clinic" },
     branches: [{ id: randomUUID(), name: "Fixture Branch" }],
     roles,

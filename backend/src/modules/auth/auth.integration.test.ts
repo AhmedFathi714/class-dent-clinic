@@ -49,6 +49,7 @@ describe.skipIf(!runDatabaseTests)("Auth email identity PostgreSQL integration",
   });
 
   afterAll(async () => {
+    await db("security_audit_events").whereIn("clinic_id", [clinicA, clinicB]).delete();
     await db("auth_sessions").where({ id: statusSessionId }).delete();
     const clinicUserIds = await db("users").whereIn("clinic_id", [clinicA, clinicB]).pluck("id");
     await db("auth_invitations").whereIn("user_id", clinicUserIds).delete();
@@ -157,7 +158,6 @@ describe.skipIf(!runDatabaseTests)("Auth email identity PostgreSQL integration",
         username: "branch.b.changed",
         email: "branch.b.changed@example.invalid",
         createdByUserId: actorUserId,
-        invitation: { tokenHash, expiresAt: new Date(Date.now() + 120_000), usedAt: null },
         now: new Date(),
       });
       await expect(attempt(attemptedInvitationHash)).resolves.toBeNull();
@@ -216,11 +216,6 @@ describe.skipIf(!runDatabaseTests)("Auth email identity PostgreSQL integration",
       username: "identity.corrected",
       email: "identity.corrected@example.invalid",
       createdByUserId: adminUserId,
-      invitation: {
-        tokenHash: newInvitationHash,
-        expiresAt: new Date(now.getTime() + 120_000),
-        usedAt: null,
-      },
       now,
     });
 
@@ -232,7 +227,7 @@ describe.skipIf(!runDatabaseTests)("Auth email identity PostgreSQL integration",
     } });
     expect((await db("auth_invitations").where({ token_hash: oldInvitationHash }).first()).used_at).toBeTruthy();
     expect((await db("password_reset_tokens").where({ token_hash: oldResetHash }).first()).used_at).toBeTruthy();
-    expect(await db("auth_invitations").where({ token_hash: newInvitationHash }).whereNull("used_at").first()).toBeTruthy();
+    expect(await db("auth_invitations").where({ token_hash: newInvitationHash }).whereNull("used_at").first()).toBeUndefined();
     await expect(repository.acceptInvitation(oldInvitationHash, "unused", new Date())).resolves.toBeNull();
 
     await db("auth_invitations").where({ user_id: primaryUserId }).delete();
@@ -253,7 +248,6 @@ describe.skipIf(!runDatabaseTests)("Auth email identity PostgreSQL integration",
       clinicId: clinicA,
       email: correctedEmail,
       createdByUserId: adminUserId,
-      invitation: { tokenHash, expiresAt: new Date(Date.now() + 60_000), usedAt: null },
       now: new Date(),
     });
     try {
@@ -267,9 +261,9 @@ describe.skipIf(!runDatabaseTests)("Auth email identity PostgreSQL integration",
         changedFields: ["email"],
       });
 
-      await repository.setUserBranches(adminUserId, clinicA, [authorizationBranchId]);
+      await repository.setUserBranches(adminUserId, clinicA, [authorizationBranchId], adminUserId);
       await expect(correction(`coverage-revoked-${randomUUID()}`)).resolves.toBeNull();
-      expect(Number((await db("auth_invitations").where({ user_id: primaryUserId }).whereNull("used_at").count<{ count: string }[]>({ count: "id" }).first())?.count)).toBe(1);
+      expect(Number((await db("auth_invitations").where({ user_id: primaryUserId }).whereNull("used_at").count<{ count: string }[]>({ count: "id" }).first())?.count)).toBe(0);
     } finally {
       await db("auth_invitations").where({ user_id: primaryUserId }).delete();
       await db("password_reset_tokens").where({ user_id: primaryUserId }).delete();
@@ -301,7 +295,6 @@ describe.skipIf(!runDatabaseTests)("Auth email identity PostgreSQL integration",
         clinicId: clinicA,
         email: "identity.orphan.changed@example.invalid",
         createdByUserId: adminUserId,
-        invitation: { tokenHash: `orphan-${randomUUID()}`, expiresAt: new Date(Date.now() + 60_000), usedAt: null },
         now: new Date(),
       })).resolves.toBeNull();
       expect((await db("users").select("email").where({ id: orphanUserId }).first()).email).toBe("identity.orphan@example.invalid");
@@ -337,7 +330,6 @@ describe.skipIf(!runDatabaseTests)("Auth email identity PostgreSQL integration",
       username: `identity.concurrent.corrected.${index + 1}`,
       email: sharedEmail,
       createdByUserId: adminUserId,
-      invitation: { tokenHash: `concurrent-token-${randomUUID()}`, expiresAt: new Date(now.getTime() + 60_000), usedAt: null },
       now,
     })));
 
@@ -348,6 +340,7 @@ describe.skipIf(!runDatabaseTests)("Auth email identity PostgreSQL integration",
     await db("employee_branches").whereIn("employee_id", employeeIds).delete();
     await db("employees").whereIn("id", employeeIds).delete();
     await db("user_branches").whereIn("user_id", [firstUserId, secondUserId]).delete();
+    await db("security_audit_events").whereIn("target_user_id", [firstUserId, secondUserId]).delete();
     await db("users").whereIn("id", [firstUserId, secondUserId]).delete();
   });
 
@@ -377,7 +370,6 @@ describe.skipIf(!runDatabaseTests)("Auth email identity PostgreSQL integration",
       username: "legacy.mixedcase",
       email: "identity.corrected-again@example.invalid",
       createdByUserId: adminUserId,
-      invitation: { tokenHash: `normalized-collision-${randomUUID()}`, expiresAt: new Date(Date.now() + 60_000), usedAt: null },
       now: new Date(),
     })).rejects.toMatchObject({ name: "AuthIdentityConflictError" });
 

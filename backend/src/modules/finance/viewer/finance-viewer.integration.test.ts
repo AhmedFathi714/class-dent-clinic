@@ -31,7 +31,7 @@ describe.skipIf(!runDatabaseTests)("Finance Viewer PostgreSQL and HTTP authoriza
   const service = new FinanceViewerService(new KnexFinanceViewerRepository(db));
 
   const viewerContext = (overrides: Partial<AuthContext> = {}): AuthContext => ({
-    user: { id: actorId, username: "finance.viewer.fixture", email: "", name: "Synthetic Finance Viewer", initials: "S", status: "ACTIVE" },
+    user: { mustChangePassword: false, temporaryPasswordExpiresAt: null, id: actorId, username: "finance.viewer.fixture", email: "", name: "Synthetic Finance Viewer", initials: "S", status: "ACTIVE" },
     clinic: { id: clinicId, name: "Synthetic Finance Viewer Clinic" },
     branches: [{ id: branchA, name: "Viewer Branch A" }],
     roles: ["FINANCE_VIEWER"],

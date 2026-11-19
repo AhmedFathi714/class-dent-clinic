@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { AuthContext } from "../../auth/auth.types";
 import { FinanceService } from "./finance.service";
 
-const context = (permissions: string[]): AuthContext => ({ user: { id: randomUUID(), username: "finance.fixture", email: "finance.fixture@example.invalid", name: "Finance Fixture", initials: "F", status: "ACTIVE" }, clinic: { id: randomUUID(), name: "Fixture" }, branches: [{ id: randomUUID(), name: "Fixture" }], roles: ["OWNER"], permissions });
+const context = (permissions: string[]): AuthContext => ({ user: { mustChangePassword: false, temporaryPasswordExpiresAt: null, id: randomUUID(), username: "finance.fixture", email: "finance.fixture@example.invalid", name: "Finance Fixture", initials: "F", status: "ACTIVE" }, clinic: { id: randomUUID(), name: "Fixture" }, branches: [{ id: randomUUID(), name: "Fixture" }], roles: ["OWNER"], permissions });
 
 describe("FinanceService validation", () => {
   it("rejects zero and negative-equivalent payment values before persistence", async () => {

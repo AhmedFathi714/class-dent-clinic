@@ -26,7 +26,7 @@ describe.skipIf(!enabled)('Orthodontic agreements PostgreSQL integration', () =>
   const now = new Date('2026-10-15T09:00:00.000Z')
   let clinicId = '', branchId = '', ownerId = '', receptionId = '', doctorUserId = '', doctorId = '', patientId = '', caseId = ''; let serviceIds:string[]=[]
   const permissions = ['patient_accounts.view', 'payments.view', 'payments.create', 'patient_credits.create', 'patient_credits.apply', 'finance_requests.create', 'finance_requests.review', 'finance_requests.execute', 'treatment_billing.activate']
-  const context = (actor = ownerId, roles = ['OWNER'], customPermissions = permissions): AuthContext => ({ user: { id: actor, username: 'agreement.fixture', email: 'agreement.fixture@example.invalid', name: 'Agreement Fixture', initials: 'A', status: 'ACTIVE' }, clinic: { id: clinicId, name: 'Class Dent' }, branches: [{ id: branchId, name: 'Synthetic Agreement Branch' }], roles, permissions: customPermissions })
+  const context = (actor = ownerId, roles = ['OWNER'], customPermissions = permissions): AuthContext => ({ user: { mustChangePassword: false, temporaryPasswordExpiresAt: null, id: actor, username: 'agreement.fixture', email: 'agreement.fixture@example.invalid', name: 'Agreement Fixture', initials: 'A', status: 'ACTIVE' }, clinic: { id: clinicId, name: 'Class Dent' }, branches: [{ id: branchId, name: 'Synthetic Agreement Branch' }], roles, permissions: customPermissions })
   const agreementService = new AgreementService(new AgreementRepository(db), () => now)
   const financeService = new FinanceService(new KnexFinanceRepository(db), () => now)
   const treatmentBillingService = new TreatmentBillingService(new TreatmentBillingRepository(db), () => now)

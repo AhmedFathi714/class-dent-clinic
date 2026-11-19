@@ -8,6 +8,7 @@ import type {
 } from "../employee.types";
 
 export interface EmployeeRepository {
+  authorizeMutation(clinicId: string, actorUserId: string, permission: string, requestedBranchIds?: string[], targetEmployeeId?: string, requireOwner?: boolean): Promise<void>;
   search(clinicId: string, criteria: EmployeeSearchCriteria): Promise<EmployeePage>;
   findById(clinicId: string, employeeId: string): Promise<Employee | null>;
   roleIdsBelongToClinic(clinicId: string, roleIds: string[]): Promise<boolean>;

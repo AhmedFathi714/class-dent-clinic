@@ -1,3 +1,5 @@
+import { canResendInvitation } from "../../auth/infrastructure/knex-invitation-eligibility";
+import { lockAccountManagementScope } from "../../auth/infrastructure/knex-account-management-scope";
 import type { Knex } from "knex";
 import { db } from "../../../shared/database/knex";
 import type { AdminUserSummary } from "../../auth/auth.types";
@@ -37,6 +39,10 @@ const dateOnly = (value: string | Date | null): string | null => {
 
 export class KnexEmployeeRepository implements EmployeeRepository {
   constructor(private readonly connection: Knex | Knex.Transaction = db) {}
+
+  async authorizeMutation(clinicId: string, actorUserId: string, permission: string, requestedBranchIds?: string[], targetEmployeeId?: string, requireOwner?: boolean): Promise<void> {
+    await lockAccountManagementScope(this.connection, { clinicId, actorUserId, permission, requestedBranchIds, targetEmployeeId, requireOwner });
+  }
 
   async search(clinicId: string, criteria: EmployeeSearchCriteria): Promise<EmployeePage> {
     const base = this.connection<EmployeeRow>("employees").where("employees.clinic_id", clinicId);
@@ -277,12 +283,13 @@ export class KnexEmployeeRepository implements EmployeeRepository {
   }
 
   private async loadAccount(userId: string, clinicId: string): Promise<AdminUserSummary> {
-    const user = await this.connection("users").select("id", "username", "email", "display_name", "status")
+    const user = await this.connection("users").select("id", "username", "email", "display_name", "status", "must_change_password", "temporary_password_expires_at", "onboarding_method")
       .where({ id: userId, clinic_id: clinicId }).first();
     const roles = await this.connection("roles").select("roles.id", "roles.code").join("user_roles", "roles.id", "user_roles.role_id")
       .where("user_roles.user_id", userId).orderBy("roles.code");
     const branches = await this.connection("branches").select("branches.id", "branches.name").join("user_branches", "branches.id", "user_branches.branch_id")
       .where("user_branches.user_id", userId).orderBy("branches.name");
-    return { id: String(user.id), username: String(user.username), email: String(user.email ?? ""), name: String(user.display_name), status: user.status, roles, branches };
+    return { canResendInvitation: await canResendInvitation(this.connection, user), id: String(user.id), username: String(user.username), email: String(user.email ?? ""), name: String(user.display_name), status: user.status, mustChangePassword: Boolean(user.must_change_password),
+        onboardingMethod: user.onboarding_method ?? null, temporaryPasswordExpiresAt: user.temporary_password_expires_at?.toISOString() ?? null, roles, branches };
   }
 }

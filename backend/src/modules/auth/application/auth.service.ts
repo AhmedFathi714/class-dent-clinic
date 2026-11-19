@@ -1,3 +1,5 @@
+import { randomBytes } from "node:crypto";
+import { assertPasswordPolicy } from "../domain/password-policy";
 import { AppError } from "../../../shared/errors/appError";
 import type {
   AuthContext,
@@ -57,11 +59,12 @@ export class AuthService {
     }
 
     await this.repository.clearFailedLogins(user.id, new Date());
-    return this.createNewSession(await this.loadActiveContext(user.id), client);
+    return this.createNewSession(await this.loadActiveContext(user.id), client, user.passwordHash);
   }
 
   async acceptInvitation(token: string, password: string): Promise<void> {
-    this.assertStrongPassword(password);
+    const identity = await this.repository.findUserForCredentialToken("INVITATION", this.oneTimeTokens.hash(token));
+    assertPasswordPolicy(password, identity ? [identity.username, identity.email, identity.name] : []);
     const passwordHash = await this.passwordHasher.hash(password);
     const userId = await this.repository.acceptInvitation(
       this.oneTimeTokens.hash(token),
@@ -86,11 +89,11 @@ export class AuthService {
 
   async requestForgotPassword(email: string): Promise<void> {
     const user = await this.repository.findUserByEmail(email);
-    if (!user || !user.email || !["ACTIVE", "LOCKED"].includes(user.status))
+    if (!user || !user.email || user.mustChangePassword || !["ACTIVE", "LOCKED"].includes(user.status))
       return;
 
     const token = this.oneTimeTokens.create();
-    await this.repository.createPasswordReset({
+    const created = await this.repository.createPasswordReset({
       userId: user.id,
       tokenHash: token.hash,
       expiresAt: new Date(
@@ -99,6 +102,8 @@ export class AuthService {
       ),
       usedAt: null,
     });
+
+    if (!created) return;
 
     try {
       await this.emailSender.sendPasswordReset({
@@ -124,7 +129,8 @@ export class AuthService {
   }
 
   async completePasswordReset(token: string, password: string): Promise<void> {
-    this.assertStrongPassword(password);
+    const identity = await this.repository.findUserForCredentialToken("RESET", this.oneTimeTokens.hash(token));
+    assertPasswordPolicy(password, identity ? [identity.username, identity.email, identity.name] : []);
     const passwordHash = await this.passwordHasher.hash(password);
     const userId = await this.repository.completePasswordReset(
       this.oneTimeTokens.hash(token),
@@ -154,11 +160,13 @@ export class AuthService {
     currentPassword: string,
     newPassword: string,
   ): Promise<void> {
-    this.assertStrongPassword(newPassword);
+
     const userId = actor.user.id;
     const user = await this.repository.findUserById(userId);
     if (!user || user.status !== "ACTIVE" || !user.passwordHash)
       throw this.unauthenticated();
+    assertPasswordPolicy(newPassword, [user.username, user.email, user.name]);
+    this.assertTemporaryCredentialValid(user);
     if (
       !(await this.passwordHasher.compare(currentPassword, user.passwordHash))
     )
@@ -170,17 +178,12 @@ export class AuthService {
         "AUTH_PASSWORD_UNCHANGED",
       );
     }
-    await this.repository.changeOwnPassword(
+    if (!await this.repository.changeOwnPassword(
       userId,
       await this.passwordHasher.hash(newPassword),
       new Date(),
-    );
-    await this.audit.record({
-      clinicId: actor.clinic.id,
-      actorUserId: userId,
-      targetUserId: userId,
-      action: "PASSWORD_CHANGED",
-    });
+      user.passwordHash,
+    )) throw this.unauthenticated();
     await this.sendPasswordChangedNotice(user.email, user.name);
   }
 
@@ -242,6 +245,7 @@ export class AuthService {
     const { userId, sessionId } = this.tokenService.verifyAccessToken(accessToken);
     const context = await this.repository.getAuthorizationStatus(userId, sessionId, new Date());
     if (!context || !context.isActive) throw this.unauthenticated();
+    this.assertTemporaryCredentialValid(context.user);
     assertAllowedAuthorizationScope(context.roles, context.permissions, 403);
     const { isActive: _isActive, ...safeContext } = context;
     return safeContext;
@@ -260,17 +264,18 @@ export class AuthService {
       ))
     )
       throw this.unauthenticated();
-    return { context: await this.loadActiveContext(userId), sessionId };
+    return { context: await this.authorizationStatus(accessToken), sessionId };
   }
 
   private async createNewSession(
     context: AuthContext,
     client: SessionClientInfo,
+    expectedPasswordHash: string,
   ): Promise<AuthSession> {
     const userId = context.user.id;
     const refreshToken = this.tokenService.createRefreshToken(userId);
     const session = this.toRefreshSession(userId, refreshToken, client);
-    await this.repository.createRefreshSession(session);
+    if (!await this.repository.createRefreshSession(session, expectedPasswordHash)) throw this.unauthenticated();
     return {
       ...context,
       accessToken: this.tokenService.createAccessToken(userId, session.id),
@@ -300,24 +305,36 @@ export class AuthService {
   private async loadActiveContext(userId: string): Promise<AuthContext> {
     const context = await this.repository.getAuthContext(userId);
     if (!context || !context.isActive) throw this.unauthenticated();
+    this.assertTemporaryCredentialValid(context.user);
     assertAllowedAuthorizationScope(context.roles, context.permissions, 403);
     const { isActive: _isActive, ...safeContext } = context;
     return safeContext;
   }
 
-  private assertStrongPassword(password: string): void {
-    if (
-      password.length < 10 ||
-      !/[a-z]/.test(password) ||
-      !/[A-Z]/.test(password) ||
-      !/\d/.test(password)
-    ) {
-      throw new AppError(
-        "Password must be at least 10 characters and include upper-case, lower-case and a number",
-        400,
-        "AUTH_PASSWORD_WEAK",
-      );
-    }
+  async issueTemporaryCredential(
+    actor: AuthContext,
+    userId: string,
+    input: { emailVerified?: unknown; handoffConfirmed?: unknown; reason?: unknown },
+  ): Promise<{ temporaryPassword: string; expiresAt: string }> {
+    if (!actor.roles.includes("OWNER") || !actor.permissions.includes("users.manage") || actor.user.mustChangePassword)
+      throw new AppError("Owner authorization is required", 403, "AUTH_FORBIDDEN");
+    if (input.emailVerified !== true || input.handoffConfirmed !== true || typeof input.reason !== "string" || input.reason.trim().length < 5 || input.reason.trim().length > 200)
+      throw new AppError("Verified email, protected handoff and reason are required", 400, "AUTH_INVALID_INPUT");
+    if (actor.user.id === userId) throw new AppError("Use your own password change flow", 409, "AUTH_CANNOT_ISSUE_SELF");
+    const temporaryPassword = randomBytes(18).toString("base64url");
+    const now = new Date();
+    const expiresAt = new Date(now.getTime() + 48 * 3600000);
+    await this.repository.issueTemporaryCredential({
+      clinicId: actor.clinic.id, actorUserId: actor.user.id, userId,
+      passwordHash: await this.passwordHasher.hash(temporaryPassword), expiresAt, now,
+      reason: input.reason.trim(),
+    });
+    return { temporaryPassword, expiresAt: expiresAt.toISOString() };
+  }
+
+  private assertTemporaryCredentialValid(user: { mustChangePassword: boolean; temporaryPasswordExpiresAt: string | null }): void {
+    if (user.mustChangePassword && (!user.temporaryPasswordExpiresAt || !Number.isFinite(Date.parse(user.temporaryPasswordExpiresAt)) || Date.parse(user.temporaryPasswordExpiresAt) <= Date.now()))
+      throw new AppError("Temporary credential has expired; contact an Owner", 401, "AUTH_TEMPORARY_PASSWORD_EXPIRED");
   }
 
   private invalidCredentials(): AppError {

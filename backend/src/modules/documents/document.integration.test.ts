@@ -48,7 +48,7 @@ describe.skipIf(!enabled)(
       ],
       branchIds = [branchId],
     ): AuthContext => ({
-      user: {
+      user: { mustChangePassword: false, temporaryPasswordExpiresAt: null,
         id: userId,
         username: "document.fixture",
         email: "document.fixture@example.invalid",

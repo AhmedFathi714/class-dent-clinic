@@ -1,5 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
+import { createRequire } from 'node:module'
 import { expect, test, type APIRequestContext, type Browser, type Page } from '@playwright/test'
 
 test.skip(process.env.FULLSTACK_STAFF_ONBOARDING !== 'true', 'Runs only through the isolated onboarding verification runtime')
@@ -12,9 +13,24 @@ const fixture = JSON.parse(process.env.FULLSTACK_ONBOARDING_FIXTURE ?? '{}') as 
 const ownerPassword = process.env.DEV_OWNER_PASSWORD!
 const mailRoot = process.env.FULLSTACK_MAIL_CAPTURE_ROOT!
 
+test.beforeEach(async () => {
+  const backendRequire = createRequire(new URL('../../backend/package.json', import.meta.url))
+  backendRequire('./scripts/test-database-guard').assertSafeTestDatabase()
+  if (process.env.DB_HOST !== '127.0.0.1') throw new Error('LOCAL_SYNTHETIC_FIXTURE_REQUIRED')
+  const { Client } = backendRequire('pg')
+  const db = new Client({ host: process.env.DB_HOST, port: Number(process.env.DB_PORT), database: process.env.DB_NAME, user: process.env.DB_USER, password: process.env.DB_PASSWORD })
+  try {
+    await db.connect()
+    expect((await db.query('select current_database() as name')).rows[0].name).toBe(process.env.DB_NAME)
+    // Cases use independent identities but share localhost; isolate only cross-case rate buckets.
+    // Production limits remain active within each scenario, with a separate 429 regression.
+    await db.query("delete from auth_rate_limits where action in ('LOGIN','ACCEPT_INVITATION','REFRESH')")
+  } finally { await db.end() }
+})
+
 async function apiLogin(request: APIRequestContext, identifier: string, password: string) {
   const response = await request.post('/api/auth/login', { data: { identifier, password } })
-  expect(response.ok(), await response.text()).toBeTruthy()
+  expect(response.status()).toBe(200)
   return (await response.json()).data.accessToken as string
 }
 
@@ -25,7 +41,7 @@ async function browserLogin(page: Page, identifier: string, password: string) {
   const responsePromise = page.waitForResponse(response => response.url().endsWith('/api/auth/login') && response.request().method() === 'POST')
   await page.getByRole('button', { name: 'دخول إلى مساحة العمل' }).click()
   const response = await responsePromise
-  expect(response.ok(), await response.text()).toBeTruthy()
+  expect(response.status()).toBe(200)
   await expect(page).not.toHaveURL(/\/login$/)
 }
 
@@ -63,15 +79,37 @@ function invitationLink(message: string) {
   return match[0]
 }
 
+async function modelPreMigrationInvitation(userId: string) {
+  const backendRequire = createRequire(new URL('../../backend/package.json', import.meta.url))
+  backendRequire('./scripts/test-database-guard').assertSafeTestDatabase()
+  if (process.env.DB_HOST !== '127.0.0.1') throw new Error('LOCAL_SYNTHETIC_FIXTURE_REQUIRED')
+  const { Client } = backendRequire('pg')
+  const db = new Client({ host: process.env.DB_HOST, port: Number(process.env.DB_PORT), database: process.env.DB_NAME, user: process.env.DB_USER, password: process.env.DB_PASSWORD })
+  try {
+    await db.connect()
+    expect((await db.query('select current_database() as name')).rows[0].name).toBe(process.env.DB_NAME)
+    // Only model the nullable marker of a historical invitation; no credential or permission shortcut.
+    const result = await db.query("update users set onboarding_method=null where id=$1 and status='INVITED' and exists (select 1 from auth_invitations where user_id=$1)", [userId])
+    expect(result.rowCount).toBe(1)
+  } finally { await db.end() }
+}
+
 async function activate(browser: Browser, link: string, password: string, accepted: boolean) {
   const context = await browser.newContext({ locale: 'ar-EG' })
   const page = await context.newPage()
   await page.goto(link)
   await page.getByLabel('كلمة المرور الجديدة').fill(password)
   await page.getByLabel('تأكيد كلمة المرور').fill(password)
+  const activationResponse = page.waitForResponse(response => response.url().endsWith('/api/auth/invitations/accept') && response.request().method() === 'POST')
   await page.getByRole('button', { name: 'تفعيل الحساب' }).click()
-  if (accepted) await expect(page.getByText('تم تفعيل حسابك بنجاح')).toBeVisible()
-  else await expect(page.getByRole('alert')).toBeVisible()
+  const result = await activationResponse
+  if (accepted) {
+    expect(result.status()).toBe(204)
+    await expect(page.getByText('تم تفعيل حسابك بنجاح')).toBeVisible()
+  } else {
+    expect(result.status()).toBe(400)
+    await expect(page.getByRole('alert')).toBeVisible()
+  }
   await context.close()
 }
 
@@ -93,19 +131,24 @@ test('invited identity correction, activation and live two-branch authorization 
   await page.locator('fieldset').filter({ hasText: 'الأدوار' }).getByLabel('الاستقبال').check()
   const initialMailCount = capturedMail(initialIdentity.email).length
   const createResponsePromise = page.waitForResponse(response => response.url().endsWith('/api/employees') && response.request().method() === 'POST')
+  await page.getByLabel('طريقة بدء الاستخدام').selectOption('INVITATION')
   await page.getByRole('button', { name: 'إضافة وإرسال الدعوة' }).click()
   const createResponse = await createResponsePromise
   expect(createResponse.status(), await createResponse.text()).toBe(201)
   const created = (await createResponse.json()).data.employee
   const firstInvite = invitationLink(await waitForMail(initialIdentity.email, initialMailCount))
+  await modelPreMigrationInvitation(created.account.id)
 
   await page.goto(`/team/${created.id}`)
   const correctedMailCount = capturedMail(correctedIdentity.email).length
   await page.getByLabel('البريد الإلكتروني المصحح').fill(correctedIdentity.email)
   await page.getByLabel('اسم المستخدم المصحح').fill(correctedIdentity.username)
   const correctionResponsePromise = page.waitForResponse(response => response.url().endsWith(`/api/auth/users/${created.account.id}/invited-identity`) && response.request().method() === 'PATCH')
-  await page.getByRole('button', { name: 'حفظ التصحيح وإرسال دعوة جديدة' }).click()
+  await page.getByRole('button', { name: 'حفظ التصحيح', exact: true }).click()
   expect((await correctionResponsePromise).ok()).toBe(true)
+  expect(capturedMail(correctedIdentity.email)).toHaveLength(correctedMailCount)
+  await page.getByRole('button', { name: 'إعادة إرسال الدعوة', exact: true }).click()
+  await page.getByRole('button', { name: 'إرسال الدعوة', exact: true }).click()
   const replacementInvite = invitationLink(await waitForMail(correctedIdentity.email, correctedMailCount))
 
   await activate(browser, firstInvite, `Rejected${suffix}Aa1`, false)
@@ -186,12 +229,43 @@ test('an A-only Owner cannot correct a B-only invited employee identity or inval
   await page.locator('fieldset').filter({ hasText: 'الأدوار' }).getByLabel('المالك / الإدارة').check()
   const ownerMailCount = capturedMail(branchOwner.email).length
   const createOwnerPromise = page.waitForResponse(response => response.url().endsWith('/api/employees') && response.request().method() === 'POST')
+  await page.getByLabel('طريقة بدء الاستخدام').selectOption('INVITATION')
   await page.getByRole('button', { name: 'إضافة وإرسال الدعوة' }).click()
   const createOwnerResponse = await createOwnerPromise
   expect(createOwnerResponse.status(), await createOwnerResponse.text()).toBe(201)
   const ownerInvite = invitationLink(await waitForMail(branchOwner.email, ownerMailCount))
   await activate(browser, ownerInvite, branchOwner.password, true)
   const branchOwnerToken = await apiLogin(request, branchOwner.username, branchOwner.password)
+  const ownerContext = await browser.newContext({ locale: 'ar-EG' })
+  const scopedOwnerPage = await ownerContext.newPage()
+  await browserLogin(scopedOwnerPage, branchOwner.username, branchOwner.password)
+  await scopedOwnerPage.goto('/team')
+  await scopedOwnerPage.getByRole('button', { name: 'إضافة موظف', exact: true }).click()
+  for (const title of ['فروع العمل', 'فروع الدخول للنظام']) {
+    const selector = scopedOwnerPage.getByRole('dialog').locator('fieldset').filter({ hasText: title })
+    await expect(selector.getByLabel(fixture.branchA.name)).toBeVisible()
+    await expect(selector.getByLabel(fixture.branchB.name)).toHaveCount(0)
+  }
+  const scopedReferenceResponse = await request.get('/api/auth/account-reference-data', { headers: { Authorization: `Bearer ${branchOwnerToken}` } })
+  expect(scopedReferenceResponse.status()).toBe(200)
+  const scopedReference = (await scopedReferenceResponse.json()).data
+  expect(scopedReference.branches.map((branch: { id: string }) => branch.id)).toEqual([fixture.branchA.id])
+  const roleId = scopedReference.roles.find((role: { code: string }) => role.code === 'RECEPTION').id
+  const ownerRoleId = scopedReference.roles.find((role: { code: string }) => role.code === 'OWNER').id
+  for (const [workBranchIds, accessBranchIds] of [
+    [[fixture.branchB.id], [fixture.branchB.id]],
+    [[fixture.branchA.id], [fixture.branchB.id]],
+    [[fixture.branchA.id, fixture.branchB.id], [fixture.branchA.id]],
+  ]) {
+    const deniedCreation = await request.post('/api/employees', {
+      headers: { Authorization: `Bearer ${branchOwnerToken}` },
+      // Owner targets legitimately support work/access differences; test scope rejection rather than malformed Reception assignments.
+      data: { fullName: 'Synthetic denied employee', username: `forged.${suffix}`, email: `forged.${suffix}@example.invalid`, roleIds: [accessBranchIds.some(id => !workBranchIds.includes(id)) ? ownerRoleId : roleId], workBranchIds, accessBranchIds, onboardingMethod: 'INVITATION' },
+    })
+    expect(deniedCreation.status()).toBe(403)
+    expect(capturedMail(`forged.${suffix}@example.invalid`)).toHaveLength(0)
+  }
+  await ownerContext.close()
 
   await page.goto('/team')
   await page.getByRole('button', { name: 'إضافة موظف' }).click()
@@ -203,6 +277,7 @@ test('an A-only Owner cannot correct a B-only invited employee identity or inval
   await page.locator('fieldset').filter({ hasText: 'الأدوار' }).getByLabel('الاستقبال').check()
   const targetMailCount = capturedMail(branchTarget.email).length
   const createTargetPromise = page.waitForResponse(response => response.url().endsWith('/api/employees') && response.request().method() === 'POST')
+  await page.getByLabel('طريقة بدء الاستخدام').selectOption('INVITATION')
   await page.getByRole('button', { name: 'إضافة وإرسال الدعوة' }).click()
   const createTargetResponse = await createTargetPromise
   expect(createTargetResponse.status(), await createTargetResponse.text()).toBe(201)

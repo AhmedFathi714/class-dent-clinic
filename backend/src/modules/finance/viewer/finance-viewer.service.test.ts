@@ -7,7 +7,7 @@ const branchA = "11111111-1111-4111-8111-111111111111";
 const branchB = "22222222-2222-4222-8222-222222222222";
 
 const context = (overrides: Partial<AuthContext> = {}): AuthContext => ({
-  user: { id: "user-viewer", username: "viewer", email: "", name: "مراجع مالي", initials: "م", status: "ACTIVE" },
+  user: { mustChangePassword: false, temporaryPasswordExpiresAt: null, id: "user-viewer", username: "viewer", email: "", name: "مراجع مالي", initials: "م", status: "ACTIVE" },
   clinic: { id: "clinic-1", name: "Class Dent" },
   branches: [{ id: branchA, name: "Branch A" }],
   roles: ["FINANCE_VIEWER"],

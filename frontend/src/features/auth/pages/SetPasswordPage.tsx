@@ -27,8 +27,8 @@ export function SetPasswordPage({ mode }: { mode: 'invitation' | 'reset' }) {
       else await authApi.completePasswordReset(token, password)
       setDone(true)
     } catch (requestError) {
-      setError(requestError instanceof AuthApiError && requestError.code === 'AUTH_PASSWORD_WEAK'
-        ? 'استخدم 10 أحرف على الأقل، وحرفًا كبيرًا وصغيرًا ورقمًا.'
+      setError(requestError instanceof AuthApiError && ['AUTH_PASSWORD_WEAK', 'AUTH_PASSWORD_BLOCKED'].includes(requestError.code)
+        ? 'استخدم عبارة غير شائعة من 15 إلى 128 حرفًا، ومختلفة عن بيانات الحساب.'
         : 'الرابط غير صالح أو انتهت صلاحيته.')
     } finally {
       setLoading(false)
@@ -50,7 +50,7 @@ export function SetPasswordPage({ mode }: { mode: 'invitation' | 'reset' }) {
         <form onSubmit={submit} className="space-y-5">
           <PasswordInput label="كلمة المرور الجديدة" value={password} onChange={setPassword} />
           <PasswordInput label="تأكيد كلمة المرور" value={confirmation} onChange={setConfirmation} />
-          <p className="text-xs leading-6 text-ink-500">10 أحرف على الأقل، تشمل حرفًا كبيرًا وصغيرًا ورقمًا.</p>
+          <p className="text-xs leading-6 text-ink-500">من 15 إلى 128 حرفًا. المسافات والعربية والرموز مسموحة؛ تجنّب العبارات الشائعة وبيانات الحساب.</p>
           {error && <p role="alert" className="rounded-xl bg-danger/[0.07] px-4 py-3 text-sm text-danger">{error}</p>}
           <Button type="submit" className="w-full" disabled={loading}>{loading ? 'جاري الحفظ…' : invitation ? 'تفعيل الحساب' : 'حفظ كلمة المرور'}</Button>
         </form>

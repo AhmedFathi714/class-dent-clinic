@@ -167,7 +167,7 @@ describe.skipIf(!enabled)("Doctor clinical mutation live authorization", () => {
     });
 
     staleDoctorContext = {
-      user: {
+      user: { mustChangePassword: false, temporaryPasswordExpiresAt: null,
         id: doctorUserId,
         username: "security.doctor",
         email: "security.doctor@example.invalid",
