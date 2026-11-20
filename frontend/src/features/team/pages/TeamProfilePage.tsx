@@ -49,6 +49,9 @@ function AccountSection({ employee, reference, onUpdated }: { employee: Employee
     setRoles(account.roles.map((role) => role.id))
     setBranches(account.branches.map((branch) => branch.id))
   }, [account])
+  const manualRecoveryAvailable = reference?.emailDeliveryMode === 'MANUAL_ONLY' && ['ACTIVE', 'LOCKED'].includes(account.status)
+  const canIssueTemporaryCredential = employee.employmentStatus === 'ACTIVE' && account.status !== 'DISABLED'
+    && (account.status === 'INVITED' || Boolean(account.mustChangePassword) || manualRecoveryAvailable)
 
   const action = async (kind: 'status' | 'invite' | 'reset') => {
     const copy = kind === 'status'
@@ -74,15 +77,15 @@ function AccountSection({ employee, reference, onUpdated }: { employee: Employee
   }
 
   return <Section icon={<ShieldCheck />} title="حساب النظام">
-    <Details items={[["اسم المستخدم", account.username], ["البريد الإلكتروني", account.email], ["حالة الحساب", account.status], ["الأدوار", account.roles.map((role) => role.code).join('، ')], ["فروع الدخول", account.branches.map((branch) => branch.name).join('، ')]]} />
+    <Details items={[["اسم المستخدم", account.username], ["البريد الإلكتروني", account.email || 'غير مطلوب للهوية الداخلية'], ["حالة الحساب", account.status], ["الأدوار", account.roles.map((role) => role.code).join('، ')], ["فروع الدخول", account.branches.map((branch) => branch.name).join('، ')]]} />
     <p className="mt-4 text-sm font-semibold">{account.mustChangePassword ? 'في انتظار تغيير كلمة المرور المؤقتة' : account.status === 'INVITED' ? 'لم يبدأ استخدام الحساب بعد' : 'لا يوجد تغيير إلزامي لكلمة المرور'}</p>
     {temporaryOpen && <TemporaryCredentialDialog account={account} onClose={() => setTemporaryOpen(false)} onUpdated={onUpdated} />}
     {can('users.manage') && <div className="mt-5 space-y-4 border-t border-black/10 pt-4">
-      {(account.status === 'INVITED' || (account.status === 'ACTIVE' && account.mustChangePassword)) && <InvitedIdentityCorrection account={account} accessToken={accessToken!} onUpdated={onUpdated} />}
+      {(account.status === 'INVITED' || (account.status === 'ACTIVE' && account.mustChangePassword)) && <InvitedIdentityCorrection account={account} accessToken={accessToken!} emailDeliveryMode={reference?.emailDeliveryMode} onUpdated={onUpdated} />}
       <div className="flex flex-wrap gap-2">
-        {(account.status === 'INVITED' || account.mustChangePassword) && employee.employmentStatus === 'ACTIVE' && account.status !== 'DISABLED' && <Button size="sm" variant="secondary" onClick={() => setTemporaryOpen(true)}>{account.mustChangePassword ? 'إعادة إصدار كلمة مرور مؤقتة' : 'إصدار كلمة مرور مؤقتة'}</Button>}
-        {account.status === 'INVITED' && account.canResendInvitation === true && <Button size="sm" variant="secondary" onClick={() => void action('invite')}>إعادة إرسال الدعوة</Button>}
-        {!account.mustChangePassword && ['ACTIVE', 'LOCKED'].includes(account.status) && <Button size="sm" variant="secondary" icon={<KeyRound className="size-4" />} onClick={() => void action('reset')}>إعادة تعيين كلمة المرور</Button>}
+        {canIssueTemporaryCredential && <Button size="sm" variant="secondary" onClick={() => setTemporaryOpen(true)}>{account.mustChangePassword ? 'إعادة إصدار كلمة مرور مؤقتة' : manualRecoveryAvailable ? 'إصدار كلمة مرور مؤقتة جديدة' : 'إصدار كلمة مرور مؤقتة'}</Button>}
+        {reference?.emailDeliveryMode === 'SMTP' && account.status === 'INVITED' && account.canResendInvitation === true && <Button size="sm" variant="secondary" onClick={() => void action('invite')}>إعادة إرسال الدعوة</Button>}
+        {reference?.emailDeliveryMode === 'SMTP' && !account.mustChangePassword && ['ACTIVE', 'LOCKED'].includes(account.status) && <Button size="sm" variant="secondary" icon={<KeyRound className="size-4" />} onClick={() => void action('reset')}>إعادة تعيين كلمة المرور</Button>}
         <Button size="sm" variant="secondary" onClick={() => void action('status')}>{account.status === 'DISABLED' ? 'تفعيل حساب النظام' : 'تعطيل حساب النظام'}</Button>
       </div>
       {reference && <>
@@ -96,12 +99,12 @@ function AccountSection({ employee, reference, onUpdated }: { employee: Employee
   </Section>
 }
 
-function InvitedIdentityCorrection({ account, accessToken, onUpdated }: { account: ManagedUser; accessToken: string; onUpdated: () => Promise<void> }) {
-  const [form, setForm] = useState({ email: account.email, username: account.username })
+function InvitedIdentityCorrection({ account, accessToken, emailDeliveryMode, onUpdated }: { account: ManagedUser; accessToken: string; emailDeliveryMode?: AccountReferenceData['emailDeliveryMode']; onUpdated: () => Promise<void> }) {
+  const [form, setForm] = useState({ email: account.email ?? '', username: account.username })
   const [message, setMessage] = useState('')
-  useEffect(() => setForm({ email: account.email, username: account.username }), [account.email, account.username])
+  useEffect(() => setForm({ email: account.email ?? '', username: account.username }), [account.email, account.username])
   const mutation = useMutation({
-    mutationFn: () => authApi.correctInvitedIdentity(accessToken, account.id, form),
+    mutationFn: () => authApi.correctInvitedIdentity(accessToken, account.id, emailDeliveryMode === 'SMTP' ? form : { username: form.username }),
     onSuccess: async () => {
       setMessage('')
       await onUpdated()
@@ -118,11 +121,11 @@ function InvitedIdentityCorrection({ account, accessToken, onUpdated }: { accoun
     <h3 className="text-sm font-bold text-ink-950">تصحيح بيانات الحساب قبل التفعيل</h3>
     <p className="mt-1 text-xs leading-5 text-ink-600">حفظ البيانات بدون إرسال بريد أو تغيير كلمة المرور المؤقتة. عند تغيير البريد تُلغى روابط البريد القديمة. للحسابات التي بدأت بدعوة، إرسال دعوة جديدة إجراء منفصل بعد التحقق من العنوان.</p>
     <div className="mt-4 grid gap-3 sm:grid-cols-2">
-      <Input id="invited-account-email" label="البريد الإلكتروني المصحح" type="email" autoComplete="off" required value={form.email} onChange={(event) => setForm({ ...form, email: event.target.value })} />
+      {emailDeliveryMode === 'SMTP' && <Input id="invited-account-email" label="البريد الإلكتروني المصحح" type="email" autoComplete="off" required value={form.email} onChange={(event) => setForm({ ...form, email: event.target.value })} />}
       <Input id="invited-account-username" label="اسم المستخدم المصحح" autoComplete="off" required value={form.username} onChange={(event) => setForm({ ...form, username: event.target.value })} />
     </div>
     {message && <p className="mt-3 text-sm font-semibold text-danger" role="alert">{message}</p>}
-    <Button className="mt-4" size="sm" type="submit" disabled={mutation.isPending || (form.email === account.email && form.username === account.username)}>
+    <Button className="mt-4" size="sm" type="submit" disabled={mutation.isPending || (form.email === (account.email ?? '') && form.username === account.username)}>
       {mutation.isPending ? 'جاري الحفظ…' : 'حفظ التصحيح'}
     </Button>
   </form>

@@ -32,6 +32,7 @@ class TestTokens implements OneTimeTokenService {
 }
 
 class TestEmail implements EmailSender {
+  deliveryMode: "MANUAL_ONLY" | "SMTP" = "SMTP";
   invitations: Array<{ email: string; name: string; token: string }> = [];
   fail = false;
   async sendInvitation(input: { email: string; name: string; token: string }) {
@@ -163,6 +164,39 @@ describe.skipIf(!runDatabaseTests)("Employee PostgreSQL integration", () => {
     expect(await db("audit_logs").where({ entity_id: createdEmployeeId, action: "EMPLOYEE_CREATED" }).first()).toBeTruthy();
   });
 
+  it("creates a manual internal login identity without fabricating an email address", async () => {
+    const result = await service.createWithAccount(ownerContext(), {
+      ...validInput("manual-no-email"),
+      email: "",
+      onboardingMethod: "TEMPORARY_PASSWORD",
+    });
+    expect(result.account).toMatchObject({ email: "", onboardingMethod: "TEMPORARY_PASSWORD" });
+    expect((await db("users").where({ id: result.account.id }).first()).email).toBeNull();
+    expect(await db("auth_invitations").where({ user_id: result.account.id }).first()).toBeUndefined();
+  });
+
+  it("rejects invitation onboarding before writes when delivery mode is MANUAL_ONLY", async () => {
+    const before = {
+      users: Number((await db("users").where({ clinic_id: clinicA }).count<{ count: string }[]>({ count: "id" }).first())?.count),
+      employees: Number((await db("employees").where({ clinic_id: clinicA }).count<{ count: string }[]>({ count: "id" }).first())?.count),
+      invitations: Number((await db("auth_invitations").count<{ count: string }[]>({ count: "user_id" }).first())?.count),
+    };
+    email.deliveryMode = "MANUAL_ONLY";
+    try {
+      await expect(service.createWithAccount(ownerContext(), {
+        ...validInput("manual-mode-invite"),
+        onboardingMethod: "INVITATION",
+      })).rejects.toMatchObject({ statusCode: 409, code: "AUTH_EMAIL_DELIVERY_DISABLED" });
+      expect({
+        users: Number((await db("users").where({ clinic_id: clinicA }).count<{ count: string }[]>({ count: "id" }).first())?.count),
+        employees: Number((await db("employees").where({ clinic_id: clinicA }).count<{ count: string }[]>({ count: "id" }).first())?.count),
+        invitations: Number((await db("auth_invitations").count<{ count: string }[]>({ count: "user_id" }).first())?.count),
+      }).toEqual(before);
+    } finally {
+      email.deliveryMode = "SMTP";
+    }
+  });
+
   it("rolls back Employee when email or username conflicts", async () => {
     const before = Number((await db("employees").where({ clinic_id: clinicA }).count<{ count: string }[]>({ count: "id" }).first())?.count);
     await expect(service.createWithAccount(ownerContext(), { ...validInput("102"), email: "employee.101@example.invalid" }))
@@ -171,6 +205,49 @@ describe.skipIf(!runDatabaseTests)("Employee PostgreSQL integration", () => {
       .rejects.toMatchObject({ statusCode: 409, code: "AUTH_USER_EXISTS" });
     const after = Number((await db("employees").where({ clinic_id: clinicA }).count<{ count: string }[]>({ count: "id" }).first())?.count);
     expect(after).toBe(before);
+  });
+
+  it("rejects a lowercase employee username that collides with a mixed-case Owner with zero side effects", async () => {
+    await db("users").where({ id: actorUserId }).update({ username: "Mixed.Owner" });
+    const before = {
+      users: Number((await db("users").where({ clinic_id: clinicA }).count<{ count: string }[]>({ count: "id" }).first())?.count),
+      employees: Number((await db("employees").where({ clinic_id: clinicA }).count<{ count: string }[]>({ count: "id" }).first())?.count),
+      userBranches: Number((await db("user_branches").where({ clinic_id: clinicA }).count<{ count: string }[]>({ count: "user_id" }).first())?.count),
+      employeeBranches: Number((await db("employee_branches").where({ clinic_id: clinicA }).count<{ count: string }[]>({ count: "employee_id" }).first())?.count),
+      invitations: Number((await db("auth_invitations").count<{ count: string }[]>({ count: "user_id" }).first())?.count),
+      audit: Number((await db("audit_logs").where({ clinic_id: clinicA }).count<{ count: string }[]>({ count: "id" }).first())?.count),
+      emails: email.invitations.length,
+    };
+    try {
+      await expect(service.createWithAccount(ownerContext(), {
+        ...validInput("mixed-owner-collision"),
+        username: "mixed.owner",
+      })).rejects.toMatchObject({ statusCode: 409, code: "AUTH_USER_EXISTS" });
+      expect({
+        users: Number((await db("users").where({ clinic_id: clinicA }).count<{ count: string }[]>({ count: "id" }).first())?.count),
+        employees: Number((await db("employees").where({ clinic_id: clinicA }).count<{ count: string }[]>({ count: "id" }).first())?.count),
+        userBranches: Number((await db("user_branches").where({ clinic_id: clinicA }).count<{ count: string }[]>({ count: "user_id" }).first())?.count),
+        employeeBranches: Number((await db("employee_branches").where({ clinic_id: clinicA }).count<{ count: string }[]>({ count: "employee_id" }).first())?.count),
+        invitations: Number((await db("auth_invitations").count<{ count: string }[]>({ count: "user_id" }).first())?.count),
+        audit: Number((await db("audit_logs").where({ clinic_id: clinicA }).count<{ count: string }[]>({ count: "id" }).first())?.count),
+        emails: email.invitations.length,
+      }).toEqual(before);
+    } finally {
+      await db("users").where({ id: actorUserId }).update({ username: "employee.test.owner" });
+    }
+  });
+
+  it("allows only one of two concurrent case-variant account creations", async () => {
+    const username = `employee.concurrent.${randomUUID()}`;
+    const attempts = await Promise.allSettled([
+      service.createWithAccount(ownerContext(), { ...validInput("concurrent-a"), username: username.toUpperCase() }),
+      service.createWithAccount(ownerContext(), { ...validInput("concurrent-b"), username }),
+    ]);
+    expect(attempts.filter((result) => result.status === "fulfilled")).toHaveLength(1);
+    const rejected = attempts.find((result): result is PromiseRejectedResult => result.status === "rejected");
+    expect(rejected?.reason).toMatchObject({ statusCode: 409, code: "AUTH_USER_EXISTS" });
+    expect(await db("users").whereRaw("lower(username) = ?", [username])).toHaveLength(1);
+    expect(await db("employees").whereIn("full_name", ["موظف اختبار concurrent-a", "موظف اختبار concurrent-b"])).toHaveLength(1);
   });
 
   it("rejects cross-clinic branches and non-Owner access outside work branches", async () => {

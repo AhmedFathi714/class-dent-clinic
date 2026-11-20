@@ -1,5 +1,6 @@
 const bcrypt = require("bcrypt");
 const { randomUUID } = require("node:crypto");
+const { normalizeUsername } = require("../../src/shared/identity/username-policy");
 
 const permissions = [
   "patients.view",
@@ -408,12 +409,16 @@ exports.seed = async function seed(knex) {
     })),
   ];
   for (const user of users) {
+    const normalizedUser = {
+      ...user,
+      username: normalizeUsername(user.username),
+    };
     await knex("users")
-      .insert(user)
-      .onConflict(["clinic_id", "username"])
+      .insert(normalizedUser)
+      .onConflict(knex.raw("(lower(username))"))
       .merge({
-        email: user.email,
-        display_name: user.display_name,
+        email: normalizedUser.email,
+        display_name: normalizedUser.display_name,
       });
   }
   const [roleRows, permissionRows, userRows] = await Promise.all([

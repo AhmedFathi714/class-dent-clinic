@@ -2,15 +2,17 @@ import type { Knex } from "knex";
 import type { AdminUserSummary, CreateInvitedUserInput } from "../auth.types";
 import type { AccountProvisioner } from "../contracts/account-provisioner";
 import { AuthIdentityConflictError } from "../contracts/auth-identity-conflict.error";
+import { normalizeUsername } from "../../../shared/identity/username-policy";
 
 export class KnexAccountProvisioner implements AccountProvisioner {
   constructor(private readonly connection: Knex | Knex.Transaction) {}
 
   async createInvitedAccount(input: CreateInvitedUserInput): Promise<AdminUserSummary> {
     try {
+      const username = normalizeUsername(input.username);
       const [user] = await this.connection("users").insert({
         clinic_id: input.clinicId,
-        username: input.username,
+        username,
         email: input.email,
         display_name: input.displayName,
         phone: input.phone ?? null,
@@ -50,7 +52,7 @@ export class KnexAccountProvisioner implements AccountProvisioner {
       return {
         id: String(user.id),
         username: String(user.username),
-        email: String(user.email),
+        email: String(user.email ?? ""),
         name: String(user.display_name),
         status: user.status,
         onboardingMethod: input.onboardingMethod ?? (input.invitation ? "INVITATION" : null),
@@ -71,6 +73,7 @@ export class KnexAccountProvisioner implements AccountProvisioner {
         "users_email_global_unique_idx",
         "users_clinic_email_unique_idx",
         "users_clinic_username_unique",
+        "users_username_global_unique_idx",
       ].includes(constraint)) {
         throw new AuthIdentityConflictError();
       }

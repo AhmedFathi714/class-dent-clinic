@@ -88,6 +88,7 @@ export class AuthService {
   }
 
   async requestForgotPassword(email: string): Promise<void> {
+    if (this.emailSender.deliveryMode === "MANUAL_ONLY") return;
     const user = await this.repository.findUserByEmail(email);
     if (!user || !user.email || user.mustChangePassword || !["ACTIVE", "LOCKED"].includes(user.status))
       return;
@@ -314,12 +315,12 @@ export class AuthService {
   async issueTemporaryCredential(
     actor: AuthContext,
     userId: string,
-    input: { emailVerified?: unknown; handoffConfirmed?: unknown; reason?: unknown },
+    input: { identityVerified?: unknown; handoffConfirmed?: unknown; reason?: unknown },
   ): Promise<{ temporaryPassword: string; expiresAt: string }> {
     if (!actor.roles.includes("OWNER") || !actor.permissions.includes("users.manage") || actor.user.mustChangePassword)
       throw new AppError("Owner authorization is required", 403, "AUTH_FORBIDDEN");
-    if (input.emailVerified !== true || input.handoffConfirmed !== true || typeof input.reason !== "string" || input.reason.trim().length < 5 || input.reason.trim().length > 200)
-      throw new AppError("Verified email, protected handoff and reason are required", 400, "AUTH_INVALID_INPUT");
+    if (input.identityVerified !== true || input.handoffConfirmed !== true || typeof input.reason !== "string" || input.reason.trim().length < 5 || input.reason.trim().length > 200)
+      throw new AppError("Verified identity, protected handoff and reason are required", 400, "AUTH_INVALID_INPUT");
     if (actor.user.id === userId) throw new AppError("Use your own password change flow", 409, "AUTH_CANNOT_ISSUE_SELF");
     const temporaryPassword = randomBytes(18).toString("base64url");
     const now = new Date();
@@ -328,6 +329,7 @@ export class AuthService {
       clinicId: actor.clinic.id, actorUserId: actor.user.id, userId,
       passwordHash: await this.passwordHasher.hash(temporaryPassword), expiresAt, now,
       reason: input.reason.trim(),
+      allowCompletedAccount: this.emailSender.deliveryMode === "MANUAL_ONLY",
     });
     return { temporaryPassword, expiresAt: expiresAt.toISOString() };
   }
@@ -357,6 +359,7 @@ export class AuthService {
     email: string,
     name: string,
   ): Promise<void> {
+    if (this.emailSender.deliveryMode === "MANUAL_ONLY" || !email) return;
     try {
       await this.emailSender.sendPasswordChanged({ email, name });
     } catch {

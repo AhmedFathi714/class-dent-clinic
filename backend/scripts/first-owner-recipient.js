@@ -46,7 +46,7 @@
       plaintext = new Uint8Array(await subtle.decrypt({ name: 'AES-GCM', iv: bytes(envelope.iv), additionalData: encoder.encode(JSON.stringify(header)), tagLength: 128 }, aes, authenticated));
       const credential = JSON.parse(decoder.decode(plaintext));
       if (!Number.isFinite(Date.parse(credential.expiresAt)) || Date.parse(credential.expiresAt) <= Date.now()) throw new Error('Credential expired; request recovery');
-      if (typeof credential.email !== 'string' || typeof credential.temporaryPassword !== 'string' || !/^[A-Za-z0-9_-]{24}$/.test(credential.temporaryPassword)) throw new Error('Invalid credential');
+      if ((credential.email !== null && typeof credential.email !== 'string') || typeof credential.temporaryPassword !== 'string' || !/^[A-Za-z0-9_-]{24}$/.test(credential.temporaryPassword)) throw new Error('Invalid credential');
       return credential;
     } finally { if (contentKey) contentKey.fill(0); if (plaintext) plaintext.fill(0); }
   }

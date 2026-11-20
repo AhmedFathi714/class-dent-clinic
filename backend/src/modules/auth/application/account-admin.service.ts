@@ -1,4 +1,5 @@
 import { AppError } from "../../../shared/errors/appError";
+import { normalizeUsername } from "../../../shared/identity/username-policy";
 import type { AdminUserSummary, AuthContext } from "../auth.types";
 import { safeEmailDeliveryFailure, type EmailSender } from "../contracts/email-sender";
 import type { AuthRepository } from "../contracts/auth.repository";
@@ -19,8 +20,11 @@ export class AccountAdminService {
     return this.repository.listAdminUsers(actor.clinic.id);
   }
 
-  getReferenceData(actor: AuthContext) {
-    return this.repository.getAccountReferenceData(actor.clinic.id, actor.user.id);
+  async getReferenceData(actor: AuthContext) {
+    return {
+      ...await this.repository.getAccountReferenceData(actor.clinic.id, actor.user.id),
+      emailDeliveryMode: this.emailSender.deliveryMode ?? "SMTP",
+    };
   }
 
   async listActiveSessions(actor: AuthContext, userId: string) {
@@ -58,6 +62,7 @@ export class AccountAdminService {
   }
 
   async resendInvitation(actor: AuthContext, userId: string): Promise<void> {
+    this.assertEmailDeliveryEnabled();
     const token = this.oneTimeTokens.create();
     const user = await this.repository.createInvitation({
       userId,
@@ -240,6 +245,7 @@ export class AccountAdminService {
     actor: AuthContext,
     userId: string,
   ): Promise<void> {
+    this.assertEmailDeliveryEnabled();
     const user = await this.repository.findUserById(userId);
     if (!user || user.clinicId !== actor.clinic.id)
       throw new AppError("User not found", 404, "AUTH_USER_NOT_FOUND");
@@ -277,6 +283,12 @@ export class AccountAdminService {
 
   }
 
+  private assertEmailDeliveryEnabled(): void {
+    if (this.emailSender.deliveryMode === "MANUAL_ONLY") {
+      throw new AppError("Email delivery is disabled; use manual credential reissue", 409, "AUTH_EMAIL_DELIVERY_DISABLED");
+    }
+  }
+
   private invitationExpiry(): Date {
     return new Date(
       Date.now() +
@@ -302,12 +314,8 @@ export class AccountAdminService {
   }
 
   private username(value: unknown): string {
-    if (typeof value !== "string") throw this.invalidIdentity("username");
-    const username = value.trim().toLowerCase();
-    if (username.length < 3 || username.length > 80 || !/^[a-z0-9._-]+$/.test(username)) {
-      throw this.invalidIdentity("username");
-    }
-    return username;
+    try { return normalizeUsername(value); }
+    catch { throw this.invalidIdentity("username"); }
   }
 
   private email(value: unknown): string {

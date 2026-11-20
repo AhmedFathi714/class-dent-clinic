@@ -2,6 +2,7 @@ import nodemailer from "nodemailer";
 import {
   EmailDeliveryError,
   type EmailDeliveryFailureClass,
+  type EmailDeliveryMode,
   type EmailSender,
 } from "../contracts/email-sender";
 
@@ -32,6 +33,7 @@ interface SmtpTransport {
 type SmtpTransportFactory = (options: SmtpTransportOptions) => SmtpTransport;
 
 export interface SmtpConfiguration {
+  deliveryMode: EmailDeliveryMode;
   appUrl: string;
   from: string;
   replyTo?: string;
@@ -40,8 +42,15 @@ export interface SmtpConfiguration {
 
 export function resolveSmtpConfiguration(environment: Record<string, string | undefined>): SmtpConfiguration {
   const production = environment.NODE_ENV === "production";
+  const requestedMode = environment.AUTH_EMAIL_DELIVERY_MODE?.trim();
+  if (production && !requestedMode) throw new Error("AUTH_EMAIL_DELIVERY_MODE is required in production");
+  if (requestedMode && requestedMode !== "MANUAL_ONLY" && requestedMode !== "SMTP") {
+    throw new Error("AUTH_EMAIL_DELIVERY_MODE must be MANUAL_ONLY or SMTP");
+  }
   const host = environment.SMTP_HOST?.trim() ?? "";
   const from = environment.SMTP_FROM?.trim() ?? "";
+  const deliveryMode: EmailDeliveryMode = requestedMode as EmailDeliveryMode
+    || (host || from ? "SMTP" : "MANUAL_ONLY");
   const appUrl = (environment.AUTH_APP_URL?.trim() || "http://127.0.0.1:5173").replace(/\/$/, "");
   const secure = booleanValue(environment.SMTP_SECURE, false, "SMTP_SECURE");
   const requireTLS = booleanValue(environment.SMTP_REQUIRE_TLS, production, "SMTP_REQUIRE_TLS");
@@ -49,7 +58,12 @@ export function resolveSmtpConfiguration(environment: Record<string, string | un
   const user = environment.SMTP_USER?.trim() ?? "";
   const password = environment.SMTP_PASSWORD ?? "";
 
-  if (production) {
+  if (deliveryMode === "MANUAL_ONLY") {
+    const smtpSettingPresent = Object.entries(environment).some(([key, value]) => key.startsWith("SMTP_") && Boolean(value?.trim()));
+    if (smtpSettingPresent) throw new Error("SMTP settings are not allowed in MANUAL_ONLY mode");
+  }
+
+  if (production && deliveryMode === "SMTP") {
     if (!host || !from) throw new Error("SMTP host and sender are required in production");
     if (!appUrl.startsWith("https://")) throw new Error("AUTH_APP_URL must use HTTPS in production");
     if (!secure && !requireTLS) throw new Error("SMTP transport must require TLS in production");
@@ -58,10 +72,11 @@ export function resolveSmtpConfiguration(environment: Record<string, string | un
   }
 
   return {
+    deliveryMode,
     appUrl,
-    from,
+    from: deliveryMode === "SMTP" ? from : "",
     ...(environment.SMTP_REPLY_TO?.trim() ? { replyTo: environment.SMTP_REPLY_TO.trim() } : {}),
-    ...(host && from ? {
+    ...(deliveryMode === "SMTP" && host && from ? {
       transport: {
         host,
         port: positiveInteger(environment.SMTP_PORT, 587, "SMTP_PORT"),
@@ -78,6 +93,7 @@ export function resolveSmtpConfiguration(environment: Record<string, string | un
 }
 
 export class SmtpEmailSender implements EmailSender {
+  readonly deliveryMode: EmailDeliveryMode;
   private readonly transporter?: SmtpTransport;
   private readonly from: string;
   private readonly appUrl: string;
@@ -88,6 +104,7 @@ export class SmtpEmailSender implements EmailSender {
     createTransport: SmtpTransportFactory = (options) => nodemailer.createTransport(options),
   ) {
     const configuration = resolveSmtpConfiguration(environment);
+    this.deliveryMode = configuration.deliveryMode;
     this.from = configuration.from;
     this.appUrl = configuration.appUrl;
     this.replyTo = configuration.replyTo;

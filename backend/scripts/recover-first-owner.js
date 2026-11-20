@@ -1,6 +1,6 @@
 const fs = require('node:fs');
 const crypto = require('node:crypto');
-const { assertReleaseDatabase } = require('./initialize-clean-release');
+const { assertReleaseDatabase, assertConnectedTestDatabase } = require('./initialize-clean-release');
 const { verifiedPublicKey, protectedOutputPath, encryptCredential } = require('./bootstrap-first-owner');
 const { challengeMessage } = require('./first-owner-recipient');
 
@@ -32,11 +32,9 @@ async function pendingOriginalOwner(trx, userId, publicKeyPem) {
   const latestRecovery = await trx('security_audit_events').where({ action: RECOVERY_ACTION, target_user_id: user.id, clinic_id: user.clinic_id }).orderBy('created_at', 'desc').first('id');
   return { user, original, fingerprint, publicKey, credentialGeneration: latestRecovery ? latestRecovery.id : original.id };
 }
-async function protectedTransaction(db, outputPath, environment, operation) {
-  assertReleaseDatabase(environment);
+async function protectedTransaction(db, outputPath, environment, verifyTarget, operation) {
+  await verifyTarget(db, environment);
   const destination = protectedOutputPath(outputPath);
-  const target = await db.raw('SELECT current_database() AS name');
-  if (target.rows[0].name !== environment.DB_NAME) throw new Error('Connected database does not match approved target');
   let created = false;
   try {
     return await db.transaction(async trx => {
@@ -51,9 +49,9 @@ async function protectedTransaction(db, outputPath, environment, operation) {
     throw error;
   }
 }
-async function createRecoveryChallenge(db, userId, publicKeyPem, outputPath, environment = process.env) {
+async function createRecoveryChallenge(db, userId, publicKeyPem, outputPath, environment = process.env, verifyTarget = assertConnectedTestDatabase) {
   if (typeof userId !== 'string' || !/^[0-9a-f-]{36}$/i.test(userId)) throw new Error('Original account identifier required');
-  return protectedTransaction(db, outputPath, environment, async trx => {
+  return protectedTransaction(db, outputPath, environment, verifyTarget, async trx => {
     const { user, original, fingerprint, credentialGeneration } = await pendingOriginalOwner(trx, userId, publicKeyPem);
     const challenge = {
       version: 1, purpose: 'class-dent-first-owner-recovery', challengeId: crypto.randomUUID(),
@@ -65,11 +63,11 @@ async function createRecoveryChallenge(db, userId, publicKeyPem, outputPath, env
     return { artifact: challenge, result: { recoveryChallengeCreated: true } };
   });
 }
-async function recoverFirstOwner(db, request, publicKeyPem, outputPath, approvalReference, environment = process.env) {
+async function recoverFirstOwner(db, request, publicKeyPem, outputPath, approvalReference, environment = process.env, verifyTarget = assertConnectedTestDatabase) {
   if (!request || Object.keys(request).length !== 2 || !request.challenge || typeof request.signature !== 'string' || !/^[A-Za-z0-9+/]+={0,2}$/.test(request.signature) || request.signature.length > 4096) throw new Error('Recipient-signed recovery request required');
   const message = challengeMessage(request.challenge);
   if (typeof approvalReference !== 'string' || !/^[A-Za-z0-9_./-]{1,120}$/.test(approvalReference)) throw new Error('Opaque approval reference required');
-  return protectedTransaction(db, outputPath, environment, async trx => {
+  return protectedTransaction(db, outputPath, environment, verifyTarget, async trx => {
     const { user, original, fingerprint, publicKey, credentialGeneration } = await pendingOriginalOwner(trx, request.challenge.userId, publicKeyPem);
     const stored = await trx('security_audit_events').where({ id: request.challenge.challengeId, action: CHALLENGE_ACTION, target_user_id: user.id, clinic_id: user.clinic_id }).first();
     if (!stored || challengeMessage(stored.metadata.challenge) !== message || request.challenge.bootstrapEventId !== original.id || request.challenge.clinicId !== user.clinic_id || request.challenge.recipientFingerprint !== fingerprint) throw new Error('Recovery challenge does not match original bootstrap');
@@ -78,10 +76,8 @@ async function recoverFirstOwner(db, request, publicKeyPem, outputPath, approval
     const used = await trx('security_audit_events').where({ action: RECOVERY_ACTION, target_user_id: user.id }).whereRaw("metadata->>'challenge_id' = ?", [request.challenge.challengeId]).first('id');
     if (used) throw new Error('Recovery proof already consumed');
     if (!crypto.verify('sha256', Buffer.from(message), { key: publicKey, padding: crypto.constants.RSA_PKCS1_PSS_PADDING, saltLength: 32 }, Buffer.from(request.signature, 'base64'))) throw new Error('Original recipient key proof required');
-    require('tsx/cjs');
-    const { BcryptPasswordHasher } = require('../src/modules/auth/infrastructure/bcrypt-password-hasher.ts');
     const temporaryPassword = crypto.randomBytes(18).toString('base64url');
-    const passwordHash = await new BcryptPasswordHasher().hash(temporaryPassword);
+    const passwordHash = await require('./credential-hasher').hashPassword(temporaryPassword);
     const now = new Date(), expiresAt = new Date(now.getTime() + 48 * 3600000);
     const artifact = encryptCredential({ userId: user.id, username: user.username, email: user.email, temporaryPassword, expiresAt: expiresAt.toISOString() }, publicKeyPem, fingerprint);
     // Keep password_changed_at null: this is still the original never-completed onboarding.

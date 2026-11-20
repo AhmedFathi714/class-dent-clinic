@@ -77,7 +77,7 @@ export interface CreateInvitedUserInput {
   onboardingMethod?: OnboardingMethod;
   clinicId: string;
   username: string;
-  email: string;
+  email: string | null;
   displayName: string;
   phone?: string;
   roleIds: string[];
@@ -100,6 +100,7 @@ export interface AdminUserSummary {
 }
 
 export interface AccountReferenceData {
+  emailDeliveryMode?: "MANUAL_ONLY" | "SMTP";
   roles: Array<{ id: string; code: string; name: string }>;
   branches: Array<{ id: string; name: string }>;
 }
@@ -129,4 +130,5 @@ export interface IssueTemporaryCredentialInput {
   expiresAt: Date;
   now: Date;
   reason: string;
+  allowCompletedAccount: boolean;
 }

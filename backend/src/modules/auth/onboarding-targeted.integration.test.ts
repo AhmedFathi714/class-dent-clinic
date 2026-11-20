@@ -141,7 +141,7 @@ describe.skipIf(!enabled)("targeted onboarding QA PostgreSQL and local SMTP", ()
   it("manual issued credentials survive username, name and ordinary profile edits with no SMTP/session changes", async () => {
     const owner = await actor();
     const created = await employees.createWithAccount(owner, input());
-    const issued = await auth.issueTemporaryCredential(owner, created.account.id, {emailVerified: true, handoffConfirmed: true, reason: "Synthetic protected handoff"});
+    const issued = await auth.issueTemporaryCredential(owner, created.account.id, {identityVerified: true, handoffConfirmed: true, reason: "Synthetic protected handoff"});
     const session = await auth.login(created.account.username, issued.temporaryPassword, {userAgent: null, ipAddress: null});
     const before = await db("users").where({id: created.account.id}).first();
     const sessions = await db("auth_sessions").where({user_id: created.account.id});
@@ -202,7 +202,7 @@ describe.skipIf(!enabled)("targeted onboarding QA PostgreSQL and local SMTP", ()
     await db("users").where({id: created.account.id}).update({onboarding_method: null});
     await admin.resendInvitation(owner, created.account.id);
     expect((await repository.findUserById(created.account.id))?.onboardingMethod).toBe("INVITATION");
-    await auth.issueTemporaryCredential(owner, created.account.id, {emailVerified: true, handoffConfirmed: true, reason: "Synthetic manual reissue"});
+    await auth.issueTemporaryCredential(owner, created.account.id, {identityVerified: true, handoffConfirmed: true, reason: "Synthetic manual reissue"});
     expect((await repository.findUserById(created.account.id))?.onboardingMethod).toBe("TEMPORARY_PASSWORD");
     const messages = smtp.messages.length;
     await expect(admin.resendInvitation(owner, created.account.id)).rejects.toMatchObject({code: "AUTH_INVITATION_NOT_AVAILABLE"});
@@ -271,7 +271,7 @@ describe.skipIf(!enabled)("targeted onboarding QA PostgreSQL and local SMTP", ()
       () => admin.setBranches(owner, created.account.id, [branchId]),
       () => admin.setAccountEnabled(owner, created.account.id, false),
       () => admin.resendInvitation(owner, created.account.id),
-      () => auth.issueTemporaryCredential(owner, created.account.id, {emailVerified: true, handoffConfirmed: true, reason: "Synthetic unauthorized handoff"}),
+      () => auth.issueTemporaryCredential(owner, created.account.id, {identityVerified: true, handoffConfirmed: true, reason: "Synthetic unauthorized handoff"}),
     ]) await expect(operation()).rejects.toMatchObject({code: "AUTH_FORBIDDEN"});
     expect(await snapshot()).toEqual(oldScope);
     expect(smtp.messages.length).toBe(0);

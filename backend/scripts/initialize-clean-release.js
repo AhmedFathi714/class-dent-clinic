@@ -18,6 +18,12 @@ const REQUIRED_TABLES = ['clinics', 'branches', 'roles', 'permissions', 'users',
 function assertReleaseDatabase(environment = process.env) {
   return assertSafeTestDatabase(environment);
 }
+async function assertConnectedTestDatabase(db, environment = process.env) {
+  assertReleaseDatabase(environment);
+  const target = await db.raw('SELECT current_database() AS name');
+  if (target.rows[0].name !== environment.DB_NAME) throw new Error('Connected database does not match approved test target');
+  return environment.DB_NAME;
+}
 function knownFields(value, fields) {
   if (!value || typeof value !== 'object' || Array.isArray(value)
     || Object.keys(value).some(key => !fields.includes(key))) {
@@ -90,12 +96,9 @@ async function inspectCleanRelease(db) {
   if (db.isTransaction) return inspectSnapshot(db);
   return db.transaction(async trx => inspectSnapshot(trx), { isolationLevel: 'repeatable read', readOnly: true });
 }
-async function initializeCleanRelease(db, input, environment = process.env) {
-  assertReleaseDatabase(environment);
+async function initializeCleanRelease(db, input, environment = process.env, verifyTarget = assertConnectedTestDatabase) {
+  await verifyTarget(db, environment);
   const configuration = validateConfiguration(input);
-  // Prevent a connection object pointing elsewhere from bypassing the environment guard.
-  const target = await db.raw('SELECT current_database() AS name');
-  if (target.rows[0].name !== environment.DB_NAME) throw new Error('Connected database does not match approved test target');
   return db.transaction(async trx => {
     const tables = await listTables(trx);
     await trx.raw(`LOCK TABLE ${tables.map(() => '??').join(', ')} IN SHARE ROW EXCLUSIVE MODE`, tables.map(table => `public.${table}`));
@@ -148,4 +151,4 @@ if (require.main === module) main().catch(() => {
   console.error('Clean release check failed; no credentials or database values are included. Check verified configuration, isolated target, migration manifest and empty-table prerequisites.');
   process.exitCode = 1;
 });
-module.exports = { validateConfiguration, assertCleanCounts, assertReleaseDatabase, initializeCleanRelease, inspectCleanRelease };
+module.exports = { validateConfiguration, assertCleanCounts, assertReleaseDatabase, assertConnectedTestDatabase, initializeCleanRelease, inspectCleanRelease };

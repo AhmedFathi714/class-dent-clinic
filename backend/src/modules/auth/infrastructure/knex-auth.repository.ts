@@ -20,6 +20,7 @@ import type {
 import type { AuthRepository } from "../contracts/auth.repository";
 import { AuthIdentityConflictError } from "../contracts/auth-identity-conflict.error";
 import { setAccountStatus } from "./knex-account-status";
+import { normalizeUsername } from "../../../shared/identity/username-policy";
 
 interface UserRow {
   id: string;
@@ -329,13 +330,12 @@ export class KnexAuthRepository implements AuthRepository {
     return Number(count) === new Set(branchIds).size;
   }
 
-  async userIdentityExists(clinicId: string, username: string, email: string): Promise<boolean> {
+  async userIdentityExists(_clinicId: string, username: string, email: string): Promise<boolean> {
+    const canonicalUsername = normalizeUsername(username);
     const row = await db("users")
       .select("id")
       .where((builder) => builder
-        .where((usernameBuilder) => usernameBuilder
-          .where({ clinic_id: clinicId })
-          .andWhereRaw("LOWER(username) = ?", [username.toLowerCase()]))
+        .whereRaw("LOWER(username) = ?", [canonicalUsername])
         .orWhereRaw("LOWER(email) = ?", [email.toLowerCase()]))
       .first();
     return Boolean(row);
@@ -350,7 +350,7 @@ export class KnexAuthRepository implements AuthRepository {
         if (!user) return null;
         if (user.status !== "INVITED" && !(user.status === "ACTIVE" && user.must_change_password)) return { blockedReason: "NOT_INVITED" } as const;
 
-        const username = input.username ?? user.username;
+        const username = input.username === undefined ? user.username : normalizeUsername(input.username);
         const email = input.email ?? String(user.email ?? "");
         const changedFields: Array<"username" | "email"> = [];
         if (username !== user.username) changedFields.push("username");
@@ -361,9 +361,7 @@ export class KnexAuthRepository implements AuthRepository {
           .select("id")
           .whereNot({ id: input.userId })
           .andWhere((builder) => builder
-            .where((usernameBuilder) => usernameBuilder
-              .where({ clinic_id: input.clinicId })
-              .andWhereRaw("LOWER(username) = ?", [username]))
+            .whereRaw("LOWER(username) = ?", [username])
             .orWhereRaw("LOWER(email) = ?", [email]))
           .first();
         if (conflictingIdentity) throw new AuthIdentityConflictError();
@@ -395,6 +393,7 @@ export class KnexAuthRepository implements AuthRepository {
         "users_email_global_unique_idx",
         "users_clinic_email_unique_idx",
         "users_clinic_username_unique",
+        "users_username_global_unique_idx",
       ].includes(constraint)) {
         throw new AuthIdentityConflictError();
       }
@@ -530,7 +529,8 @@ export class KnexAuthRepository implements AuthRepository {
         throw new AppError("Owner authorization is required", 403, "AUTH_FORBIDDEN");
       if (actor.id === target.id) throw new AppError("Cannot issue your own credential", 409, "AUTH_CANNOT_ISSUE_SELF");
       if (employee.employment_status !== "ACTIVE") throw new AppError("Employee is inactive", 409, "AUTH_EMPLOYEE_INACTIVE");
-      if (!target.email || target.status === "DISABLED" || (target.status !== "INVITED" && !target.must_change_password))
+      const completedAccountReset = target.status !== "INVITED" && !target.must_change_password;
+      if (target.status === "DISABLED" || (completedAccountReset && !input.allowCompletedAccount))
         throw new AppError("Temporary credential is not available for this account", 409, "AUTH_TEMPORARY_CREDENTIAL_NOT_AVAILABLE");
       if (await this.wouldRemoveLastActiveOwner(transaction, target.id, input.clinicId))
         throw new AppError("A usable Owner account must remain", 409, "AUTH_LAST_OWNER_REQUIRED");
@@ -543,7 +543,7 @@ export class KnexAuthRepository implements AuthRepository {
       await transaction("security_audit_events").insert({
         clinic_id: input.clinicId, actor_user_id: actor.id, target_user_id: target.id,
         action: "TEMPORARY_CREDENTIAL_ISSUED",
-        metadata: JSON.stringify({ emailVerified: true, handoffConfirmed: true, reason: input.reason, expiresAt: input.expiresAt.toISOString(), reissued: target.must_change_password }),
+        metadata: JSON.stringify({ identityVerified: true, handoffConfirmed: true, reason: input.reason, expiresAt: input.expiresAt.toISOString(), reissued: target.must_change_password, completedAccountReset }),
       });
     });
   }

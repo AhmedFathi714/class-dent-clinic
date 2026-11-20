@@ -1,19 +1,20 @@
 import app from "./app";
 
 import { logger } from "./shared/Logging/logger";
-import { assertProductionSafety } from "./shared/config/production-safety";
+import { assertProductionSafety, resolveServerHost } from "./shared/config/production-safety";
 import { resolveRuntimeEnvironment } from "./shared/config/runtime-environment";
 import { db } from "./shared/database/knex";
 import { assertSchemaCompatibility } from "./shared/database/schema-compatibility";
 
 const port = Number(process.env.PORT ?? 3003);
+const host = resolveServerHost();
 
 async function start() {
   const runtimeEnvironment = resolveRuntimeEnvironment();
   assertProductionSafety();
   const schema = await assertSchemaCompatibility(db);
-  app.listen(port, () => {
-    logger.info({ runtimeEnvironment, migrationCount: schema.appliedCount, latestMigration: schema.latestMigration, port }, "Server is ready");
+  app.listen(port, host, () => {
+    logger.info({ runtimeEnvironment, migrationCount: schema.appliedCount, latestMigration: schema.latestMigration, port, host }, "Server is ready");
   });
 }
 

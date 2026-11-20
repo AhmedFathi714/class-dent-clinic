@@ -1,21 +1,22 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { assertReleaseDatabase, inspectCleanRelease } = require('./initialize-clean-release');
+const { assertReleaseDatabase, assertConnectedTestDatabase, inspectCleanRelease } = require('./initialize-clean-release');
+const { normalizeUsername } = require('../src/shared/identity/username-policy');
 
 function validateBootstrapInput(input) {
-  const keys = ['verified', 'emailVerified', 'publicKeyOwnershipVerified', 'approvalReference', 'clinicId', 'branchIds', 'name', 'username', 'email', 'publicKeyFingerprint'];
+  const keys = ['verified', 'identityVerified', 'publicKeyOwnershipVerified', 'approvalReference', 'clinicId', 'branchIds', 'name', 'username', 'email', 'publicKeyFingerprint'];
   if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).some(key => !keys.includes(key))) throw new Error('Unsupported bootstrap input');
-  if (input.verified !== true || input.emailVerified !== true || input.publicKeyOwnershipVerified !== true) throw new Error('Verified identity, email and recipient key ownership are required');
+  if (input.verified !== true || input.identityVerified !== true || input.publicKeyOwnershipVerified !== true) throw new Error('Verified identity and recipient key ownership are required');
   if (typeof input.approvalReference !== 'string' || !/^[A-Za-z0-9_./-]{1,120}$/.test(input.approvalReference)) throw new Error('Invalid opaque approval reference');
   const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
   if (typeof input.clinicId !== 'string' || !uuid.test(input.clinicId)) throw new Error('Invalid clinic');
   if (!Array.isArray(input.branchIds) || !input.branchIds.length || input.branchIds.some(id => typeof id !== 'string' || !uuid.test(id)) || new Set(input.branchIds.map(id => id.toLowerCase())).size !== input.branchIds.length) throw new Error('Invalid or duplicate branch identifiers');
   if (typeof input.name !== 'string' || !input.name.trim() || input.name.length > 160 || /[\u0000-\u001f\u007f]/u.test(input.name) || /^Employee\s*[AB]$/i.test(input.name.trim())) throw new Error('Invalid verified name');
-  if (typeof input.username !== 'string' || !/^[a-zA-Z0-9._-]{3,80}$/.test(input.username)) throw new Error('Invalid username');
-  if (typeof input.email !== 'string' || input.email.length > 255 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(input.email)) throw new Error('Invalid verified email');
+  const username = normalizeUsername(input.username);
+  if (input.email !== null && input.email !== undefined && (typeof input.email !== 'string' || input.email.length > 255 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(input.email))) throw new Error('Invalid optional email');
   if (typeof input.publicKeyFingerprint !== 'string' || !/^[a-f0-9]{64}$/.test(input.publicKeyFingerprint)) throw new Error('Invalid recipient key fingerprint');
-  return { ...input, clinicId: input.clinicId.toLowerCase(), branchIds: input.branchIds.map(id => id.toLowerCase()), name: input.name.trim(), email: input.email.toLowerCase() };
+  return { ...input, clinicId: input.clinicId.toLowerCase(), branchIds: input.branchIds.map(id => id.toLowerCase()), name: input.name.trim(), username, email: input.email ? input.email.toLowerCase() : null };
 }
 function verifiedPublicKey(pem, fingerprint) {
   if (typeof pem !== 'string' || /PRIVATE KEY/.test(pem)) throw new Error('Only a public recipient key is accepted');
@@ -48,13 +49,11 @@ function protectedOutputPath(outputPath) {
   try { fs.lstatSync(destination); throw new Error('Encrypted output already exists'); } catch (error) { if (error.code !== 'ENOENT') throw error; }
   return destination;
 }
-async function bootstrapFirstOwner(db, rawInput, publicKeyPem, outputPath, environment = process.env) {
-  assertReleaseDatabase(environment);
+async function bootstrapFirstOwner(db, rawInput, publicKeyPem, outputPath, environment = process.env, verifyTarget = assertConnectedTestDatabase) {
+  await verifyTarget(db, environment);
   const input = validateBootstrapInput(rawInput);
   verifiedPublicKey(publicKeyPem, input.publicKeyFingerprint);
   const destination = protectedOutputPath(outputPath);
-  const target = await db.raw('SELECT current_database() AS name');
-  if (target.rows[0].name !== environment.DB_NAME) throw new Error('Connected database does not match approved test target');
   let createdOutput = false;
   try {
     return await db.transaction(async trx => {
@@ -70,10 +69,8 @@ async function bootstrapFirstOwner(db, rawInput, publicKeyPem, outputPath, envir
       if (branches.length !== input.branchIds.length) throw new Error('Verified branch allowlist is invalid');
       const ownerRole = await trx('roles').where({ clinic_id: input.clinicId, code: 'OWNER', is_active: true }).first('id');
       if (!ownerRole) throw new Error('Canonical Owner role is unavailable');
-      require('tsx/cjs');
-      const { BcryptPasswordHasher } = require('../src/modules/auth/infrastructure/bcrypt-password-hasher.ts');
       const temporaryPassword = crypto.randomBytes(18).toString('base64url');
-      const passwordHash = await new BcryptPasswordHasher().hash(temporaryPassword);
+      const passwordHash = await require('./credential-hasher').hashPassword(temporaryPassword);
       const expiresAt = new Date(Date.now() + 48 * 3600000);
       const userId = crypto.randomUUID();
       const employeeId = crypto.randomUUID();

@@ -9,6 +9,7 @@ import { SmtpEmailSender, resolveSmtpConfiguration } from "./smtp-email-sender";
 
 const productionEnvironment = () => ({
   NODE_ENV: "production",
+  AUTH_EMAIL_DELIVERY_MODE: "SMTP",
   AUTH_APP_URL: "https://clinic.example.invalid",
   SMTP_HOST: "smtp.example.invalid",
   SMTP_PORT: "587",
@@ -25,6 +26,42 @@ const productionEnvironment = () => ({
 });
 
 describe("SmtpEmailSender production transport safety", () => {
+  it("starts in explicit MANUAL_ONLY mode without SMTP and rejects ambiguous SMTP settings", async () => {
+    const manual = resolveSmtpConfiguration({
+      NODE_ENV: "production",
+      AUTH_EMAIL_DELIVERY_MODE: "MANUAL_ONLY",
+      AUTH_APP_URL: "https://clinic.example.invalid",
+    });
+
+    expect(manual).toMatchObject({ deliveryMode: "MANUAL_ONLY" });
+    expect(manual.transport).toBeUndefined();
+    const sender = new SmtpEmailSender({
+      NODE_ENV: "production",
+      AUTH_EMAIL_DELIVERY_MODE: "MANUAL_ONLY",
+      AUTH_APP_URL: "https://clinic.example.invalid",
+    });
+    expect(sender.deliveryMode).toBe("MANUAL_ONLY");
+    await expect(sender.sendInvitation({
+      email: "synthetic-recipient@example.invalid",
+      name: "Synthetic Employee",
+      token: "synthetic-token",
+    })).rejects.toMatchObject({ failureClass: "CONFIGURATION", retryable: false });
+
+    expect(() => resolveSmtpConfiguration({
+      NODE_ENV: "production",
+      AUTH_EMAIL_DELIVERY_MODE: "MANUAL_ONLY",
+      AUTH_APP_URL: "https://clinic.example.invalid",
+      SMTP_HOST: "smtp.example.invalid",
+      SMTP_FROM: "noreply@example.invalid",
+    })).toThrowError("SMTP settings are not allowed in MANUAL_ONLY mode");
+  });
+
+  it("requires an explicit production email delivery mode", () => {
+    const environment = productionEnvironment();
+    delete (environment as Partial<typeof environment>).AUTH_EMAIL_DELIVERY_MODE;
+    expect(() => resolveSmtpConfiguration(environment)).toThrowError("AUTH_EMAIL_DELIVERY_MODE is required in production");
+  });
+
   it("rejects production plaintext fallback and disabled certificate verification", () => {
     expect(() => resolveSmtpConfiguration({
       ...productionEnvironment(),

@@ -1,4 +1,7 @@
 {
+  "engines": {
+    "node": ">=22.22.1 <23"
+  },
   "dependencies": {
     "bcrypt": "^6.0.0",
     "dotenv": "^18.0.6",
@@ -29,6 +32,7 @@
     "dev:uat": "node scripts/start-local-environment.js human-uat",
     "build": "node scripts/build-production.js",
     "start": "node dist/src/server.js",
+    "operator:production": "node scripts/production-release-operator.js",
     "typecheck": "tsc --noEmit",
     "test": "vitest run --dir src",
     "test:production-build": "node --test scripts/production-build.test.js",
@@ -40,6 +44,9 @@
     "test:fullstack:lifecycle": "node scripts/run-isolated-clinic-lifecycle-gate.js",
     "test:fullstack:ortho-e2e": "node scripts/run-isolated-ortho-e2e.js",
     "test:fullstack:onboarding": "node scripts/run-isolated-staff-onboarding-gate.js",
+    "test:fullstack:onboarding:manual": "node scripts/run-isolated-manual-onboarding-gate.js",
+    "test:release-operator:isolated": "node scripts/run-isolated-release-operator-tests.js",
+    "test:username-uniqueness:isolated": "node scripts/run-isolated-username-uniqueness-gate.js",
     "test:fullstack:crm": "node scripts/run-isolated-crm-gate.js",
     "test:migrations:58-61": "node scripts/run-isolated-migration-58-61-rehearsal.js",
     "db:migrate": "knex migrate:latest",

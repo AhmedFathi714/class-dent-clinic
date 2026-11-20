@@ -1,6 +1,7 @@
 import bcrypt from "bcrypt";
 import { describe, expect, it } from "vitest";
 import { BcryptPasswordHasher } from "./bcrypt-password-hasher";
+const { hashPassword: hashOperatorPassword } = require("../../../../scripts/credential-hasher") as { hashPassword: (password: string) => Promise<string> };
 
 describe("versioned password hashing with legacy bcrypt verification", () => {
   const hasher = new BcryptPasswordHasher();
@@ -12,6 +13,13 @@ describe("versioned password hashing with legacy bcrypt verification", () => {
     expect(first === second).toBe(false);
     expect(await hasher.compare("a silver orchard above the clouds", first)).toBe(true);
     expect(await hasher.compare("a different orchard above the clouds", first)).toBe(false);
+  });
+
+  it("verifies hashes created by the production operator without TypeScript runtime dependencies", async () => {
+    const password = "synthetic operator credential across quiet fields";
+    const hash = await hashOperatorPassword(password);
+    expect(await hasher.compare(password, hash)).toBe(true);
+    expect(await hasher.compare("wrong operator credential", hash)).toBe(false);
   });
 
   it("distinguishes long Unicode passwords after byte 72", async () => {

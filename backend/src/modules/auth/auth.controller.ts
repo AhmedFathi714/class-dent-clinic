@@ -54,7 +54,7 @@ export class AuthController {
     res.setHeader("Pragma", "no-cache");
     try {
       if (!req.auth) throw new AppError("Authentication is required", 401, "AUTH_UNAUTHENTICATED");
-      this.assertAllowedFields(req.body, ["emailVerified", "handoffConfirmed", "reason"]);
+      this.assertAllowedFields(req.body, ["identityVerified", "handoffConfirmed", "reason"]);
       const data = await this.service.issueTemporaryCredential(req.auth, String(req.params.userId), req.body);
       res.status(200).json({ success: true, data });
     } catch (error) { next(error); }

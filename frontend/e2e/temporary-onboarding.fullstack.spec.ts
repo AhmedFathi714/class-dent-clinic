@@ -7,13 +7,14 @@ test.skip(process.env.TEMPORARY_ONBOARDING_TEST !== 'true', 'Requires isolated t
 // Independent cases share one synthetic runtime, but must not inherit each other's
 // IP-based throttling buckets. Production rate limits remain enabled within every case.
 test.beforeEach(async () => {
-  if (process.env.DB_NAME !== 'onboarding_browser_test' || process.env.DB_HOST !== '127.0.0.1' || process.env.CLASS_DENT_ENVIRONMENT !== 'test') throw new Error('ISOLATED_BROWSER_FIXTURE_REQUIRED')
   const backendRequire = createRequire(new URL('../../backend/package.json', import.meta.url))
+  backendRequire('./scripts/test-database-guard').assertSafeTestDatabase()
+  if (process.env.DB_NAME !== process.env.TEST_DATABASE_NAME || process.env.DB_HOST !== '127.0.0.1' || process.env.CLASS_DENT_ENVIRONMENT !== 'test') throw new Error('ISOLATED_BROWSER_FIXTURE_REQUIRED')
   const { Client } = backendRequire('pg')
   const db = new Client({ host: process.env.DB_HOST, port: Number(process.env.DB_PORT), database: process.env.DB_NAME, user: process.env.DB_USER, password: process.env.DB_PASSWORD })
   try {
     await db.connect()
-    if ((await db.query('select current_database() as name')).rows[0].name !== 'onboarding_browser_test') throw new Error('DATABASE_IDENTITY_MISMATCH')
+    if ((await db.query('select current_database() as name')).rows[0].name !== process.env.TEST_DATABASE_NAME) throw new Error('DATABASE_IDENTITY_MISMATCH')
     await db.query("delete from auth_rate_limits where action in ('LOGIN','CHANGE_PASSWORD','ISSUE_TEMPORARY_CREDENTIAL','REFRESH')")
   } finally { await db.end() }
 })
@@ -30,8 +31,9 @@ async function login(page: Page, identifier: string, password: string) {
 }
 
 async function manualAccountSnapshot(userId: string) {
-  if (process.env.DB_NAME !== 'onboarding_browser_test' || process.env.DB_HOST !== '127.0.0.1' || process.env.CLASS_DENT_ENVIRONMENT !== 'test') throw new Error('ISOLATED_BROWSER_FIXTURE_REQUIRED')
   const backendRequire = createRequire(new URL('../../backend/package.json', import.meta.url))
+  backendRequire('./scripts/test-database-guard').assertSafeTestDatabase()
+  if (process.env.DB_NAME !== process.env.TEST_DATABASE_NAME || process.env.DB_HOST !== '127.0.0.1' || process.env.CLASS_DENT_ENVIRONMENT !== 'test') throw new Error('ISOLATED_BROWSER_FIXTURE_REQUIRED')
   const { Client } = backendRequire('pg')
   const db = new Client({ host: process.env.DB_HOST, port: Number(process.env.DB_PORT), database: process.env.DB_NAME, user: process.env.DB_USER, password: process.env.DB_PASSWORD })
   try {
@@ -45,17 +47,19 @@ async function manualAccountSnapshot(userId: string) {
 }
 
 test('Owner creates manual account, hands off temporary credential once, employee changes password before any workspace', async ({ page, browser, request }, testInfo) => {
-  const id = randomUUID().slice(0, 8), email = `onboarding.${id}@example.invalid`
+  const id = randomUUID().slice(0, 8)
+  const originalUsername = `temporary.${id}`
   await login(page, 'owner', process.env.DEV_OWNER_PASSWORD!)
   await page.goto('/team')
   await page.getByRole('button', { name: 'إضافة موظف' }).click()
   const form = page.getByRole('dialog')
   await form.getByLabel('الاسم الكامل', { exact: true }).fill(`موظف اختبار مؤقت ${id}`)
-  await form.getByLabel('البريد الإلكتروني', { exact: true }).fill(email)
-  await form.getByLabel('اسم المستخدم', { exact: true }).fill(`temporary.${id}`)
+  await expect(form.getByLabel('البريد الإلكتروني (اختياري)', { exact: true })).toHaveValue('')
+  await form.getByLabel('اسم المستخدم', { exact: true }).fill(originalUsername)
   for (const title of ['فروع العمل', 'فروع الدخول للنظام']) await form.locator('fieldset').filter({ hasText: title }).getByRole('checkbox').first().check()
   await form.locator('fieldset').filter({ hasText: 'الأدوار' }).getByLabel('الاستقبال', { exact: true }).check()
-  await expect(form.getByLabel('طريقة بدء الاستخدام')).toHaveValue('TEMPORARY_PASSWORD')
+  await expect(form.getByText('هوية دخول داخلية:')).toBeVisible()
+  await expect(form.getByLabel('طريقة بدء الاستخدام')).toHaveCount(0)
   const createdResponse = page.waitForResponse(r => r.url().endsWith('/api/employees') && r.request().method() === 'POST')
   await form.getByRole('button', { name: 'إنشاء الحساب المعلّق' }).click()
   const created = await createdResponse
@@ -75,7 +79,7 @@ test('Owner creates manual account, hands off temporary credential once, employe
     await page.getByRole('button', { name: button, exact: true }).click()
     const d = page.getByRole('dialog', { name: 'تسليم كلمة مرور مؤقتة' })
     await expect(d.getByRole('button', { name: 'إصدار وعرض مرة واحدة' })).toBeDisabled()
-    await d.getByLabel('تحققت من ملكية البريد الإلكتروني وهوية الموظف').check()
+    await d.getByLabel('تحققت من هوية الموظف قبل تسليم بيانات الدخول').check()
     await d.getByLabel('سأسلّمها للموظف عبر قناة خاصة، بدون حفظها في ملفات أو تقارير').check()
     await d.getByLabel('سبب الإصدار').fill('Synthetic verified protected handoff')
     const response = page.waitForResponse(r => r.url().endsWith('/temporary-credential'))
@@ -112,11 +116,11 @@ test('Owner creates manual account, hands off temporary credential once, employe
   expect(inviteDenied.status()).toBe(409)
   expect(JSON.stringify(await manualAccountSnapshot(employee.account.id)) === JSON.stringify(issuedSnapshot)).toBe(true)
   await expect(page.getByRole('button', { name: 'إعادة تعيين كلمة المرور', exact: true })).toHaveCount(0)
-  const rejected = await request.post('/api/auth/login', { data: { identifier: email, password: old } })
+  const rejected = await request.post('/api/auth/login', { data: { identifier: 'temporary.final.' + id, password: old } })
   expect(rejected.status()).toBe(401)
   const ctx = await browser.newContext({ viewport: { width: 390, height: 844 } })
   const employeePage = await ctx.newPage()
-  const token = await login(employeePage, email, temporary)
+  const token = await login(employeePage, `temporary.final.${id}`, temporary)
   await expect(employeePage.getByRole('heading', { name: 'اختَر كلمة مرورك قبل بدء العمل' })).toBeVisible()
   for (const endpoint of ['/api/patients', '/api/appointments', '/api/finance/daily-summary']) {
     const r = await request.get(endpoint, { headers: { Authorization: `Bearer ${token}` } })
@@ -140,13 +144,18 @@ test('Owner creates manual account, hands off temporary credential once, employe
   expect((await change).status()).toBe(204)
   await expect(employeePage).toHaveURL(/\/login$/)
   expect((await request.get('/api/auth/me', { headers: { Authorization: `Bearer ${token}` } })).status()).toBe(401)
-  await login(employeePage, email, password)
+  const finalAccess = await login(employeePage, `temporary.final.${id}`, password)
   await expect(employeePage).toHaveURL(/\/reception\/today$/)
   await expect(employeePage.getByText('لا يوجد مرضى داخل العيادة الآن.')).toBeVisible()
   await employeePage.screenshot({ path: testInfo.outputPath('authorized-empty-reception.png'), fullPage: true, animations: 'disabled' })
   await page.reload()
   await expect(page.getByText('لا يوجد تغيير إلزامي لكلمة المرور', { exact: true })).toBeVisible()
-  expect(await page.getByRole('button', { name: /إصدار كلمة مرور مؤقتة/ }).count()).toBe(0)
+  await expect(page.getByRole('button', { name: 'إصدار كلمة مرور مؤقتة جديدة', exact: true })).toBeVisible()
+  const recoveredTemporary = await issue('إصدار كلمة مرور مؤقتة جديدة')
+  expect((await request.get('/api/auth/me', { headers: { Authorization: `Bearer ${finalAccess}` } })).status()).toBe(401)
+  expect((await request.post('/api/auth/login', { data: { identifier: `temporary.final.${id}`, password } })).status()).toBe(401)
+  await login(employeePage, `temporary.final.${id}`, recoveredTemporary)
+  await expect(employeePage.getByRole('heading', { name: 'اختَر كلمة مرورك قبل بدء العمل' })).toBeVisible()
   await ctx.close()
 })
 
@@ -177,7 +186,7 @@ for (const [role, identity, destination] of operationalRoles) {
     expect(created.status()).toBe(201)
     const employee = (await created.json()).data.employee
     if (role === 'DOCTOR') expect((await request.post('/api/doctors', { headers, data: { employeeId: employee.id, specialty: 'Synthetic clinical test' } })).status()).toBe(201)
-    const issued = await request.post(`/api/auth/users/${employee.account.id}/temporary-credential`, { headers, data: { emailVerified: true, handoffConfirmed: true, reason: 'Synthetic independent role handoff' } })
+    const issued = await request.post(`/api/auth/users/${employee.account.id}/temporary-credential`, { headers, data: { identityVerified: true, handoffConfirmed: true, reason: 'Synthetic independent role handoff' } })
     expect(issued.status()).toBe(200)
     const temporary = (await issued.json()).data.temporaryPassword
     const restricted = await login(page, email, temporary)

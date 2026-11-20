@@ -20,7 +20,7 @@ test('protected recovery requires key proof and preserves original pending Owner
   try {
     await initializeCleanRelease(db, { verified: true, approvalReference: 'SYNTHETIC-RECOVERY', clinic: { name: 'Synthetic Recovery Clinic', code: 'SYNTHETIC_RECOVERY', timezone: 'Africa/Cairo' }, branches: [{ name: 'Synthetic Recovery Branch', code: 'RECOVERY' }] });
     const clinic = await db('clinics').first(), branch = await db('branches').first();
-    await bootstrapFirstOwner(db, { verified: true, emailVerified: true, publicKeyOwnershipVerified: true, approvalReference: 'SYNTHETIC-RECOVERY', clinicId: clinic.id, branchIds: [branch.id], name: 'Synthetic Recovery Owner', username: 'synthetic.recovery', email: 'recovery@example.invalid', publicKeyFingerprint: fingerprint }, publicPem, output('original'));
+    await bootstrapFirstOwner(db, { verified: true, identityVerified: true, publicKeyOwnershipVerified: true, approvalReference: 'SYNTHETIC-RECOVERY', clinicId: clinic.id, branchIds: [branch.id], name: 'Synthetic Recovery Owner', username: 'synthetic.recovery', email: null, publicKeyFingerprint: fingerprint }, publicPem, output('original'));
     const original = await db('users').first();
     const credential = await openEnvelope(JSON.parse(fs.readFileSync(output('original'))), pem, fingerprint);
     require('tsx/cjs');

@@ -119,13 +119,13 @@ describe('temporary credential handoff', () => {
     const payload = { temporaryPassword: 'synthetic-one-time-value', expiresAt: '2026-11-20T00:00:00.000Z' }
     const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({ success: true, data: payload })))
     vi.stubGlobal('fetch', fetchMock)
-    const result = await authApi.issueTemporaryCredential('test-token', 'staff-id', { emailVerified: true, handoffConfirmed: true, reason: 'Synthetic verified handoff' })
+    const result = await authApi.issueTemporaryCredential('test-token', 'staff-id', { identityVerified: true, handoffConfirmed: true, reason: 'Synthetic verified handoff' })
     expect(result).toEqual(payload)
     const [url, init] = fetchMock.mock.calls[0]
     expect(url).toBe('/api/auth/users/staff-id/temporary-credential')
     expect(init.method).toBe('POST')
     expect(new Headers(init.headers).get('Authorization')).toBe('Bearer test-token')
     expect(new Headers(init.headers).get('Content-Type')).toBe('application/json')
-    expect(JSON.parse(init.body)).toEqual({ emailVerified: true, handoffConfirmed: true, reason: 'Synthetic verified handoff' })
+    expect(JSON.parse(init.body)).toEqual({ identityVerified: true, handoffConfirmed: true, reason: 'Synthetic verified handoff' })
   })
 })

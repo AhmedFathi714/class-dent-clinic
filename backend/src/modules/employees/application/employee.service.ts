@@ -1,4 +1,5 @@
 import { AppError } from "../../../shared/errors/appError";
+import { normalizeUsername } from "../../../shared/identity/username-policy";
 import type { AuthContext } from "../../auth/auth.types";
 import { AuthIdentityConflictError } from "../../auth/contracts/auth-identity-conflict.error";
 import { safeEmailDeliveryFailure, type EmailSender } from "../../auth/contracts/email-sender";
@@ -64,11 +65,14 @@ export class EmployeeService {
   async createWithAccount(context: AuthContext, input: CreateEmployeeWithAccountInput) {
     const employeeFields = this.validateCreate(input);
     const username = this.username(input.username);
-    const email = this.email(input.email);
     const roleIds = this.idList(input.roleIds, "roleIds");
     const accessBranchIds = this.idList(input.accessBranchIds, "accessBranchIds");
     if (input.onboardingMethod !== undefined && !["INVITATION", "TEMPORARY_PASSWORD"].includes(String(input.onboardingMethod))) throw this.invalid("onboardingMethod");
     const manual = input.onboardingMethod === "TEMPORARY_PASSWORD";
+    if (!manual && this.emailSender.deliveryMode === "MANUAL_ONLY") {
+      throw new AppError("Email delivery is disabled; use manual onboarding", 409, "AUTH_EMAIL_DELIVERY_DISABLED");
+    }
+    const email = manual ? this.optionalEmail(input.email) : this.email(input.email);
     if (manual && !context.roles.includes("OWNER")) throw new AppError("Owner authorization is required", 403, "AUTH_FORBIDDEN");
     const clinicId = context.clinic.id;
 
@@ -266,15 +270,19 @@ export class EmployeeService {
   }
 
   private username(value: unknown): string {
-    const username = this.requiredString(value, "username", 3, 80).toLowerCase();
-    if (!/^[a-z0-9._-]+$/.test(username)) throw this.invalid("username");
-    return username;
+    try { return normalizeUsername(value); }
+    catch { throw this.invalid("username"); }
   }
 
   private email(value: unknown): string {
     const email = this.requiredString(value, "email", 3, 255).toLowerCase();
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw this.invalid("email");
     return email;
+  }
+
+  private optionalEmail(value: unknown): string | null {
+    if (value === undefined || value === null || value === "") return null;
+    return this.email(value);
   }
 
   private idList(value: unknown, field: string): string[] {

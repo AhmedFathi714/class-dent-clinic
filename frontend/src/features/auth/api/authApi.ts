@@ -16,7 +16,7 @@ export interface ManagedUser {
   temporaryPasswordExpiresAt?: string | null
   id: string
   username: string
-  email: string
+  email: string | null
   name: string
   status: 'INVITED' | 'ACTIVE' | 'LOCKED' | 'DISABLED'
   roles: Array<{ id: string; code: string }>
@@ -24,6 +24,7 @@ export interface ManagedUser {
 }
 
 export interface AccountReferenceData {
+  emailDeliveryMode: 'MANUAL_ONLY' | 'SMTP'
   roles: Array<{ id: string; code: string; name: string }>
   branches: Array<{ id: string; name: string }>
 }
@@ -91,7 +92,7 @@ function refreshSession() {
 }
 
 export const authApi = {
-  issueTemporaryCredential: (accessToken: string, userId: string, input: { emailVerified: boolean; handoffConfirmed: boolean; reason: string }) => request<{ temporaryPassword: string; expiresAt: string }>(`/users/${userId}/temporary-credential`, {
+  issueTemporaryCredential: (accessToken: string, userId: string, input: { identityVerified: boolean; handoffConfirmed: boolean; reason: string }) => request<{ temporaryPassword: string; expiresAt: string }>(`/users/${userId}/temporary-credential`, {
     method: 'POST', headers: { Authorization: `Bearer ${accessToken}` }, body: JSON.stringify(input), cache: 'no-store',
   }),
   login: (identifier: string, password: string) => request<AuthResponse>('/login', {

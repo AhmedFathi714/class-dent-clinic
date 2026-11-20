@@ -310,6 +310,7 @@ class FakeOneTimeTokens implements OneTimeTokenService {
 }
 
 class FakeNotifier implements EmailSender {
+  deliveryMode: "MANUAL_ONLY" | "SMTP" = "SMTP";
   invitations: Array<{ email: string; token: string }> = [];
   resets: Array<{ email: string; token: string }> = [];
   invitationFailure?: Error;
@@ -413,7 +414,7 @@ describe("complete auth lifecycle", () => {
     const owner = await login("owner");
     const issued = await request(app).post("/api/auth/users/user-1/temporary-credential")
       .set("Authorization", `Bearer ${owner.body.data.accessToken}`)
-      .send({ emailVerified: true, handoffConfirmed: true, reason: "Verified staff handoff" });
+      .send({ identityVerified: true, handoffConfirmed: true, reason: "Verified staff handoff" });
     expect(issued.status).toBe(200);
     expect(issued.headers["cache-control"]).toContain("no-store");
     expect(typeof issued.body.data.temporaryPassword).toBe("string");
@@ -432,6 +433,22 @@ describe("complete auth lifecycle", () => {
     expect(response.body.data.accessToken).toContain("access:user-1:");
     expect(response.body.data.refreshToken).toBeUndefined();
     expect(response.headers["set-cookie"][0]).toContain("HttpOnly");
+  });
+
+  it("marks the refresh cookie secure and scoped when running behind production HTTPS", async () => {
+    const previous = process.env.NODE_ENV;
+    process.env.NODE_ENV = "production";
+    try {
+      const response = await login();
+      expect(response.status).toBe(200);
+      const cookie = response.headers["set-cookie"][0];
+      expect(cookie).toContain("HttpOnly");
+      expect(cookie).toContain("Secure");
+      expect(cookie).toContain("SameSite=Lax");
+      expect(cookie).toContain("Path=/api/auth");
+    } finally {
+      process.env.NODE_ENV = previous;
+    }
   });
 
   it("locks an account after repeated bad passwords", async () => {
@@ -697,6 +714,36 @@ describe("complete auth lifecycle", () => {
     expect(unknown.status).toBe(202);
     expect(known.body).toEqual(unknown.body);
     expect(notifier.resets).toHaveLength(1);
+  });
+
+  it("keeps MANUAL_ONLY recovery generic and rejects email actions before token or audit mutation", async () => {
+    notifier.deliveryMode = "MANUAL_ONLY";
+    const invited = user("manual-only-invited", "manual-only-invited", "INVITED");
+    repository.users.set(invited.id, invited);
+    const owner = await login("owner");
+    const resetCount = repository.resets.size;
+    const invitationCount = repository.invitations.size;
+    const auditCount = audit.events.length;
+
+    await request(app).post("/api/auth/forgot-password")
+      .send({ email: "reception@classdent.local" })
+      .expect(202);
+    await request(app).post(`/api/auth/users/${invited.id}/invitation`)
+      .set("Authorization", `Bearer ${owner.body.data.accessToken}`)
+      .expect(409)
+      .expect(({ body }) => expect(body.error.code).toBe("AUTH_EMAIL_DELIVERY_DISABLED"));
+    await request(app).post("/api/auth/users/user-1/password-reset")
+      .set("Authorization", `Bearer ${owner.body.data.accessToken}`)
+      .expect(409)
+      .expect(({ body }) => expect(body.error.code).toBe("AUTH_EMAIL_DELIVERY_DISABLED"));
+
+    expect(repository.resets.size).toBe(resetCount);
+    expect(repository.invitations.size).toBe(invitationCount);
+    expect(audit.events).toHaveLength(auditCount);
+    expect(notifier.resets).toHaveLength(0);
+    expect(notifier.invitations).toHaveLength(0);
+    expect(await adminService.getReferenceData(await authService.authenticateAccessToken(owner.body.data.accessToken)))
+      .toMatchObject({ emailDeliveryMode: "MANUAL_ONLY" });
   });
 
   it("keeps forgot-password anti-enumeration while recording a bounded delivery failure", async () => {

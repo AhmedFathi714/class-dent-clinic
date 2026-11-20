@@ -33,7 +33,7 @@ describe.skipIf(!enabled)("temporary staff credentials PostgreSQL", () => {
   const repository = new KnexAuthRepository();
   const audit = new PostgresSecurityAuditWriter();
   const mail: string[] = [];
-  const email = { async sendInvitation() { mail.push("invitation"); }, async sendPasswordReset() { mail.push("reset"); }, async sendPasswordChanged() { mail.push("changed"); } };
+  const email = { deliveryMode: "MANUAL_ONLY" as const, async sendInvitation() { mail.push("invitation"); }, async sendPasswordReset() { mail.push("reset"); }, async sendPasswordChanged() { mail.push("changed"); } };
   const auth = new AuthService(repository, hasher, new JwtTokenService(), tokens, email, audit);
   const admin = new AccountAdminService(repository, tokens, email, audit);
   const app = express();
@@ -91,7 +91,7 @@ describe.skipIf(!enabled)("temporary staff credentials PostgreSQL", () => {
     await db.destroy();
   });
   async function issue() {
-    const result = await request(app).post(`/api/auth/users/${staffId}/temporary-credential`).set("Authorization", `Bearer ${ownerAccess}`).send({ emailVerified: true, handoffConfirmed: true, reason: "Verified protected staff handoff" });
+    const result = await request(app).post(`/api/auth/users/${staffId}/temporary-credential`).set("Authorization", `Bearer ${ownerAccess}`).send({ identityVerified: true, handoffConfirmed: true, reason: "Verified protected staff handoff" });
     expect(result.status).toBe(200);
     expect(result.headers["cache-control"]).toContain("no-store");
     return result.body.data as { temporaryPassword: string; expiresAt: string };
@@ -101,8 +101,10 @@ describe.skipIf(!enabled)("temporary staff credentials PostgreSQL", () => {
   it("creates manual pending employee without an invitation or email", async () => {
     const employeeService = new EmployeeService(new KnexEmployeeRepository(db), new KnexEmployeeUnitOfWork(), tokens, email, audit);
     const actor = await auth.authenticateAccessToken(ownerAccess);
-    const created = await employeeService.createWithAccount(actor, { fullName: "Synthetic Manual Staff", username: `manual.${randomUUID()}`, email: `${randomUUID()}@example.invalid`, roleIds: [staffRoleId], accessBranchIds: [branchId], workBranchIds: [branchId], onboardingMethod: "TEMPORARY_PASSWORD" });
+    const created = await employeeService.createWithAccount(actor, { fullName: "Synthetic Manual Staff", username: `manual.${randomUUID()}`, email: "", roleIds: [staffRoleId], accessBranchIds: [branchId], workBranchIds: [branchId], onboardingMethod: "TEMPORARY_PASSWORD" });
     expect(created.account.status).toBe("INVITED");
+    expect(created.account.email).toBe("");
+    expect((await db("users").where({ id: created.account.id }).first()).email).toBeNull();
     expect(await db("auth_invitations").where({ user_id: created.account.id }).first()).toBeUndefined();
     expect(mail).toEqual([]);
   });
@@ -177,20 +179,33 @@ describe.skipIf(!enabled)("temporary staff credentials PostgreSQL", () => {
 
   it("rejects unauthorized, unverified, disabled and inactive issuance without side effects", async () => {
     const url = `/api/auth/users/${staffId}/temporary-credential`;
-    await request(app).post(url).send({ emailVerified: true, handoffConfirmed: true, reason: "Verified handoff" }).expect(401);
-    await request(app).post(url).set("Authorization", `Bearer ${ownerAccess}`).send({ emailVerified: false, handoffConfirmed: true, reason: "Verified handoff" }).expect(400);
+    await request(app).post(url).send({ identityVerified: true, handoffConfirmed: true, reason: "Verified handoff" }).expect(401);
+    await request(app).post(url).set("Authorization", `Bearer ${ownerAccess}`).send({ identityVerified: false, handoffConfirmed: true, reason: "Verified handoff" }).expect(400);
     await db("users").where({ id: staffId }).update({ status: "DISABLED" });
-    await request(app).post(url).set("Authorization", `Bearer ${ownerAccess}`).send({ emailVerified: true, handoffConfirmed: true, reason: "Verified handoff" }).expect(409);
+    await request(app).post(url).set("Authorization", `Bearer ${ownerAccess}`).send({ identityVerified: true, handoffConfirmed: true, reason: "Verified handoff" }).expect(409);
     await db("users").where({ id: staffId }).update({ status: "INVITED" });
     await db("employees").where({ user_id: staffId }).update({ employment_status: "INACTIVE" });
-    await request(app).post(url).set("Authorization", `Bearer ${ownerAccess}`).send({ emailVerified: true, handoffConfirmed: true, reason: "Verified handoff" }).expect(409);
+    await request(app).post(url).set("Authorization", `Bearer ${ownerAccess}`).send({ identityVerified: true, handoffConfirmed: true, reason: "Verified handoff" }).expect(409);
     expect(await db("security_audit_events").where({ target_user_id: staffId, action: "TEMPORARY_CREDENTIAL_ISSUED" }).first()).toBeUndefined();
   });
 
-  it("cannot use temporary issuance to replace an established final password", async () => {
+  it("uses audited manual reissue to recover a completed internal account while SMTP mode stays email-only", async () => {
     await db("users").where({ id: staffId }).update({ status: "ACTIVE", password_hash: await hasher.hash(finalPassword) });
-    await request(app).post(`/api/auth/users/${staffId}/temporary-credential`).set("Authorization", `Bearer ${ownerAccess}`).send({ emailVerified: true, handoffConfirmed: true, reason: "Verified handoff" }).expect(409);
+    const established = await login(finalPassword);
+    expect(established.status).toBe(200);
+    const actor = await auth.authenticateAccessToken(ownerAccess);
+    const smtpAuth = new AuthService(repository, hasher, new JwtTokenService(), tokens, { ...email, deliveryMode: "SMTP" as const }, audit);
+    await expect(smtpAuth.issueTemporaryCredential(actor, staffId, { identityVerified: true, handoffConfirmed: true, reason: "Verified SMTP handoff" })).rejects.toMatchObject({ statusCode: 409, code: "AUTH_TEMPORARY_CREDENTIAL_NOT_AVAILABLE" });
     expect((await login(finalPassword)).status).toBe(200);
+
+    const issued = await issue();
+    expect((await login(finalPassword)).status).toBe(401);
+    await request(app).get("/api/auth/me").set("Authorization", `Bearer ${established.body.data.accessToken}`).expect(401);
+    const temporary = await login(issued.temporaryPassword);
+    expect(temporary.status).toBe(200);
+    expect(temporary.body.data.user.mustChangePassword).toBe(true);
+    const event = await db("security_audit_events").where({ target_user_id: staffId, action: "TEMPORARY_CREDENTIAL_ISSUED" }).orderBy("created_at", "desc").first();
+    expect(event.metadata.completedAccountReset).toBe(true);
   });
 
   it("requires Owner reissue instead of emailing a temporary-account reset", async () => {
@@ -237,7 +252,7 @@ describe.skipIf(!enabled)("temporary staff credentials PostgreSQL", () => {
     await db.raw(`CREATE FUNCTION reject_onboarding_audit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.action = 'TEMPORARY_CREDENTIAL_ISSUED' THEN RAISE EXCEPTION 'synthetic audit outage'; END IF; RETURN NEW; END $$`);
     await db.raw(`CREATE TRIGGER reject_onboarding_audit BEFORE INSERT ON security_audit_events FOR EACH ROW EXECUTE FUNCTION reject_onboarding_audit()`);
     try {
-      await expect(auth.issueTemporaryCredential(actor, staffId, { emailVerified: true, handoffConfirmed: true, reason: "Synthetic audit rollback" })).rejects.toThrow();
+      await expect(auth.issueTemporaryCredential(actor, staffId, { identityVerified: true, handoffConfirmed: true, reason: "Synthetic audit rollback" })).rejects.toThrow();
       const after = await repository.findUserById(staffId);
       expect(after?.passwordHash === before?.passwordHash).toBe(true);
       expect(after?.status).toBe("INVITED");
@@ -254,7 +269,7 @@ describe.skipIf(!enabled)("temporary staff credentials PostgreSQL", () => {
     const owner = await auth.authenticateAccessToken(ownerAccess);
     const results = await Promise.allSettled([
       auth.changeOwnPassword(context, issued.temporaryPassword, finalPassword),
-      auth.issueTemporaryCredential(owner, staffId, { emailVerified: true, handoffConfirmed: true, reason: "Synthetic race reissue" }),
+      auth.issueTemporaryCredential(owner, staffId, { identityVerified: true, handoffConfirmed: true, reason: "Synthetic race reissue" }),
     ]);
     expect(results.filter((result) => result.status === "fulfilled")).toHaveLength(1);
     const final = await repository.findUserById(staffId);
@@ -270,7 +285,7 @@ describe.skipIf(!enabled)("temporary staff credentials PostgreSQL", () => {
 
   it("rechecks live Owner role and target branch scope inside issuance", async () => {
     const owner = await auth.authenticateAccessToken(ownerAccess);
-    const input = { emailVerified: true, handoffConfirmed: true, reason: "Synthetic stale authorization" };
+    const input = { identityVerified: true, handoffConfirmed: true, reason: "Synthetic stale authorization" };
     await db("user_roles").where({ user_id: ownerId }).update({ role_id: staffRoleId });
     try {
       await expect(auth.issueTemporaryCredential(owner, staffId, input)).rejects.toMatchObject({ code: "AUTH_FORBIDDEN" });

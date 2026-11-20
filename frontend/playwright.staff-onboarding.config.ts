@@ -3,7 +3,7 @@ import { defineConfig } from '@playwright/test'
 export default defineConfig({
   testDir: './e2e',
   testMatch: ['staff-onboarding.fullstack.spec.ts'],
-  outputDir: './test-results/staff-onboarding',
+  outputDir: process.env.ONBOARDING_EVIDENCE_DIR ?? './test-results/staff-onboarding',
   fullyParallel: false,
   workers: 1,
   retries: 0,

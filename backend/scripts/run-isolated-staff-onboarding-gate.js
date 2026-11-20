@@ -15,6 +15,9 @@ const backendRoot = path.resolve(__dirname, "..");
 const frontendRoot = path.resolve(backendRoot, "../frontend");
 const apiPort = 3321;
 const webPort = 4182;
+const viteCli = path.join(frontendRoot, "node_modules/vite/bin/vite.js");
+const tsxCli = path.join(backendRoot, "node_modules/tsx/dist/cli.mjs");
+const playwrightCli = path.join(frontendRoot, "node_modules/@playwright/test/cli.js");
 
 function quoteIdentifier(value) {
   return `"${value.replaceAll('"', '""')}"`;
@@ -118,12 +121,17 @@ async function main() {
       name: "فرع ب التجريبي",
       is_active: true,
     }).returning(["id", "name"]);
+    const owner = await database('users').where({ clinic_id: clinic.id, username: 'owner' }).first('id');
+    const ownerEmployee = await database('employees').where({ clinic_id: clinic.id, user_id: owner.id }).first('id');
+    await database('user_branches').insert({ clinic_id: clinic.id, user_id: owner.id, branch_id: branchB.id });
+    await database('employee_branches').insert({ clinic_id: clinic.id, employee_id: ownerEmployee.id, branch_id: branchB.id });
     const browserEnvironment = {
       ...environment,
       FULLSTACK_ONBOARDING_FIXTURE: JSON.stringify({ branchA, branchB }),
+      ONBOARDING_EVIDENCE_DIR: path.join(temporaryRoot, 'browser-output'),
     };
 
-    frontend = start("npm", ["exec", "--", "vite", "--host", "127.0.0.1", "--port", String(webPort)], {
+    frontend = start(process.execPath, [viteCli, "--host", "127.0.0.1", "--port", String(webPort)], {
       cwd: frontendRoot,
       env: {
         ...browserEnvironment,
@@ -131,12 +139,12 @@ async function main() {
         VITE_ENVIRONMENT_LABEL: "بيئة اختبار Onboarding معزولة — بيانات صناعية",
       },
     });
-    backend = start("npm", ["exec", "--", "tsx", "src/server.ts"], { cwd: backendRoot, env: browserEnvironment });
+    backend = start(process.execPath, [tsxCli, "src/server.ts"], { cwd: backendRoot, env: browserEnvironment });
     await Promise.all([
       waitFor(`http://127.0.0.1:${apiPort}/api/health/ready`),
       waitFor(`http://127.0.0.1:${webPort}/login`),
     ]);
-    await run("npm", ["exec", "--", "playwright", "test", "--config=playwright.staff-onboarding.config.ts"], {
+    await run(process.execPath, [playwrightCli, "test", "--config=playwright.staff-onboarding.config.ts"], {
       cwd: frontendRoot,
       env: browserEnvironment,
     });

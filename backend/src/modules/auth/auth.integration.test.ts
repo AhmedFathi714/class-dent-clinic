@@ -344,6 +344,56 @@ describe.skipIf(!runDatabaseTests)("Auth email identity PostgreSQL integration",
     await db("users").whereIn("id", [firstUserId, secondUserId]).delete();
   });
 
+  it("allows only one concurrent case-variant invited username correction", async () => {
+    const repository = new KnexAuthRepository();
+    const userIds = [randomUUID(), randomUUID()];
+    const employeeIds = [randomUUID(), randomUUID()];
+    await db("users").insert(userIds.map((id, index) => ({
+      id,
+      clinic_id: clinicA,
+      username: `identity.username.pending.${index + 1}`,
+      display_name: `Username Pending ${index + 1}`,
+      email: `username.pending.${index + 1}@example.invalid`,
+      password_hash: null,
+      status: "INVITED",
+    })));
+    await db("employees").insert(employeeIds.map((id, index) => ({
+      id,
+      clinic_id: clinicA,
+      user_id: userIds[index],
+      full_name: `Username Pending ${index + 1}`,
+      created_by: adminUserId,
+      updated_by: adminUserId,
+    })));
+    await db("user_branches").insert(userIds.map((userId) => ({ clinic_id: clinicA, user_id: userId, branch_id: authorizationBranchId })));
+    await db("employee_branches").insert(employeeIds.map((employeeId) => ({ clinic_id: clinicA, employee_id: employeeId, branch_id: authorizationBranchId })));
+
+    const sharedUsername = `identity.username.target.${randomUUID()}`;
+    try {
+      const attempts = await Promise.allSettled(userIds.map((userId, index) => repository.correctInvitedIdentity({
+        userId,
+        clinicId: clinicA,
+        username: index === 0 ? sharedUsername.toUpperCase() : sharedUsername,
+        email: `username.corrected.${index + 1}@example.invalid`,
+        createdByUserId: adminUserId,
+        now: new Date(),
+      })));
+
+      expect(attempts.filter((attempt) => attempt.status === "fulfilled")).toHaveLength(1);
+      expect(attempts.filter((attempt) => attempt.status === "rejected")).toHaveLength(1);
+      expect(attempts.find((attempt): attempt is PromiseRejectedResult => attempt.status === "rejected")?.reason)
+        .toMatchObject({ name: "AuthIdentityConflictError" });
+      expect(Number((await db("users").whereRaw("LOWER(username) = ?", [sharedUsername]).count<{ count: string }[]>({ count: "id" }).first())?.count)).toBe(1);
+    } finally {
+      await db("auth_invitations").whereIn("user_id", userIds).delete();
+      await db("employee_branches").whereIn("employee_id", employeeIds).delete();
+      await db("employees").whereIn("id", employeeIds).delete();
+      await db("user_branches").whereIn("user_id", userIds).delete();
+      await db("security_audit_events").whereIn("target_user_id", userIds).delete();
+      await db("users").whereIn("id", userIds).delete();
+    }
+  });
+
   it("rejects a normalized username collision with a legacy mixed-case identity", async () => {
     const repository = new KnexAuthRepository();
     const legacyUserId = randomUUID();

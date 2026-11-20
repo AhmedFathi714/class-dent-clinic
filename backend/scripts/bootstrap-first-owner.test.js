@@ -8,7 +8,7 @@ const { encryptCredential, validateBootstrapInput, bootstrapFirstOwner } = requi
 const pair = crypto.generateKeyPairSync('rsa', { modulusLength: 3072 });
 const publicKey = pair.publicKey.export({ type: 'spki', format: 'pem' });
 const fingerprint = crypto.createHash('sha256').update(pair.publicKey.export({ type: 'spki', format: 'der' })).digest('hex');
-const input = () => ({ verified: true, emailVerified: true, publicKeyOwnershipVerified: true, approvalReference: 'SYNTHETIC-BOOTSTRAP-ONLY', clinicId: '11111111-1111-4111-8111-111111111111', branchIds: ['22222222-2222-4222-8222-222222222222'], name: 'Synthetic Owner', username: 'synthetic.owner', email: 'synthetic.owner@example.invalid', publicKeyFingerprint: fingerprint });
+const input = () => ({ verified: true, identityVerified: true, publicKeyOwnershipVerified: true, approvalReference: 'SYNTHETIC-BOOTSTRAP-ONLY', clinicId: '11111111-1111-4111-8111-111111111111', branchIds: ['22222222-2222-4222-8222-222222222222'], name: 'Synthetic Owner', username: 'synthetic.owner', email: null, publicKeyFingerprint: fingerprint });
 function decrypt(envelope, key = pair.privateKey) {
   const contentKey = crypto.privateDecrypt({ key, oaepHash: 'sha256', padding: crypto.constants.RSA_PKCS1_OAEP_PADDING }, Buffer.from(envelope.wrappedKey, 'base64'));
   const decipher = crypto.createDecipheriv('aes-256-gcm', contentKey, Buffer.from(envelope.iv, 'base64'));
@@ -33,11 +33,15 @@ test('rejects mismatched fingerprint, private keys, undersized keys and missing 
   assert.throws(() => encryptCredential({}, weak.publicKey.export({ type: 'spki', format: 'pem' }), fingerprint), /3072/);
   assert.throws(() => validateBootstrapInput({ ...input(), publicKeyOwnershipVerified: false }), /verified/i);
 });
-test('rejects malformed or duplicate branch inputs, unverified email and additional roles', () => {
+test('rejects malformed or duplicate branch inputs, unverified identity and additional roles', () => {
   assert.throws(() => validateBootstrapInput({ ...input(), branchIds: [input().branchIds[0], input().branchIds[0]] }), /branch/i);
-  assert.throws(() => validateBootstrapInput({ ...input(), emailVerified: false }), /verified/i);
+  assert.throws(() => validateBootstrapInput({ ...input(), identityVerified: false }), /verified/i);
   assert.throws(() => validateBootstrapInput({ ...input(), email: 'missing-domain' }), /email/i);
   assert.throws(() => validateBootstrapInput({ ...input(), roles: ['OWNER', 'DOCTOR'] }), /unsupported/i);
+});
+test('canonicalizes a mixed-case first Owner username before persistence or credential handoff', () => {
+  const validated = validateBootstrapInput({ ...input(), username: 'Mixed.Owner' });
+  assert.equal(validated.username, 'mixed.owner');
 });
 test('bootstrap rejects dirty data and output collisions, rolls back failed commit, then creates forced-change Owner once', { skip: process.env.RUN_BOOTSTRAP_INTEGRATION !== 'true' }, async () => {
   const knex = require('knex');
@@ -49,7 +53,7 @@ test('bootstrap rejects dirty data and output collisions, rolls back failed comm
     await initializeCleanRelease(db, { verified: true, approvalReference: 'SYNTHETIC-ONLY', clinic: { name: 'Synthetic Bootstrap Clinic', code: 'SYNTHETIC_BOOTSTRAP', timezone: 'Africa/Cairo' }, branches: [{ name: 'Synthetic Branch', code: 'SYNTHETIC' }] });
     const clinic = await db('clinics').first('id');
     const branch = await db('branches').first('id');
-    const verified = { ...input(), clinicId: clinic.id, branchIds: [branch.id] };
+    const verified = { ...input(), clinicId: clinic.id, branchIds: [branch.id], username: 'Mixed.Owner' };
     await assert.rejects(() => bootstrapFirstOwner(db, { ...verified, branchIds: input().branchIds }, publicKey, output), /branch/i);
     fs.writeFileSync(output, 'existing');
     await assert.rejects(() => bootstrapFirstOwner(db, verified, publicKey, output), /exist/i);
@@ -68,19 +72,19 @@ test('bootstrap rejects dirty data and output collisions, rolls back failed comm
     assert.equal(result.staffAccountsCreated, 1);
     const envelope = JSON.parse(fs.readFileSync(output, 'utf8'));
     const credential = decrypt(envelope);
-    assert.equal(credential.email, verified.email);
+    assert.equal(credential.email, null);
     assert.match(credential.temporaryPassword, /^[A-Za-z0-9_-]{24}$/);
     assert.equal(fs.statSync(output).mode & 0o777, 0o600);
     const user = await db('users').first();
     assert.equal(user.must_change_password, true);
     assert.equal(user.onboarding_method, 'TEMPORARY_PASSWORD');
     assert.equal(credential.userId, user.id);
-    assert.equal(credential.username, verified.username);
+    assert.equal(credential.username, 'mixed.owner');
+    assert.equal(user.username, 'mixed.owner');
     assert.equal(user.status, 'ACTIVE');
     assert.equal(new Date(user.temporary_password_expires_at).toISOString(), credential.expiresAt);
-    require('tsx/cjs');
-    const { BcryptPasswordHasher } = require('../src/modules/auth/infrastructure/bcrypt-password-hasher.ts');
-    assert.ok(await new BcryptPasswordHasher().compare(credential.temporaryPassword, user.password_hash));
+    const { comparePassword } = require('./credential-hasher');
+    assert.ok(await comparePassword(credential.temporaryPassword, user.password_hash));
     const audit = await db('security_audit_events').first();
     assert.equal(audit.action, 'FIRST_OWNER_BOOTSTRAPPED');
     assert.equal(audit.actor_user_id, null);
