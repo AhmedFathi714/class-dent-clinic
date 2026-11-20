@@ -9,9 +9,10 @@ const basePatient = {
 }
 
 function session(permissions: string[], roles = ['OWNER']) {
+  const effectivePermissions = roles.includes('OWNER') ? [...new Set(['reports.view', ...permissions])] : permissions
   return {
     user: { id: 'owner-1', username: 'owner', email: 'owner@classdent.local', name: 'سارة محمد', initials: 'س', status: 'ACTIVE' },
-    clinic: { id: 'clinic-1', name: 'Class Dent' }, branches: [{ id: 'branch-1', name: 'فيصل' }], roles, permissions, accessToken: 'patient-token',
+    clinic: { id: 'clinic-1', name: 'Class Dent' }, branches: [{ id: 'branch-1', name: 'فيصل' }], roles, permissions: effectivePermissions, accessToken: 'patient-token',
   }
 }
 
@@ -28,12 +29,13 @@ function scopedSession(input: {
   expiresInMs: number
 }) {
   const userId = input.userId ?? 'owner-1'
+  const permissions = input.roles.includes('OWNER') ? [...new Set(['reports.view', ...input.permissions])] : input.permissions
   return {
     user: { id: userId, username: userId, email: `${userId}@example.invalid`, name: `Synthetic ${userId}`, initials: 'S', status: 'ACTIVE' },
     clinic: { id: 'clinic-1', name: 'Class Dent' },
     branches: input.branches,
     roles: input.roles,
-    permissions: input.permissions,
+    permissions,
     accessToken: expiringToken(userId, input.expiresInMs),
   }
 }
@@ -41,6 +43,12 @@ function scopedSession(input: {
 async function authenticate(page: Page, permissions: string[], roles?: string[]) {
   await page.route('**/api/orthodontic-agreements/patients/*', route => fulfill(route, { activeCase: null, agreements: [] }))
   await page.route('**/api/documents/capabilities', route => fulfill(route, { uploadEnabled: true, malwareScanningConfigured: false }))
+  await page.route('**/api/documents/patients/*/upload-policy', route => fulfill(route, {
+    categories: [
+      ...(permissions.includes('patient_documents.upload_clinical') ? ['RADIOGRAPH', 'DIAGNOSTIC_IMAGE', 'PRESCRIPTION', 'CLINICAL_PHOTO'] : []),
+      ...(permissions.includes('patient_documents.upload_administrative') ? ['PATIENT_DOCUMENT', 'SIGNED_AGREEMENT', 'ADMINISTRATIVE_OTHER'] : []),
+    ],
+  }))
   await page.route('**/api/documents/patients/*/link-options', route => fulfill(route, { visits: [], orthodonticCases: [] }))
   await page.route('**/api/documents/patients/*/agreement-versions', route => fulfill(route, []))
   const data = session(permissions, roles)
@@ -190,7 +198,7 @@ test('Patient Account keeps prepaid credit separate and supports wallet receipt 
 })
 
 test('patient document upload protects the selected patient draft and keeps failed uploads retryable', async ({ page }) => {
-  await authenticate(page, ['patients.view','patient_documents.list','patient_documents.upload_clinical'])
+  await authenticate(page, ['patients.view','patients.view_clinical','patient_documents.list','patient_documents.upload_clinical'])
   await page.route(`**/api/patients/${basePatient.id}`, route=>fulfill(route,basePatient))
   await page.route(`**/api/documents/patients/${basePatient.id}/attachments`, async route=>{
     if(route.request().method()==='GET')return fulfill(route,[])
@@ -202,6 +210,8 @@ test('patient document upload protects the selected patient draft and keeps fail
   await page.goto(`/patients/${basePatient.id}?tab=documents`)
   await page.getByRole('button',{name:'إضافة مستند'}).click()
   await expect(page.getByText(`سيُضاف إلى: ${basePatient.fullName} · ${basePatient.fileNumber}`)).toBeVisible()
+  await expect(page.getByLabel('التصنيف').getByRole('option', { name: 'أشعة' })).toHaveCount(1)
+  await expect(page.getByLabel('التصنيف').getByRole('option', { name: 'اتفاق موقع' })).toHaveCount(0)
   const title=page.getByLabel('العنوان')
   const file=page.getByLabel('الملف')
   await title.fill('مسودة أشعة')
@@ -555,11 +565,25 @@ test('an in-flight response from a revoked branch cannot repopulate Patient 360'
   const narrow = () => scopedSession({ branches: [branchA], roles: ['OWNER'], permissions, expiresInMs: 15 * 60_000 })
   let authorizationRevoked = false
   let documentRequests = 0
+  let staleResponseDelivered = false
   const staleTitle = 'استجابة قديمة من فرع B'
   await page.route('**/api/auth/refresh', route => fulfill(route, broad()))
   await page.route('**/api/auth/{me,status}', route => fulfill(route, authorizationRevoked ? narrow() : broad()))
-  await page.route(`**/api/patients/${basePatient.id}`, route => fulfill(route, basePatient))
-  await page.route(`**/api/patients/${basePatient.id}/journey`, route => fulfill(route, { appointments: [], visits: [], treatmentPlans: [], account: null, timeline: [], bookingContext: { classification: 'NEW', lastCompletedVisit: null, activeFollowUp: null } }))
+  await page.route('**/api/operations/today-summary', route => fulfill(route, {
+    date: '2026-11-20',
+    appointments: { total: 0 },
+    doctors: [],
+    latestTransactions: [],
+    finance: { charges: '0.00', payments: '0.00', prepayments: '0.00', moneyReceived: '0.00', paymentMethods: { CASH: '0.00', CARD: '0.00', INSTAPAY: '0.00', BANK_TRANSFER: '0.00', ELECTRONIC_WALLET: '0.00' }, expenses: '0.00', cashExpenses: '0.00', nonCashExpenses: '0.00', openingCash: null, cashMovementIn: '0.00', cashMovementOut: '0.00', expectedPhysicalCash: null, actualCountedCash: null, variance: null },
+    alerts: { waitingTooLong: 0, readyForCheckout: 0, noShowRecovery: 0, overdueFollowUps: 0, lowStock: 0, pendingFinance: 0, doctorAvailabilityConflicts: 0, cashCloseIssues: 0 },
+  }))
+  await page.route('**/api/documents/capabilities', route => fulfill(route, { uploadEnabled: true, malwareScanningConfigured: true }))
+  await page.route(`**/api/patients/${basePatient.id}`, route => authorizationRevoked
+    ? fulfill(route, { error: { code: 'PATIENT_NOT_FOUND', message: 'Patient not found' } }, 404)
+    : fulfill(route, basePatient))
+  await page.route(`**/api/patients/${basePatient.id}/journey`, route => authorizationRevoked
+    ? fulfill(route, { error: { code: 'PATIENT_NOT_FOUND', message: 'Patient not found' } }, 404)
+    : fulfill(route, { appointments: [], visits: [], treatmentPlans: [], account: null, timeline: [], bookingContext: { classification: 'NEW', lastCompletedVisit: null, activeFollowUp: null } }))
   await page.route('**/api/orthodontic-agreements/patients/*', route => fulfill(route, { activeCase: null, agreements: [] }))
   await page.route(`**/api/documents/patients/${basePatient.id}/attachments`, async route => {
     documentRequests += 1
@@ -567,15 +591,29 @@ test('an in-flight response from a revoked branch cannot repopulate Patient 360'
     if (requestNumber === 1) {
       authorizationRevoked = true
       await new Promise(resolve => setTimeout(resolve, 2_500))
+      staleResponseDelivered = true
       return fulfill(route, [{ id: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc', patientId: basePatient.id, branchId: branchB.id, category: 'PATIENT_DOCUMENT', title: staleTitle, originalFilename: 'stale.pdf', detectedMimeType: 'application/pdf', uploadedAt: '2026-10-25T10:00:00.000Z', uploadedByName: 'Synthetic Owner', status: 'AVAILABLE', scanStatus: 'CLEAN' }])
     }
     return fulfill(route, [])
   })
   await page.goto(`/patients/${basePatient.id}?tab=documents`)
-  await expect(page).toHaveURL(/\/unauthorized$/, { timeout: 4_500 })
-  await page.waitForTimeout(1_000)
+  await expect(page).toHaveURL(/\/dashboard$/, { timeout: 4_500 })
+  await expect(page.getByRole('heading', { name: 'المال أولًا' })).toBeVisible()
+  await expect(page.getByRole('heading', { name: basePatient.fullName })).toHaveCount(0)
+  await expect.poll(() => staleResponseDelivered, { timeout: 4_000 }).toBe(true)
   await expect(page.getByText(staleTitle)).toHaveCount(0)
   await expect(page.getByRole('button', { name: 'تنزيل' })).toHaveCount(0)
+
+  await page.goto(`/patients/${basePatient.id}?tab=documents`)
+  await expect(page.getByRole('heading', { name: 'لم نجد ملف المريض المطلوب' })).toBeVisible()
+  await expect(page.getByRole('heading', { name: basePatient.fullName })).toHaveCount(0)
+  await expect(page.getByText(staleTitle)).toHaveCount(0)
+  await page.goBack()
+  await expect(page).toHaveURL(/\/dashboard$/)
+  await expect(page.getByRole('heading', { name: 'المال أولًا' })).toBeVisible()
+  await page.reload()
+  await expect(page).toHaveURL(/\/dashboard$/)
+  await expect(page.getByText(staleTitle)).toHaveCount(0)
   expect(documentRequests).toBeGreaterThanOrEqual(1)
 })
 

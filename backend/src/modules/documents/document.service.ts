@@ -87,6 +87,16 @@ export class DocumentService {
     };
   }
 
+  async uploadPolicy(context: AuthContext, patientValue: string) {
+    this.requireAnyUploadCapability(context);
+    const patientId = this.uuid(patientValue, "patientId");
+    if (!(await this.repository.patient(context.clinic.id, patientId))) throw this.notFound("PATIENT_NOT_FOUND");
+    await this.assertPatientBranchAccess(context, patientId);
+    const categories = await this.allowedCategories(context, patientId, "upload");
+    if (!categories.length) throw this.notFound("PATIENT_NOT_FOUND");
+    return { categories };
+  }
+
   async upload(context: AuthContext, patientValue: string, metadataInput: UploadMetadata, bytes: Buffer) {
     this.requireAnyUploadCapability(context);
     const category = this.oneOf(metadataInput.category, CATEGORIES, "category");
@@ -420,6 +430,11 @@ export class DocumentService {
   private oneOf<T extends readonly string[]>(value: unknown, allowed: T, field: string) { if (typeof value !== "string" || !allowed.includes(value)) throw this.invalid(field); return value as T[number]; }
   private invalid(field: string) { return new AppError("Invalid document input", 400, "DOCUMENT_INVALID_INPUT", { field }); }
   private forbidden() { return new AppError("Forbidden", 403, "AUTH_FORBIDDEN"); }
-  private notFound(code: string) { return new AppError("Document record not found", 404, code); }
+  private notFound(code: string) {
+    const message = code === "PATIENT_NOT_FOUND"
+      ? "Patient is unavailable for this document action"
+      : "Document is unavailable for this action";
+    return new AppError(message, 404, code);
+  }
   private conflict(code: string) { return new AppError("Document operation conflicts with current state", 409, code); }
 }

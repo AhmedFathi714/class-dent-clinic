@@ -276,6 +276,30 @@ describe.skipIf(!enabled)(
       }
     });
 
+    it("projects patient-scoped upload categories without weakening Doctor relationship checks", async () => {
+      const app = uploadApp();
+      const administrative = await request(app)
+        .get(`/api/documents/patients/${patientId}/upload-policy`)
+        .set("Authorization", "Bearer reception");
+      expect(administrative.status).toBe(200);
+      expect(administrative.body.data).toEqual({
+        categories: ["PATIENT_DOCUMENT", "SIGNED_AGREEMENT", "ADMINISTRATIVE_OTHER"],
+      });
+
+      const clinicalWithoutRelationship = await request(app)
+        .get(`/api/documents/patients/${patientId}/upload-policy`)
+        .set("Authorization", "Bearer clinicalUploader");
+      expect(clinicalWithoutRelationship.status).toBe(404);
+      expect(clinicalWithoutRelationship.body.error).toMatchObject({ code: "PATIENT_NOT_FOUND" });
+      expect(clinicalWithoutRelationship.body.error.message).not.toBe("Document record not found");
+
+      const crossBranch = await request(app)
+        .get(`/api/documents/patients/${otherBranchPatientId}/upload-policy`)
+        .set("Authorization", "Bearer reception");
+      expect(crossBranch.status).toBe(404);
+      expect(crossBranch.body.error).toMatchObject({ code: "PATIENT_NOT_FOUND" });
+    });
+
     it("hides patient existence from clinical uploaders without a current Doctor relationship", async () => {
       const app = uploadApp();
       const attachmentCountBefore = await db("patient_attachments").count<{ count: string }>("* as count").first();
@@ -293,6 +317,7 @@ describe.skipIf(!enabled)(
         );
         expect(response.status).toBe(404);
         expect(response.body.error).toMatchObject({ code: "PATIENT_NOT_FOUND" });
+        expect(response.body.error.message).not.toBe("Document record not found");
       }
 
       expect(await db("patient_attachments").count<{ count: string }>("* as count").first()).toEqual(attachmentCountBefore);

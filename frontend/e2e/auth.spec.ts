@@ -9,6 +9,14 @@ const ownerSession = {
   accessToken: 'access-owner',
 }
 
+const basmalaSession = {
+  ...ownerSession,
+  user: { ...ownerSession.user, id: 'basmala-1', username: 'basmala', name: 'بسملة محمد', initials: 'ب' },
+  roles: ['RECEPTION', 'CALL_CENTER'],
+  permissions: ['appointments.view', 'appointments.check_in', 'appointments.create', 'followups.manage'],
+  accessToken: 'access-basmala',
+}
+
 async function json(page: Page, pattern: string, body: unknown, status = 200) {
   await page.route(pattern, (route) => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) }))
 }
@@ -26,6 +34,94 @@ test('Owner dashboard shows canonical receipts and hides the misleading charges-
   await expect(page.getByText('150.00')).toBeVisible()
   await expect(page.getByText('صافي مبالغ العلاج ناقص التحصيل اليوم')).toHaveCount(0)
   await expect(page.getByText('-150.00')).toHaveCount(0)
+})
+
+test('missing booking-window setup preserves dashboard data and exposes the Owner setup workflow', async ({ page }) => {
+  await authenticated(page)
+  await json(page, '**/api/operations/today-summary', { success: true, data: {
+    date: '2026-11-20',
+    appointments: { total: 3, NOT_STARTED: 2, ARRIVED: 1 },
+    doctors: [{ id: 'doctor-1', name: 'د. منى أحمد', specialty: 'تقويم', appointmentsCount: 3, waitingCount: 1, withDoctorCount: 0, completedCount: 1, withPatient: false, scheduledToday: false, availabilityStatus: 'SETUP_REQUIRED', scheduleIntervals: [] }],
+    callCenter: [],
+    latestTransactions: [],
+    finance: { charges: '0.00', payments: '0.00', prepayments: '0.00', moneyReceived: '0.00', outstanding: '0.00', paymentMethods: { CASH: '0.00', CARD: '0.00', INSTAPAY: '0.00', BANK_TRANSFER: '0.00' }, expenses: '0.00', cashExpenses: '0.00', nonCashExpenses: '0.00', openingCash: null, cashMovementIn: '0.00', cashMovementOut: '0.00', expectedPhysicalCash: null, actualCountedCash: null, variance: null },
+    alerts: { waitingTooLong: 0, noShowEligible: 0, readyForCheckout: 0, noShowRecovery: 0, overdueFollowUps: 0, lowStock: 0, pendingFinance: 0, doctorAvailabilityConflicts: 0, cashCloseIssues: 0 },
+  } })
+
+  await page.goto('/dashboard')
+  await expect(page.getByRole('heading', { name: 'ساعات الحجز العامة غير مهيأة' })).toBeVisible()
+  await expect(page.getByText('د. منى أحمد')).toBeVisible()
+  await expect(page.getByText('ساعات الحجز غير مهيأة')).toBeVisible()
+  await expect(page.getByRole('link', { name: 'ضبط ساعات الحجز' })).toHaveAttribute('href', '/settings?tab=booking')
+})
+
+test('Basmala must explicitly select Reception or Call Center before any role workspace opens', async ({ page }) => {
+  await json(page, '**/api/auth/refresh', { error: { code: 'AUTH_UNAUTHENTICATED' } }, 401)
+  await json(page, '**/api/auth/login', { success: true, data: basmalaSession })
+  await json(page, '**/api/auth/{me,status}', { success: true, data: basmalaSession })
+  await json(page, '**/api/appointments?*', { success: true, data: { date: '2026-11-20', items: [], counts: {}, doctors: [] } })
+  await json(page, '**/api/follow-ups?*', { success: true, data: [] })
+
+  await page.goto('/login')
+  await page.getByLabel('اسم المستخدم أو البريد الإلكتروني').fill('basmala')
+  await page.getByLabel('كلمة المرور', { exact: true }).fill('SyntheticSecure1')
+  await page.getByRole('button', { name: 'دخول إلى مساحة العمل' }).click()
+  await expect(page).toHaveURL(/\/select-workspace$/)
+  await expect(page.getByRole('heading', { name: 'اختر مساحة العمل' })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'الدخول إلى الاستقبال' })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'الدخول إلى خدمة العملاء' })).toBeVisible()
+  await expect(page).not.toHaveURL(/\/reception\/today$/)
+
+  await page.getByRole('button', { name: 'الدخول إلى الاستقبال' }).click()
+  await expect(page).toHaveURL(/\/reception\/today$/)
+  const selector = page.getByLabel('اختيار مساحة العمل')
+  await expect(selector).toHaveValue('RECEPTION')
+  await expect(page.getByText(/بسملة محمد/).first()).toBeVisible()
+
+  await selector.selectOption('CALL_CENTER')
+  await expect(page).toHaveURL(/\/call-center$/)
+  await page.unroute('**/api/auth/refresh')
+  await json(page, '**/api/auth/refresh', { success: true, data: basmalaSession })
+  await page.reload()
+  await expect(page.getByLabel('اختيار مساحة العمل')).toHaveValue('CALL_CENTER')
+  await expect(page.getByText(/مساحة عمل خدمة العملاء/).first()).toBeVisible()
+  await page.getByLabel('اختيار مساحة العمل').selectOption('RECEPTION')
+  await expect(page).toHaveURL(/\/reception\/today$/)
+})
+
+test('a fresh multi-role session cannot bypass the chooser with a direct workspace link', async ({ page }) => {
+  await authenticated(page, basmalaSession)
+  await json(page, '**/api/appointments?*', { success: true, data: { date: '2026-11-20', items: [], counts: {}, doctors: [] } })
+
+  await page.goto('/reception/today')
+  await expect(page).toHaveURL(/\/select-workspace$/)
+  await page.getByRole('button', { name: 'الدخول إلى الاستقبال' }).click()
+  await expect(page).toHaveURL(/\/reception\/today$/)
+  await page.reload()
+  await expect(page).toHaveURL(/\/reception\/today$/)
+  await expect(page.getByLabel('اختيار مساحة العمل')).toHaveValue('RECEPTION')
+})
+
+test('logout clears Basmala workspace choice and the next login requires a new explicit selection', async ({ page }) => {
+  await json(page, '**/api/auth/refresh', { error: { code: 'AUTH_UNAUTHENTICATED' } }, 401)
+  await json(page, '**/api/auth/login', { success: true, data: basmalaSession })
+  await json(page, '**/api/follow-ups?*', { success: true, data: [] })
+  await page.route('**/api/auth/logout', (route) => route.fulfill({ status: 204 }))
+
+  await page.goto('/login')
+  await page.getByLabel('اسم المستخدم أو البريد الإلكتروني').fill('basmala')
+  await page.getByLabel('كلمة المرور', { exact: true }).fill('SyntheticSecure1')
+  await page.getByRole('button', { name: 'دخول إلى مساحة العمل' }).click()
+  await page.getByRole('button', { name: 'الدخول إلى خدمة العملاء' }).click()
+  await expect(page).toHaveURL(/\/call-center$/)
+
+  await page.getByLabel('تسجيل الخروج').click()
+  await page.getByRole('button', { name: 'تسجيل الخروج', exact: true }).last().click()
+  await expect(page).toHaveURL(/\/login$/)
+  await page.getByLabel('اسم المستخدم أو البريد الإلكتروني').fill('basmala')
+  await page.getByLabel('كلمة المرور', { exact: true }).fill('SyntheticSecure1')
+  await page.getByRole('button', { name: 'دخول إلى مساحة العمل' }).click()
+  await expect(page).toHaveURL(/\/select-workspace$/)
 })
 
 test('login and public password recovery routes are operational', async ({ page }) => {
@@ -68,6 +164,7 @@ test('protected and forbidden routes enforce authentication and permission UX', 
   await authenticated(page, reception)
   await page.goto('/users')
   await expect(page).toHaveURL(/unauthorized/)
+  await expect(page.getByRole('heading', { name: 'غير مصرح لك بالدخول' })).toBeVisible()
 })
 
 test('change password is available only from the account menu', async ({ page }) => {

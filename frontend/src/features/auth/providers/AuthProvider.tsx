@@ -12,6 +12,7 @@ import {
   type AuthorizationFreshnessEvent,
 } from '../model/authorizationFreshness'
 import { clearFinancialRecoveryLocators } from '../../../shared/model/financialRecoveryLocator'
+import { availableWorkspaces, resolveActiveWorkspace, workspaceSessionKey, type WorkspaceDefinition } from '../model/workspaceRouting'
 
 const AUTHORIZATION_REVALIDATION_INTERVAL_MS = 2_000
 
@@ -35,7 +36,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [isLoading, setIsLoading] = useState(true)
   const [freshness, setFreshness] = useState<AuthorizationFreshness>({ status: 'STALE_BLOCKED', lastVerifiedAt: null })
   const [retrySequence, setRetrySequence] = useState(0)
+  const [activeWorkspace, setActiveWorkspace] = useState<WorkspaceDefinition | null>(null)
   const activeScope = useRef<string | null>(null)
+  const activeUserId = useRef<string | null>(null)
   const accessTokenRef = useRef<string | null>(null)
   const freshnessRef = useRef(freshness)
 
@@ -57,6 +60,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       queryClient.removeQueries()
       clearFinancialRecoveryLocators(window.sessionStorage)
     }
+    if (forceBoundary) window.sessionStorage.removeItem(workspaceSessionKey(user.id))
+    const workspace = resolveActiveWorkspace(user.roles, user.permissions, window.sessionStorage.getItem(workspaceSessionKey(user.id)))
+    if (workspace) window.sessionStorage.setItem(workspaceSessionKey(user.id), workspace.id)
+    else window.sessionStorage.removeItem(workspaceSessionKey(user.id))
+    activeUserId.current = user.id
+    setActiveWorkspace(workspace)
     const shouldReplaceUser = forceBoundary || activeScope.current === null || scopeChanged
     activeScope.current = nextScope
     accessTokenRef.current = token
@@ -68,6 +77,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     await queryClient.cancelQueries()
     queryClient.removeQueries()
     clearFinancialRecoveryLocators(window.sessionStorage)
+    if (activeUserId.current) window.sessionStorage.removeItem(workspaceSessionKey(activeUserId.current))
+    activeUserId.current = null
+    setActiveWorkspace(null)
     activeScope.current = null
     accessTokenRef.current = null
     setAccessToken(null)
@@ -218,6 +230,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const canAny = useCallback((permissions?: readonly Permission[]) => !currentUser?.mustChangePassword && hasAnyPermission(currentUser?.permissions ?? [], permissions), [currentUser])
   const authorizationScopeKey = useMemo(() => authorizationScope(currentUser), [currentUser])
   const retryAuthorization = useCallback(() => setRetrySequence((value) => value + 1), [])
+  const workspaces = useMemo(() => availableWorkspaces(currentUser?.roles ?? [], currentUser?.permissions ?? []), [currentUser])
+  const selectWorkspace = useCallback((workspaceId: WorkspaceDefinition['id']) => {
+    if (!currentUser) return
+    const workspace = availableWorkspaces(currentUser.roles, currentUser.permissions).find((candidate) => candidate.id === workspaceId)
+    if (!workspace) return
+    window.sessionStorage.setItem(workspaceSessionKey(currentUser.id), workspace.id)
+    setActiveWorkspace(workspace)
+  }, [currentUser])
 
   const value = useMemo<AuthContextValue>(() => ({
     currentUser,
@@ -225,13 +245,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     accessToken,
     isLoading,
     authorizationFreshness: freshness.status,
+    activeWorkspace,
+    workspaces,
+    selectWorkspace,
     retryAuthorization,
     login,
     logout,
     changeOwnPassword,
     can,
     canAny,
-  }), [accessToken, authorizationScopeKey, can, canAny, changeOwnPassword, currentUser, freshness.status, isLoading, login, logout, retryAuthorization])
+  }), [accessToken, activeWorkspace, authorizationScopeKey, can, canAny, changeOwnPassword, currentUser, freshness.status, isLoading, login, logout, retryAuthorization, selectWorkspace, workspaces])
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>
 }

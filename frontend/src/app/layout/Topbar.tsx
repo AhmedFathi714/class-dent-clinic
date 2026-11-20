@@ -7,13 +7,14 @@ import { BrandMark } from '../../shared/components/BrandMark'
 import { useAuth } from '../../features/auth/hooks/useAuth'
 import { notificationApi } from '../../features/notifications/api/notificationApi'
 import { notificationDestination } from '../../features/notifications/model/notificationDestination'
+import { personalizedGreeting } from '../../features/auth/model/greeting'
 
 interface TopbarProps {
   onMenuClick: () => void
 }
 
 export function Topbar({ onMenuClick }: TopbarProps) {
-  const { currentUser, accessToken, can } = useAuth()
+  const { activeWorkspace, workspaces, selectWorkspace, currentUser, accessToken, can } = useAuth()
   const navigate = useNavigate()
   const [accountOpen, setAccountOpen] = useState(false)
   const [notificationsOpen, setNotificationsOpen] = useState(false)
@@ -37,9 +38,9 @@ export function Topbar({ onMenuClick }: TopbarProps) {
     }
   }, [])
   if (!currentUser) return null
-  const primaryRole = currentUser.roles[0]
   const activeBranch = currentUser.branches[0]
   const unreadCount = notifications.data?.filter((item) => !item.readAt).length ?? 0
+  const greeting = personalizedGreeting(currentUser.name, activeWorkspace?.label ?? 'فريق العيادة')
 
   return (
     <header className="sticky top-0 z-30 flex h-[72px] items-center border-b border-black/[0.06] bg-cream-100/90 px-4 backdrop-blur-xl sm:px-6 lg:px-8">
@@ -50,13 +51,29 @@ export function Topbar({ onMenuClick }: TopbarProps) {
           </button>
           <div className="lg:hidden"><BrandMark light={false} compact /></div>
           <div className="hidden lg:block">
-            <p className="text-xs font-medium text-ink-500">مساحة عمل {primaryRole ? ROLE_LABELS[primaryRole] : 'فريق العيادة'}</p>
+            <p className="max-w-[38rem] truncate text-xs font-medium text-ink-500">{greeting.headline} · {greeting.workspace}</p>
             <div className="mt-1 flex items-center gap-1.5 text-sm font-semibold text-ink-950">
               <span className="size-2 rounded-full bg-success" />
               <span>{activeBranch?.name ?? currentUser.clinic.name}</span>
               <ChevronDown className="size-4 text-ink-500" />
             </div>
           </div>
+          {workspaces.length > 1 && <label className="relative">
+            <span className="sr-only">اختيار مساحة العمل</span>
+            <select
+              aria-label="اختيار مساحة العمل"
+              className="focus-ring h-10 max-w-40 rounded-xl border border-black/[0.07] bg-cream-50 px-3 text-sm font-bold text-ink-950 sm:max-w-52"
+              value={activeWorkspace?.id ?? ''}
+              onChange={(event) => {
+                const workspace = workspaces.find((candidate) => candidate.id === event.target.value)
+                if (!workspace) return
+                selectWorkspace(workspace.id)
+                navigate(workspace.path)
+              }}
+            >
+              {workspaces.map((workspace) => <option key={workspace.id} value={workspace.id}>{workspace.label}</option>)}
+            </select>
+          </label>}
         </div>
 
         <div className="flex items-center gap-2 sm:gap-3">
@@ -73,7 +90,7 @@ export function Topbar({ onMenuClick }: TopbarProps) {
               <div className="grid size-9 place-items-center rounded-full bg-ink-950 text-sm font-semibold text-gold-400">{currentUser.initials}</div>
               <div className="hidden text-right leading-tight sm:block">
                 <p className="text-sm font-semibold text-ink-950">{currentUser.name}</p>
-                <p className="mt-1 text-[11px] text-ink-500">{primaryRole ? ROLE_LABELS[primaryRole] : 'فريق العيادة'}</p>
+                <p className="mt-1 text-[11px] text-ink-500">{activeWorkspace ? ROLE_LABELS[activeWorkspace.id] : 'فريق العيادة'}</p>
               </div>
               <ChevronDown className="hidden size-4 text-ink-500 sm:block" />
             </button>

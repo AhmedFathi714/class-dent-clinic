@@ -19,9 +19,9 @@ const confirmationMobileNavigation: Array<{ path: string; label: string; icon: L
 
 export function AppShell() {
   const [sidebarOpen, setSidebarOpen] = useState(false)
-  const { currentUser } = useAuth()
-  const callCenter = currentUser?.roles.includes('CALL_CENTER')
-  const confirmationAgent = currentUser?.roles.includes('CONFIRMATION_AGENT')
+  const { activeWorkspace } = useAuth()
+  const callCenter = activeWorkspace?.id === 'CALL_CENTER'
+  const confirmationAgent = activeWorkspace?.id === 'CONFIRMATION_AGENT'
   const mobileNavigation = confirmationAgent ? confirmationMobileNavigation : callCenterMobileNavigation
 
   return (

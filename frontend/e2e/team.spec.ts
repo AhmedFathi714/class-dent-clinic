@@ -5,7 +5,7 @@ const ownerSession = {
   clinic: { id: 'clinic-1', name: 'Class Dent' },
   branches: [{ id: 'branch-1', name: 'فيصل' }],
   roles: ['OWNER'],
-  permissions: ['users.manage', 'employees.view', 'employees.create', 'employees.update', 'employees.deactivate', 'employees.reactivate', 'doctors.view', 'doctors.manage', 'compensation.view', 'compensation.manage'],
+  permissions: ['reports.view', 'users.manage', 'employees.view', 'employees.create', 'employees.update', 'employees.deactivate', 'employees.reactivate', 'doctors.view', 'doctors.manage', 'compensation.view', 'compensation.manage'],
   accessToken: 'access-owner',
 }
 
@@ -24,7 +24,7 @@ async function setup(page: Page) {
   await page.route('**/api/compensation/monthly?*', route => json(route, []))
   await page.route('**/api/auth/refresh', (route) => json(route, ownerSession))
   await page.route('**/api/auth/{me,status}', (route) => json(route, ownerSession))
-  await page.route('**/api/auth/account-reference-data', (route) => json(route, { roles: [{ id: 'role-reception', code: 'RECEPTION', name: 'الاستقبال' }], branches: [{ id: 'branch-1', name: 'فيصل' }] }))
+  await page.route('**/api/auth/account-reference-data', (route) => json(route, { emailDeliveryMode: 'MANUAL_ONLY', roles: [{ id: 'role-reception', code: 'RECEPTION', name: 'الاستقبال' }], branches: [{ id: 'branch-1', name: 'فيصل' }] }))
   await page.route('**/api/doctors?*', (route) => json(route, []))
   await page.route('**/api/employees?*', (route) => json(route, { items: [employee], page: 1, limit: 100, total: 1, totalPages: 1 }))
   await page.route('**/api/employees/employee-1', (route) => json(route, employee))
@@ -44,7 +44,7 @@ test('/users redirects to the real Team list and an Employee opens their profile
   await expect(page.getByRole('button', { name: 'تفعيل كطبيب' })).toBeVisible()
 })
 
-test('Add Employee submits to /api/employees and not the removed Auth endpoint', async ({ page }) => {
+test('MANUAL_ONLY Add Employee creates a pending internal account without using the removed Auth endpoint', async ({ page }) => {
   await setup(page)
   const called: string[] = []
   await page.route('**/api/employees', async (route) => {
@@ -63,14 +63,14 @@ test('Add Employee submits to /api/employees and not the removed Auth endpoint',
   await page.getByText('فروع العمل').locator('..').getByText('فيصل').click()
   await page.getByText('فروع الدخول للنظام').locator('..').getByText('فيصل').click()
   await page.getByText('الأدوار').locator('..').getByText('الاستقبال').click()
-  await page.getByRole('button', { name: 'إضافة وإرسال الدعوة' }).click()
+  await page.getByRole('button', { name: 'إنشاء الحساب المعلّق' }).click()
   await expect.poll(() => called.some((url) => url.endsWith('/api/employees'))).toBe(true)
   expect(called.some((url) => url.endsWith('/api/auth/users'))).toBe(false)
 })
 
 test('unauthorized Team actions stay hidden on mobile', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 })
-  const viewer = { ...ownerSession, permissions: ['employees.view'] }
+  const viewer = { ...ownerSession, permissions: ['reports.view', 'employees.view'] }
   await page.route('**/api/auth/refresh', (route) => json(route, viewer))
   await page.route('**/api/auth/{me,status}', (route) => json(route, viewer))
   await page.route('**/api/employees?*', (route) => json(route, { items: [employee], page: 1, limit: 100, total: 1, totalPages: 1 }))
@@ -79,7 +79,7 @@ test('unauthorized Team actions stay hidden on mobile', async ({ page }) => {
   await expect(page.getByRole('button', { name: 'إضافة موظف' })).toHaveCount(0)
 })
 
-test('Owner corrects an invited account identity and receives an explicit replacement-invitation warning', async ({ page }) => {
+test('Owner corrects a MANUAL_ONLY pending username without exposing an email-delivery action', async ({ page }) => {
   const invitedEmployee = {
     ...employee,
     account: {
@@ -102,13 +102,12 @@ test('Owner corrects an invited account identity and receives an explicit replac
   })
 
   await page.goto('/team/employee-1')
-  await expect(page.getByText('سيتم إلغاء كل روابط الدعوة وإعادة تعيين كلمة المرور السابقة')).toBeVisible()
-  await page.getByLabel('البريد الإلكتروني المصحح').fill('corrected-sara@example.test')
+  await expect(page.getByText(/حفظ البيانات بدون إرسال بريد أو تغيير كلمة المرور المؤقتة/)).toBeVisible()
+  await expect(page.getByLabel('البريد الإلكتروني المصحح')).toHaveCount(0)
   await page.getByLabel('اسم المستخدم المصحح').fill('sara.corrected')
-  await page.getByRole('button', { name: 'حفظ التصحيح وإرسال دعوة جديدة' }).click()
+  await page.getByRole('button', { name: 'حفظ التصحيح' }).click()
 
   await expect.poll(() => submitted).toEqual({
-    email: 'corrected-sara@example.test',
     username: 'sara.corrected',
   })
 })
@@ -152,7 +151,7 @@ test('a live role and branch transition clears the old Team view and routes to t
   await expect(page.getByRole('link', { name: 'الفريق' })).toHaveCount(0)
 })
 
-test('V1 keeps deferred Payroll unavailable while authorized Team remains operational', async ({ page }) => {
+test('V1 keeps deferred Payroll unavailable and returns its stale direct link to the active workspace', async ({ page }) => {
   await setup(page)
   let compensationRequests = 0
   page.on('request', (request) => {
@@ -164,8 +163,7 @@ test('V1 keeps deferred Payroll unavailable while authorized Team remains operat
   await expect(page.getByRole('link', { name: 'الرواتب' })).toHaveCount(0)
 
   await page.goto('/compensation')
-  await expect(page).toHaveURL(/\/unauthorized$/)
-  await expect(page.getByRole('heading', { name: 'غير مصرح لك بالدخول' })).toBeVisible()
+  await expect(page).toHaveURL(/\/dashboard$/)
   await expect(page.getByRole('heading', { name: /الرواتب|تعويضات/ })).toHaveCount(0)
   expect(compensationRequests).toBe(0)
 })

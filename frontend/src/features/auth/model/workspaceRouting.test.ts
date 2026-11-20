@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { defaultWorkspace, workspaceAfterAuthorizationTransition } from './workspaceRouting'
+import { availableWorkspaces, defaultWorkspace, resolveActiveWorkspace, workspaceAfterAuthorizationTransition } from './workspaceRouting'
 
 describe('defaultWorkspace',()=>{
   it('lands Owner on the system dashboard',()=>expect(defaultWorkspace(['reports.view','appointments.view'])).toBe('/dashboard'))
@@ -8,6 +8,40 @@ describe('defaultWorkspace',()=>{
   it('lands Confirmation Agent on the canonical Call Center confirmation section',()=>expect(defaultWorkspace(['appointments.view','appointments.communication.manage'])).toBe('/call-center?section=confirmations'))
   it('lands Doctor on the Doctor workspace',()=>expect(defaultWorkspace(['visits.view','visits.start'])).toBe('/doctor'))
   it('lands Finance Viewer on the dedicated read-only workspace',()=>expect(defaultWorkspace(['finance.viewer.read'])).toBe('/finance/viewer'))
+})
+
+describe('active workspace selection', () => {
+  const receptionAndCallCenterPermissions = [
+    'appointments.view',
+    'appointments.check_in',
+    'appointments.create',
+    'followups.manage',
+  ] as const
+
+  it('offers Basmala one Reception and one Call Center workspace from the same account', () => {
+    expect(availableWorkspaces(['RECEPTION', 'CALL_CENTER'], receptionAndCallCenterPermissions).map((workspace) => workspace.id)).toEqual([
+      'RECEPTION',
+      'CALL_CENTER',
+    ])
+  })
+
+  it('retains a valid session selection but never substitutes the first role for a missing or stale multi-role choice', () => {
+    expect(resolveActiveWorkspace(['RECEPTION', 'CALL_CENTER'], receptionAndCallCenterPermissions, 'CALL_CENTER')?.id).toBe('CALL_CENTER')
+    expect(resolveActiveWorkspace(['RECEPTION', 'CALL_CENTER'], receptionAndCallCenterPermissions, null)).toBeNull()
+    expect(resolveActiveWorkspace(['RECEPTION', 'CALL_CENTER'], receptionAndCallCenterPermissions, 'DOCTOR')).toBeNull()
+  })
+
+  it('gives a single-role user its only authorized workspace directly', () => {
+    expect(resolveActiveWorkspace(['RECEPTION'], receptionAndCallCenterPermissions, null)).toMatchObject({ id: 'RECEPTION', path: '/reception/today' })
+  })
+
+  it.each([
+    [['OWNER'] as const, ['reports.view'] as const, 'OWNER', '/dashboard'],
+    [['DOCTOR'] as const, ['visits.view', 'visits.start'] as const, 'DOCTOR', '/doctor'],
+    [['CONFIRMATION_AGENT'] as const, ['appointments.communication.manage'] as const, 'CONFIRMATION_AGENT', '/call-center?section=confirmations'],
+  ])('keeps the existing single-role %s landing behavior', (roles, permissions, id, path) => {
+    expect(resolveActiveWorkspace(roles, permissions, null)).toMatchObject({ id, path })
+  })
 })
 
 describe('workspaceAfterAuthorizationTransition', () => {

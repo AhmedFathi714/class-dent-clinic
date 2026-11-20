@@ -15,7 +15,7 @@ interface Envelope<T>{success:boolean;data:T}
 interface ErrorEnvelope{error?:{code?:string;message?:string}}
 export class DocumentApiError extends Error{constructor(public status:number,public code:string,message:string){super(message)}}
 
-const ERROR_MESSAGES:Record<string,string>={DOCUMENT_UPLOAD_NOT_CONFIGURED:'رفع المستندات متوقف لحد ما فحص الملفات الآمن يتجهز.',DOCUMENT_MALWARE_DETECTED:'الملف لم يجتز فحص الأمان وتم عزله بدون حفظه كمستند متاح.',DOCUMENT_MALWARE_SCAN_FAILED:'تعذر فحص الملف بأمان؛ لم يتم حفظه. حاول مرة أخرى بعد التأكد من خدمة الفحص.'}
+const ERROR_MESSAGES:Record<string,string>={PATIENT_NOT_FOUND:'المريض غير متاح لعملية المستند المطلوبة أو لم تعد لديك صلاحية الوصول إليه.',DOCUMENT_NOT_FOUND:'المستند غير متاح لهذا الإجراء أو لم تعد لديك صلاحية الوصول إليه.',AUTH_FORBIDDEN:'ليست لديك صلاحية تنفيذ إجراء المستند المطلوب.',DOCUMENT_UPLOAD_NOT_CONFIGURED:'رفع المستندات متوقف لحد ما فحص الملفات الآمن يتجهز.',DOCUMENT_MALWARE_DETECTED:'الملف لم يجتز فحص الأمان وتم عزله بدون حفظه كمستند متاح.',DOCUMENT_MALWARE_SCAN_FAILED:'تعذر فحص الملف بأمان؛ لم يتم حفظه. حاول مرة أخرى بعد التأكد من خدمة الفحص.'}
 async function responseError(response:Response){const body=await response.json().catch(()=>({})) as ErrorEnvelope;const code=body.error?.code??'DOCUMENT_REQUEST_FAILED';throw new DocumentApiError(response.status,code,ERROR_MESSAGES[code]??body.error?.message??'تعذر تنفيذ إجراء المستند')}
 async function request<T>(token:string,path:string,init?:RequestInit):Promise<T>{const response=await fetch(`/api/documents${path}`,{...init,credentials:'include',headers:{Authorization:`Bearer ${token}`,...init?.headers}});if(!response.ok)await responseError(response);return((await response.json())as Envelope<T>).data}
 
@@ -24,6 +24,7 @@ export const documentApi={
   list:(token:string,patientId:string)=>request<PatientAttachment[]>(token,`/patients/${patientId}/attachments`),
   agreementVersions:(token:string,patientId:string)=>request<AgreementVersionOption[]>(token,`/patients/${patientId}/agreement-versions`),
   linkOptions:(token:string,patientId:string)=>request<DocumentLinkOptions>(token,`/patients/${patientId}/link-options`),
+  uploadPolicy:(token:string,patientId:string)=>request<{categories:DocumentCategory[]}>(token,`/patients/${patientId}/upload-policy`),
   upload:(token:string,patientId:string,file:File,metadata:Record<string,unknown>)=>request<PatientAttachment>(token,`/patients/${patientId}/attachments`,{method:'POST',headers:{'Content-Type':'application/octet-stream','X-Document-Metadata':toBase64Url(JSON.stringify({...metadata,originalFilename:file.name}))},body:file}),
   download:async(token:string,id:string,signal?:AbortSignal)=>{const response=await fetch(`/api/documents/attachments/${id}/content`,{credentials:'include',headers:{Authorization:`Bearer ${token}`},signal});if(!response.ok)await responseError(response);return{blob:await response.blob(),filename:contentFilename(response.headers.get('content-disposition'))}},
   quarantine:(token:string,id:string,reason:string)=>request<PatientAttachment>(token,`/attachments/${id}/quarantine`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({reason})}),

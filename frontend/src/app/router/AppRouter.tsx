@@ -1,5 +1,5 @@
 import { Navigate, Route, Routes, useParams } from 'react-router-dom'
-import { lazy, Suspense } from 'react'
+import { lazy, Suspense, type ReactNode } from 'react'
 import { RequirePermission } from '../../features/auth/guards/RequirePermission'
 import { RequireAuth } from '../../features/auth/guards/RequireAuth'
 import { LoginPage } from '../../features/auth/pages/LoginPage'
@@ -9,8 +9,8 @@ import { ChangePasswordPage } from '../../features/auth/pages/ChangePasswordPage
 import { UnauthorizedPage } from '../../features/auth/pages/UnauthorizedPage'
 import { AppShell } from '../layout/AppShell'
 import { useAuth } from '../../features/auth/hooks/useAuth'
-import { defaultWorkspace } from '../../features/auth/model/workspaceRouting'
 import { AuthorizationTransitionRedirect } from '../../features/auth/guards/AuthorizationTransitionRedirect'
+import { WorkspaceSelectionPage } from '../../features/auth/pages/WorkspaceSelectionPage'
 
 const ReceptionAccountsPage=lazy(()=>import('../../features/reception/pages/ReceptionAccountsPage').then(module=>({default:module.ReceptionAccountsPage})))
 const ReceptionAppointmentsPage=lazy(()=>import('../../features/reception/pages/ReceptionAppointmentsPage').then(module=>({default:module.ReceptionAppointmentsPage})))
@@ -41,8 +41,14 @@ const PatientActionPage=lazy(()=>import('../../features/patients/pages/PatientAc
 
 
 function DefaultWorkspaceRoute() {
-  const { currentUser } = useAuth()
-  return <Navigate to={defaultWorkspace(currentUser?.permissions ?? [])} replace />
+  const { activeWorkspace } = useAuth()
+  return <Navigate to={activeWorkspace?.path ?? '/select-workspace'} replace />
+}
+
+function RequireWorkspaceSelection({ children }: { children: ReactNode }) {
+  const { activeWorkspace, workspaces } = useAuth()
+  if (workspaces.length > 1 && !activeWorkspace) return <Navigate to="/select-workspace" replace />
+  return children
 }
 
 function LegacyDoctorTodayRoute() {
@@ -58,15 +64,16 @@ export function AppRouter() {
       <Route path="reset-password" element={<SetPasswordPage mode="reset" />} />
       <Route path="accept-invitation" element={<SetPasswordPage mode="invitation" />} />
       <Route path="patient-action/:token" element={<PatientActionPage />} />
-      <Route path="patients/:patientId/print" element={<RequireAuth><PatientDocumentPrintPage /></RequireAuth>} />
-      <Route element={<RequireAuth><AuthorizationTransitionRedirect><AppShell /></AuthorizationTransitionRedirect></RequireAuth>}>
+      <Route path="select-workspace" element={<RequireAuth><WorkspaceSelectionPage /></RequireAuth>} />
+      <Route path="unauthorized" element={<RequireAuth><UnauthorizedPage /></RequireAuth>} />
+      <Route path="patients/:patientId/print" element={<RequireAuth><RequireWorkspaceSelection><PatientDocumentPrintPage /></RequireWorkspaceSelection></RequireAuth>} />
+      <Route element={<RequireAuth><RequireWorkspaceSelection><AuthorizationTransitionRedirect><AppShell /></AuthorizationTransitionRedirect></RequireWorkspaceSelection></RequireAuth>}>
         <Route index element={<DefaultWorkspaceRoute />} />
         <Route path="dashboard" element={<RequirePermission permissions={['reports.view']}><OwnerDashboardPage /></RequirePermission>} />
         <Route path="operations/work-center" element={<DefaultWorkspaceRoute />} />
         <Route path="doctors" element={<RequirePermission permissions={['doctors.view']}><DoctorsPage /></RequirePermission>} />
         <Route path="doctors/:doctorId" element={<RequirePermission permissions={['doctor_schedules.view', 'appointments.view']} requireAll><OwnerDoctorTodayPage /></RequirePermission>} />
         <Route path="doctors/:doctorId/today" element={<LegacyDoctorTodayRoute />} />
-        <Route path="unauthorized" element={<UnauthorizedPage />} />
         <Route path="account/change-password" element={<ChangePasswordPage />} />
         <Route path="reception/today" element={<RequirePermission permissions={['appointments.view', 'appointments.check_in']} requireAll><ReceptionTodayWorkspacePage /></RequirePermission>} />
         <Route path="reception/appointments" element={<RequirePermission permissions={['appointments.view', 'appointments.create']} requireAll><ReceptionAppointmentsPage /></RequirePermission>} />

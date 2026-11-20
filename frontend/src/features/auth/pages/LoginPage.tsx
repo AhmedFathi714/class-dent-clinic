@@ -6,7 +6,7 @@ import { EnvironmentBanner } from '../../../shared/components/EnvironmentBanner'
 import { Button } from '../../../shared/components/ui/Button'
 import { AuthApiError } from '../api/authApi'
 import { useAuth } from '../hooks/useAuth'
-import { defaultWorkspace } from '../model/workspaceRouting'
+import { availableWorkspaces, resolveActiveWorkspace } from '../model/workspaceRouting'
 
 export function LoginPage() {
   const { currentUser, isLoading, login } = useAuth()
@@ -27,9 +27,12 @@ export function LoginPage() {
     try {
       const user = await login(identifier.trim(), password)
       const requestedPath = (location.state as { from?: string } | null)?.from
-      const destination = user.mustChangePassword ? '/account/change-password' : requestedPath && requestedPath !== '/login'
+      const workspaces = availableWorkspaces(user.roles, user.permissions)
+      const destination = user.mustChangePassword ? '/account/change-password' : workspaces.length > 1
+        ? '/select-workspace'
+        : requestedPath && requestedPath !== '/login'
         ? requestedPath
-        : defaultWorkspace(user.permissions)
+        : resolveActiveWorkspace(user.roles, user.permissions, null)?.path ?? '/unauthorized'
       navigate(destination, { replace: true })
     } catch (loginError) {
       if (loginError instanceof AuthApiError && loginError.code === 'AUTH_ACCOUNT_LOCKED') setError('الحساب مقفول. تواصل مع مدير النظام لإعادة تنشيطه.')

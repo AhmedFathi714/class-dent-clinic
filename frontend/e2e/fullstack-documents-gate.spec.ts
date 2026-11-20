@@ -1,7 +1,7 @@
 import { expect, test, type APIRequestContext, type Browser, type Locator, type Page } from '@playwright/test'
 import path from 'node:path'
 
-type Fixture = { branchId:string;safeBranchId:string;ownerUserId:string;receptionUserId:string;patientId:string;draftPatientId:string;caseId:string;draftCaseId:string;agreementId:string;agreementVersionOneId:string;draftAgreementId:string;planNote:string;serviceIds:string[] }
+type Fixture = { branchId:string;safeBranchId:string;ownerUserId:string;recoveryOwnerUsername:string;receptionUserId:string;patientId:string;draftPatientId:string;caseId:string;draftCaseId:string;agreementId:string;agreementVersionOneId:string;draftAgreementId:string;planNote:string;serviceIds:string[] }
 const fixture=JSON.parse(process.env.FULLSTACK_FIXTURE??'{}') as Fixture
 const outputDir=process.env.DOCUMENT_PDF_OUTPUT!
 const ownerPassword=process.env.DEV_OWNER_PASSWORD!
@@ -111,11 +111,12 @@ test('normal-token live authorization revocation clears every Patient 360 sensit
   test.skip(process.env.FULLSTACK_PHASE!=='VERIFY','runs after the isolated document fixture is fully populated')
   await login(page.request,'owner',ownerPassword)
   const token=await login(request,'owner',ownerPassword)
+  const recoveryToken=await login(request,fixture.recoveryOwnerUsername,ownerPassword)
   const payload=JSON.parse(Buffer.from(token.split('.')[1],'base64url').toString('utf8')) as {iat:number;exp:number}
   expect(payload.exp-payload.iat).toBe(15*60)
 
   const setBranches=async(branchIds:string[])=>{
-    const response=await request.put(`/api/auth/users/${fixture.ownerUserId}/branches`,{headers:{Authorization:`Bearer ${token}`},data:{branchIds}})
+    const response=await request.put(`/api/auth/users/${fixture.ownerUserId}/branches`,{headers:{Authorization:`Bearer ${recoveryToken}`},data:{branchIds}})
     expect(response.ok(),await response.text()).toBeTruthy()
   }
   const restore=async()=>{
@@ -197,9 +198,9 @@ test('normal-token live authorization revocation clears every Patient 360 sensit
   const receptionContext=await browser.newContext(),receptionPage=await receptionContext.newPage()
   await login(receptionPage.request,'reception',receptionPassword)
   await receptionPage.goto('/reception/today');await expect(receptionPage).not.toHaveURL(/\/login$/)
-  const disable=await request.patch(`/api/auth/users/${fixture.receptionUserId}/status`,{headers:{Authorization:`Bearer ${token}`},data:{enabled:false}});expect(disable.ok(),await disable.text()).toBeTruthy()
+  const disable=await request.patch(`/api/auth/users/${fixture.receptionUserId}/status`,{headers:{Authorization:`Bearer ${recoveryToken}`},data:{enabled:false}});expect(disable.ok(),await disable.text()).toBeTruthy()
   await expect(receptionPage).toHaveURL(/\/login$/,{timeout:3_000})
-  const reactivate=await request.patch(`/api/auth/users/${fixture.receptionUserId}/status`,{headers:{Authorization:`Bearer ${token}`},data:{enabled:true}});expect(reactivate.ok(),await reactivate.text()).toBeTruthy()
+  const reactivate=await request.patch(`/api/auth/users/${fixture.receptionUserId}/status`,{headers:{Authorization:`Bearer ${recoveryToken}`},data:{enabled:true}});expect(reactivate.ok(),await reactivate.text()).toBeTruthy()
   await login(receptionPage.request,'reception',receptionPassword);await receptionPage.goto('/reception/today');await expect(receptionPage).not.toHaveURL(/\/login$/)
   const receptionToken=await login(request,'reception',receptionPassword)
   const changedPassword='SyntheticReceptionChanged1!';const change=await request.post('/api/auth/change-password',{headers:{Authorization:`Bearer ${receptionToken}`},data:{currentPassword:receptionPassword,newPassword:changedPassword}});expect(change.ok(),await change.text()).toBeTruthy()

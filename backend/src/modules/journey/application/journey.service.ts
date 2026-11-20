@@ -2833,20 +2833,28 @@ export class JourneyService {
       ]);
     const doctorRows = await Promise.all(
       doctors.map(async (doctor) => {
-        const [availabilityStatus, workingIntervals] = await Promise.all([
-          this.schedules.getAvailabilityStatusForOperations(
-            context.clinic.id,
-            doctor.id,
-            doctor.branchId,
-            date,
-          ),
-          this.schedules.getWorkingIntervalsForBooking(
-            context.clinic.id,
-            doctor.id,
-            doctor.branchId,
-            date,
-          ),
-        ]);
+        let availabilityStatus: "SCHEDULED" | "UNAVAILABLE" | "NOT_SCHEDULED" | "SETUP_REQUIRED";
+        let workingIntervals: Awaited<ReturnType<ScheduleService["getWorkingIntervalsForBooking"]>>;
+        try {
+          [availabilityStatus, workingIntervals] = await Promise.all([
+            this.schedules.getAvailabilityStatusForOperations(
+              context.clinic.id,
+              doctor.id,
+              doctor.branchId,
+              date,
+            ),
+            this.schedules.getWorkingIntervalsForBooking(
+              context.clinic.id,
+              doctor.id,
+              doctor.branchId,
+              date,
+            ),
+          ]);
+        } catch (error) {
+          if (!(error instanceof AppError) || error.code !== "CLINIC_BOOKING_WINDOW_REQUIRED") throw error;
+          availabilityStatus = "SETUP_REQUIRED";
+          workingIntervals = [];
+        }
         return {
           ...doctor,
           scheduledToday: availabilityStatus === "SCHEDULED",
@@ -2870,7 +2878,8 @@ export class JourneyService {
         if (
           doctor.availabilityStatus === "SCHEDULED" ||
           (doctor.availabilityStatus === "UNAVAILABLE" &&
-            current.availabilityStatus === "NOT_SCHEDULED")
+            ["NOT_SCHEDULED", "SETUP_REQUIRED"].includes(current.availabilityStatus)) ||
+          (doctor.availabilityStatus === "NOT_SCHEDULED" && current.availabilityStatus === "SETUP_REQUIRED")
         ) {
           current.availabilityStatus = doctor.availabilityStatus;
         }
@@ -2891,6 +2900,7 @@ export class JourneyService {
       SCHEDULED: 0,
       UNAVAILABLE: 1,
       NOT_SCHEDULED: 2,
+      SETUP_REQUIRED: 3,
     } as const;
     const scheduledDoctors = [...doctorMap.values()].sort(
       (a, b) =>

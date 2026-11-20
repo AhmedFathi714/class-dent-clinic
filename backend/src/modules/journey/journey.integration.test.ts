@@ -2529,6 +2529,26 @@ describe.skipIf(!enabled)("Patient Journey V1 PostgreSQL integration", () => {
     await expect(journey.ownerDashboard(ctx(ownerId, ownerPermissions), { date: "2026-10-12" })).rejects.toMatchObject({ statusCode: 403 });
   });
 
+  it("preserves loaded Doctor and appointment metrics when booking-window setup is missing", async () => {
+    const authorized = ctx(ownerId, [...ownerPermissions, "reports.view"]);
+    const before: any = await journey.ownerDashboard(authorized, { date: "2026-10-12" });
+    const windows = await db("clinic_booking_window_versions").where({ clinic_id: clinicId }).select("*");
+    await db("clinic_booking_window_versions").where({ clinic_id: clinicId }).delete();
+    try {
+      const dashboard: any = await journey.ownerDashboard(authorized, { date: "2026-10-12" });
+      expect(dashboard.appointments).toEqual(before.appointments);
+      expect(dashboard.doctors).toHaveLength(before.doctors.length);
+      expect(dashboard.doctors).toEqual(expect.arrayContaining(before.doctors.map((doctor: any) => expect.objectContaining({
+        id: doctor.id,
+        appointmentsCount: doctor.appointmentsCount,
+        availabilityStatus: "SETUP_REQUIRED",
+        scheduleIntervals: [],
+      }))));
+    } finally {
+      await db("clinic_booking_window_versions").insert(windows);
+    }
+  });
+
   it("returns only the authenticated Doctor schedule", async () => {
     const schedule: any = await journey.ownDoctorSchedule(ctx(doctorUserId, [...doctorPermissions, "doctor_schedules.view_own"]), { date: "2026-10-12" });
     expect(schedule.doctor.id).toBe(doctorId); expect(schedule.intervals.length).toBeGreaterThan(0);

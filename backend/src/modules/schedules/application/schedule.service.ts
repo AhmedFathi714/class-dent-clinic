@@ -240,7 +240,18 @@ export class ScheduleService {
 
   private async doctor(clinicId: string, doctorId: string, repository = this.repository) { const doctor = await repository.findDoctorContext(clinicId, doctorId); if (!doctor) throw new AppError("Doctor was not found", 404, "DOCTOR_NOT_FOUND"); return doctor; }
   private activeDoctor(doctor: ScheduleDoctorContext) { if (doctor.doctorStatus !== "ACTIVE" || doctor.employmentStatus !== "ACTIVE") throw new AppError("Doctor is inactive", 409, "DOCTOR_INACTIVE"); }
-  private async window(clinicId: string, date: string, repository = this.repository) { const window = await repository.findEffectiveBookingWindow(clinicId, date); if (!window) throw this.invalid("bookingWindow"); return window; }
+  private async window(clinicId: string, date: string, repository = this.repository) {
+    const window = await repository.findEffectiveBookingWindow(clinicId, date);
+    if (!window) {
+      throw new AppError(
+        "Clinic booking hours must be configured before schedules or availability can be calculated",
+        409,
+        "CLINIC_BOOKING_WINDOW_REQUIRED",
+        { date },
+      );
+    }
+    return window;
+  }
   private windowRange(date: string, timezone: string, startMinute: number, endMinute: number) { try { return { start: zonedLocalDateTimeToUtc(localMinuteToDateTime(date, startMinute), timezone), end: zonedLocalDateTimeToUtc(localMinuteToDateTime(date, endMinute), timezone) }; } catch { throw this.invalid("timezone"); } }
   private assertViewScope(context: AuthContext, doctor: ScheduleDoctorContext) { if (context.permissions.includes("doctor_schedules.view")) return; if (context.permissions.includes("doctor_schedules.view_own") && doctor.userId === context.user.id) return; throw new AppError("You do not have permission to view this schedule", 403, "AUTH_FORBIDDEN"); }
   private requirePermission(context: AuthContext, permission: string) { if (!context.permissions.includes(permission)) throw new AppError("You do not have permission to perform this action", 403, "AUTH_FORBIDDEN"); }

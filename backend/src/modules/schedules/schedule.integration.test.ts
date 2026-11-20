@@ -162,6 +162,24 @@ describe.skipIf(!enabled)("Doctor Schedule PostgreSQL integration", () => {
     await db.destroy();
   });
 
+  it("reports a missing effective Clinic booking window as setup-required without inventing hours", async () => {
+    const windows = await db("clinic_booking_window_versions").where({ clinic_id: clinicA }).select("*");
+    await db("clinic_booking_window_versions").where({ clinic_id: clinicA }).delete();
+    try {
+      await expect(service.getSchedule(context(["doctor_schedules.view"]), doctorId, "2026-10-12")).rejects.toMatchObject({
+        statusCode: 409,
+        code: "CLINIC_BOOKING_WINDOW_REQUIRED",
+        details: { date: "2026-10-12" },
+      });
+      await expect(service.getWorkingIntervalsForBooking(clinicA, doctorId, branchA, "2026-10-12")).rejects.toMatchObject({
+        statusCode: 409,
+        code: "CLINIC_BOOKING_WINDOW_REQUIRED",
+      });
+    } finally {
+      await db("clinic_booking_window_versions").insert(windows);
+    }
+  });
+
   it("serializes concurrent version creation and keeps one immutable revision", async () => {
     const results = await Promise.allSettled([
       service.createVersion(context(), doctorId, { expectedCurrentRevision: 0, effectiveFrom: "2026-10-12", intervals: [interval()] }),

@@ -4,7 +4,7 @@ import { useAuth } from '../hooks/useAuth'
 import { workspaceAfterAuthorizationTransition } from '../model/workspaceRouting'
 
 export function AuthorizationTransitionRedirect({ children }: { children: ReactNode }) {
-  const { authorizationScopeKey, currentUser } = useAuth()
+  const { activeWorkspace, authorizationScopeKey, currentUser } = useAuth()
   const location = useLocation()
   const previousScopeKey = useRef(authorizationScopeKey)
   const previous = previousScopeKey.current
@@ -12,6 +12,7 @@ export function AuthorizationTransitionRedirect({ children }: { children: ReactN
     previous,
     authorizationScopeKey,
     currentUser?.permissions ?? [],
+    activeWorkspace?.path,
   )
   useEffect(() => {
     previousScopeKey.current = authorizationScopeKey

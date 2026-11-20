@@ -1,6 +1,7 @@
 import { createContext } from 'react'
 import type { CurrentUser, Permission } from '../../../shared/types/auth'
 import type { AuthorizationFreshnessStatus } from './authorizationFreshness'
+import type { WorkspaceDefinition } from './workspaceRouting'
 
 export interface AuthContextValue {
   currentUser: CurrentUser | null
@@ -8,6 +9,9 @@ export interface AuthContextValue {
   accessToken: string | null
   isLoading: boolean
   authorizationFreshness: AuthorizationFreshnessStatus
+  activeWorkspace: WorkspaceDefinition | null
+  workspaces: WorkspaceDefinition[]
+  selectWorkspace: (workspaceId: WorkspaceDefinition['id']) => void
   retryAuthorization: () => void
   login: (identifier: string, password: string) => Promise<CurrentUser>
   logout: () => Promise<void>

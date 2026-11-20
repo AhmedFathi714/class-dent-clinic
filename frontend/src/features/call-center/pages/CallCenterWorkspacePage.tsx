@@ -17,6 +17,7 @@ import { confirmActionWithReason } from "../../../shared/lib/confirmAction";
 import { confirmAction } from "../../../shared/lib/confirmAction";
 import { showSuccess } from "../../../shared/lib/notifications";
 import { useAuth } from "../../auth/hooks/useAuth";
+import { personalizedGreeting } from "../../auth/model/greeting";
 import { AppointmentDialog } from "../../journey/components/AppointmentDialog";
 import {
   journeyApi,
@@ -70,7 +71,7 @@ export function CallCenterWorkspacePage({
 }: {
   view?: "followups";
 }) {
-  const { accessToken, can, currentUser } = useAuth();
+  const { accessToken, activeWorkspace, can, currentUser } = useAuth();
   const queryClient = useQueryClient();
   const navigate = useNavigate();
   const [params] = useSearchParams();
@@ -84,6 +85,7 @@ export function CallCenterWorkspacePage({
     timeZone: "Africa/Cairo",
   });
   const [date, setDate] = useState(today);
+  const greeting = personalizedGreeting(currentUser?.name ?? "فريق خدمة العملاء", activeWorkspace?.label ?? "خدمة العملاء");
   const confirmationEnd = new Date(`${date}T12:00:00`);
   confirmationEnd.setDate(confirmationEnd.getDate() + 30);
   const confirmationDateTo = confirmationEnd.toLocaleDateString("en-CA", {
@@ -252,12 +254,12 @@ export function CallCenterWorkspacePage({
         <div>
           <p className="flex items-center gap-2 text-sm font-bold text-gold-500">
             <Headphones className="size-4" />
-            مساحة خدمة العملاء
+            {greeting.workspace}
           </p>
           <h1 className="mt-2 text-2xl font-bold sm:text-3xl">
             {view === "followups"
               ? "المتابعات"
-              : `صباح الخير يا ${currentUser?.name.split(" ")[0] ?? ""}`}
+              : greeting.headline}
           </h1>
           <p className="mt-2 text-sm text-ink-500">
             {view

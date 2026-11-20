@@ -15,12 +15,13 @@ import { Card } from '../../../shared/components/ui/Card'
 import { AnimatedNumber } from '../../../shared/components/ui/AnimatedNumber'
 import { useAuth } from '../../auth/hooks/useAuth'
 import { journeyApi } from '../../journey/api/journeyApi'
+import { personalizedGreeting } from '../../auth/model/greeting'
 
 const transactionLabels: Record<string,string> = { PAYMENT:'تحصيل', PREPAYMENT:'دفعة مقدمة', CREDIT_APPLICATION:'استخدام رصيد مقدم', REFUND:'استرداد', CREDIT_REFUND:'استرداد رصيد مقدم', PAYMENT_REVERSAL:'عكس تحصيل', EXPENSE:'مصروف', CASH_MOVEMENT:'حركة خزنة' }
 const paymentMethodLabels: Record<string,string> = { CASH:'نقدي', CARD:'بطاقة', INSTAPAY:'InstaPay', BANK_TRANSFER:'تحويل بنكي', ELECTRONIC_WALLET:'محفظة إلكترونية' }
 
 export function OwnerDashboardPage() {
-  const { accessToken, currentUser } = useAuth()
+  const { accessToken, activeWorkspace, currentUser } = useAuth()
   const query = useQuery({
     queryKey: ['owner-today'],
     queryFn: () => journeyApi.ownerToday(accessToken!),
@@ -46,7 +47,7 @@ export function OwnerDashboardPage() {
   }
 
   const data = query.data
-  const firstName = currentUser?.name.split(' ')[0] ?? 'مدير العيادة'
+  const greeting = personalizedGreeting(currentUser?.name ?? 'مدير العيادة', activeWorkspace?.label ?? 'الإدارة')
   const businessDate = new Date(`${data.date}T12:00:00`).toLocaleDateString('ar-EG', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' })
   const clinic = [
     ['لم يصل', data.appointments.NOT_STARTED ?? 0, Clock3, 'NOT_STARTED'],
@@ -67,17 +68,20 @@ export function OwnerDashboardPage() {
     ['فرق خزنة أو إغلاق', data.alerts.cashCloseIssues, '/reception/accounts'],
     ['تعارضات جدول الأطباء', data.alerts.doctorAvailabilityConflicts, '/doctors'],
   ].filter(([, value]) => Number(value) > 0) as Array<[string, number, string]>
+  const bookingWindowSetupRequired = data.doctors.some((doctor) => doctor.availabilityStatus === 'SETUP_REQUIRED')
 
   return (
     <div className="page-container">
       <header className="flex flex-col justify-between gap-4 sm:flex-row sm:items-end">
         <div>
-          <p className="text-sm font-bold text-gold-500">{currentUser?.branches[0]?.name ?? currentUser?.clinic.name}</p>
-          <h1 className="mt-2 text-2xl font-bold sm:text-3xl">صباح الخير يا {firstName}</h1>
+          <p className="text-sm font-bold text-gold-500">{greeting.workspace} · {currentUser?.branches[0]?.name ?? currentUser?.clinic.name}</p>
+          <h1 className="mt-2 text-2xl font-bold sm:text-3xl">{greeting.headline}</h1>
           <p className="mt-2 text-sm text-ink-500">{businessDate} · نظرة تشغيلية مباشرة على يوم العيادة.</p>
         </div>
         <Link to="/reports"><Button variant="secondary" icon={<ArrowLeft className="size-4" />}>فتح التقارير</Button></Link>
       </header>
+
+      {bookingWindowSetupRequired && <Card className="mt-6 border-amber-200 bg-amber-50 p-5" role="status"><div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center"><div><h2 className="font-bold text-amber-950">ساعات الحجز العامة غير مهيأة</h2><p className="mt-1 text-sm leading-6 text-amber-900">ملخص اليوم والحجوزات الحالية محفوظين وظاهرين، لكن الإتاحة والحجوزات الجديدة متوقفة لحد ما تضبط ساعات الحجز بدون افتراض ساعات بديلة.</p></div><Link to="/settings?tab=booking"><Button variant="secondary">ضبط ساعات الحجز</Button></Link></div></Card>}
 
       <section className="mt-6" aria-labelledby="owner-finance-title">
         <div className="flex items-end justify-between gap-3"><div><p className="text-xs font-bold text-gold-500">الملخص المالي اليوم</p><h2 id="owner-finance-title" className="mt-1 text-xl font-bold">المال أولًا</h2></div><Link className="text-sm font-bold text-gold-500" to="/reception/accounts">فتح الحسابات اليومية ←</Link></div>
@@ -121,7 +125,7 @@ export function OwnerDashboardPage() {
 
       <section className="mt-6">
         <h2 className="section-title">الأطباء اليوم</h2>
-        <Card className="mt-3 overflow-x-auto p-0"><table className="w-full min-w-[820px] text-sm"><thead className="bg-black/[0.035] text-ink-500"><tr>{['الطبيب','جدول اليوم','الحجوزات','في الانتظار','مع الطبيب','الحالة الحالية','المكتمل',''].map(label=><th key={label} className="p-3 text-right font-semibold">{label}</th>)}</tr></thead><tbody>{data.doctors.map(doctor=><tr key={doctor.id} className="border-t border-black/[0.06]"><td className="p-3"><Link to={`/doctors/${doctor.id}/today`} className="focus-ring inline-flex rounded-lg font-bold text-gold-700 underline decoration-gold-400/50 underline-offset-4">{doctor.name}</Link><p className="mt-1 text-xs text-ink-500">{doctor.specialty||'طبيب أسنان'}</p></td><td className="p-3">{doctor.availabilityStatus==='SCHEDULED'?doctor.scheduleIntervals.map(interval=>`${new Date(interval.start).toLocaleTimeString('ar-EG',{timeZone:'Africa/Cairo',hour:'2-digit',minute:'2-digit'})}–${new Date(interval.end).toLocaleTimeString('ar-EG',{timeZone:'Africa/Cairo',hour:'2-digit',minute:'2-digit'})}`).join(' · '):doctor.availabilityStatus==='UNAVAILABLE'?'غير متاح اليوم':'غير مجدول اليوم'}</td><td className="p-3 font-bold">{doctor.appointmentsCount}</td><td className="p-3">{doctor.waitingCount}</td><td className="p-3">{doctor.withDoctorCount}</td><td className="p-3 font-bold">{doctor.withPatient?'مع مريض الآن':doctor.waitingCount?'لديه مرضى انتظار':doctor.appointmentsCount?'لديه مواعيد قادمة':'لا توجد زيارة جارية'}</td><td className="p-3 text-success">{doctor.completedCount}</td><td className="p-3"><Link to={`/reports?doctorId=${doctor.id}`} className="focus-ring inline-flex min-h-10 items-center rounded-lg px-2 text-xs font-bold text-gold-700 hover:bg-gold-50">عرض تقرير الطبيب</Link></td></tr>)}</tbody></table></Card>
+        <Card className="mt-3 overflow-x-auto p-0"><table className="w-full min-w-[820px] text-sm"><thead className="bg-black/[0.035] text-ink-500"><tr>{['الطبيب','جدول اليوم','الحجوزات','في الانتظار','مع الطبيب','الحالة الحالية','المكتمل',''].map(label=><th key={label} className="p-3 text-right font-semibold">{label}</th>)}</tr></thead><tbody>{data.doctors.map(doctor=><tr key={doctor.id} className="border-t border-black/[0.06]"><td className="p-3"><Link to={`/doctors/${doctor.id}/today`} className="focus-ring inline-flex rounded-lg font-bold text-gold-700 underline decoration-gold-400/50 underline-offset-4">{doctor.name}</Link><p className="mt-1 text-xs text-ink-500">{doctor.specialty||'طبيب أسنان'}</p></td><td className="p-3">{doctor.availabilityStatus==='SCHEDULED'?doctor.scheduleIntervals.map(interval=>`${new Date(interval.start).toLocaleTimeString('ar-EG',{timeZone:'Africa/Cairo',hour:'2-digit',minute:'2-digit'})}–${new Date(interval.end).toLocaleTimeString('ar-EG',{timeZone:'Africa/Cairo',hour:'2-digit',minute:'2-digit'})}`).join(' · '):doctor.availabilityStatus==='UNAVAILABLE'?'غير متاح اليوم':doctor.availabilityStatus==='SETUP_REQUIRED'?'ساعات الحجز غير مهيأة':'غير مجدول اليوم'}</td><td className="p-3 font-bold">{doctor.appointmentsCount}</td><td className="p-3">{doctor.waitingCount}</td><td className="p-3">{doctor.withDoctorCount}</td><td className="p-3 font-bold">{doctor.withPatient?'مع مريض الآن':doctor.waitingCount?'لديه مرضى انتظار':doctor.appointmentsCount?'لديه مواعيد قادمة':'لا توجد زيارة جارية'}</td><td className="p-3 text-success">{doctor.completedCount}</td><td className="p-3"><Link to={`/reports?doctorId=${doctor.id}`} className="focus-ring inline-flex min-h-10 items-center rounded-lg px-2 text-xs font-bold text-gold-700 hover:bg-gold-50">عرض تقرير الطبيب</Link></td></tr>)}</tbody></table></Card>
       </section>
 
     </div>

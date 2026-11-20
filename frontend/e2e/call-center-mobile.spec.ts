@@ -4,6 +4,7 @@ const session = { user: { id: 'call-center-1', username: 'agent', email: 'agent@
 const doctor = { id: 'doctor-1', clinicId: 'clinic-1', employeeId: 'employee-1', specialty: 'علاج جذور', status: 'ACTIVE', employee: { fullName: 'د. بلال سيد', employmentStatus: 'ACTIVE', workBranches: [{ id: 'branch-1', name: 'فيصل' }] } }
 const fulfill = (route: Route, data: unknown) => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ success: true, data }) })
 const tomorrow = () => { const value = new Date(); value.setDate(value.getDate() + 1); return value.toLocaleDateString('en-CA', { timeZone: 'Africa/Cairo' }) }
+const cairoGreeting = () => `${Number(new Intl.DateTimeFormat('en-GB', { timeZone: 'Africa/Cairo', hour: '2-digit', hour12: false }).format(new Date())) < 12 ? 'صباح الخير' : 'مساء الخير'} يا ${session.user.name}`
 const weekdayIso = (date: string) => { const day = new Date(`${date}T12:00:00Z`).getUTCDay(); return day === 0 ? 7 : day }
 
 async function mock(page: Page, authSession = session, appointments: Record<string, unknown>[] = []) {
@@ -33,7 +34,7 @@ test('Confirmation Agent uses the canonical Call Center confirmation section and
 
 for (const width of [360, 390, 430]) test(`Call Center is usable without horizontal overflow at ${width}px`, async ({ page }) => {
   await page.setViewportSize({ width, height: 844 }); await mock(page); await page.goto('/call-center')
-  await expect(page.getByRole('heading', { name: 'صباح الخير يا موظفة' })).toBeVisible(); await expect(page.getByRole('navigation', { name: 'تنقل الكول سنتر على الموبايل' })).toBeVisible()
+  await expect(page.getByRole('heading', { name: cairoGreeting() })).toBeVisible(); await expect(page.getByRole('navigation', { name: 'تنقل الكول سنتر على الموبايل' })).toBeVisible()
   await expect(page.getByRole('main').getByRole('link', { name: 'جدول الأطباء', exact: true })).toBeVisible(); expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true)
 })
 

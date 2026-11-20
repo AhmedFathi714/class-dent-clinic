@@ -40,12 +40,11 @@ function NavigationLink({ item, onClick }: { item: NavigationItem; onClick: () =
 }
 
 export function Sidebar({ open, onClose }: SidebarProps) {
-  const { currentUser, canAny, logout } = useAuth()
+  const { activeWorkspace, currentUser, canAny, logout } = useAuth()
   const navigate = useNavigate()
   if (!currentUser) return null
-  const primaryRole = currentUser.roles[0]
   const visibleItems = NAVIGATION_ITEMS.filter((item) => canAny(item.permissions)
-    && (!item.roles || item.roles.some((role) => currentUser.roles.includes(role)))
+    && (!item.roles || Boolean(activeWorkspace && item.roles.includes(activeWorkspace.id)))
     && (!item.allPermissions || item.allPermissions.every((permission) => currentUser.permissions.includes(permission))))
   const workspaceItems = visibleItems.filter((item) => item.section === 'workspace')
   const managementItems = visibleItems.filter((item) => item.section === 'management')
@@ -117,7 +116,7 @@ export function Sidebar({ open, onClose }: SidebarProps) {
             <div className="grid size-10 shrink-0 place-items-center rounded-full bg-gold-400 font-semibold text-ink-950">{currentUser.initials}</div>
             <div className="min-w-0 flex-1">
               <p className="truncate text-sm font-semibold">{currentUser.name}</p>
-              <p className="mt-0.5 truncate text-xs text-white/40">{primaryRole ? ROLE_LABELS[primaryRole] : 'فريق العيادة'}</p>
+              <p className="mt-0.5 truncate text-xs text-white/40">{activeWorkspace ? ROLE_LABELS[activeWorkspace.id] : 'فريق العيادة'}</p>
             </div>
             <button type="button" aria-label="تسجيل الخروج" onClick={() => void handleLogout()} className="focus-ring grid size-9 place-items-center rounded-lg text-white/35 hover:bg-white/10 hover:text-white">
               <LogOut className="size-[18px]" />
