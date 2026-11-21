@@ -51,13 +51,14 @@ import { createFinanceViewerRouter } from "./modules/finance/viewer/finance-view
 import { createFormDraftRouter } from "./modules/form-drafts/form-draft.routes";
 import { createFinancialRecoveryModule } from "./modules/financial-recovery/financial-recovery.factory";
 import { createFinancialRecoveryRouter } from "./modules/financial-recovery/financial-recovery.routes";
+import { configureTrustedProxy } from "./shared/config/trusted-proxy";
 
 const app = express();
 const journeyModule = createJourneyModule();
 const financeModule = createFinanceModule();
 const supplierModule = createSupplierModule();
 
-if (process.env.TRUST_PROXY === "true") app.set("trust proxy", 1);
+configureTrustedProxy(app);
 
 app.use(requestObservabilityMiddleware);
 app.use(express.json());

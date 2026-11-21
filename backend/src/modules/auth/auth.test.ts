@@ -4,6 +4,8 @@ import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { AppError } from "../../shared/errors/appError";
 import { requireAuth } from "../../shared/middleware/auth.middleware";
 import { errorMiddleware } from "../../shared/middleware/error.middleware";
+import { configureTrustedProxy } from "../../shared/config/trusted-proxy";
+import { createClinicAccessMiddleware } from "../../shared/middleware/clinic-access.middleware";
 import { AccountAdminService } from "./application/account-admin.service";
 import { AuthService } from "./application/auth.service";
 import { createAuthRouter } from "./auth.routes";
@@ -987,6 +989,52 @@ describe("complete auth lifecycle", () => {
     const response = await request(limitedApp).post("/api/auth/login").send({ identifier: "reception", password: "wrong" });
     expect(response.status).toBe(429);
     expect(response.headers["retry-after"]).toBe("60");
+  });
+
+  it("rate-limits and attributes sessions by the closest real client IP instead of a spoofed forwarding value", async () => {
+    const consumed: Array<Parameters<RateLimiter["consume"]>[0]> = [];
+    const attempts = new Map<string, number>();
+    const perClientLimiter: RateLimiter = {
+      async consume(input) {
+        consumed.push(input);
+        const count = attempts.get(input.key) ?? 0;
+        attempts.set(input.key, count + 1);
+        return count === 0 ? { allowed: true, retryAfterSeconds: 0 } : { allowed: false, retryAfterSeconds: 60 };
+      },
+    };
+    const publicApp = express();
+    configureTrustedProxy(publicApp, { TRUST_PROXY: "true" });
+    publicApp.use(express.json());
+    publicApp.use(createClinicAccessMiddleware({
+      CLASS_DENT_ENVIRONMENT: "production",
+      CLINIC_NETWORK_ACCESS_MODE: "PUBLIC_AUTHENTICATED",
+    }));
+    publicApp.use("/api/auth", createAuthRouter({ authService, accountAdminService: adminService, rateLimiter: perClientLimiter }));
+    publicApp.use(errorMiddleware);
+
+    await request(publicApp).post("/api/auth/login")
+      .set("X-Forwarded-For", "192.0.2.10, 198.51.100.10")
+      .send({ identifier: "reception", password: "ReceptionDev!2026" })
+      .expect(200);
+    await request(publicApp).post("/api/auth/login")
+      .set("X-Forwarded-For", "2001:db8::20")
+      .send({ identifier: "reception", password: "ReceptionDev!2026" })
+      .expect(200);
+    await request(publicApp).post("/api/auth/login")
+      .set("X-Forwarded-For", "192.0.2.99, 198.51.100.10")
+      .send({ identifier: "reception", password: "ReceptionDev!2026" })
+      .expect(429)
+      .expect("Retry-After", "60");
+
+    expect(consumed.filter((item) => item.action === "LOGIN").map((item) => item.key)).toEqual([
+      "198.51.100.10:reception",
+      "2001:db8::20:reception",
+      "198.51.100.10:reception",
+    ]);
+    expect([...repository.sessions.values()].map((session) => session.ipAddress)).toEqual([
+      "198.51.100.10",
+      "2001:db8::20",
+    ]);
   });
 });
 

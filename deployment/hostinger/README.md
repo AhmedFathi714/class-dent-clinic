@@ -9,6 +9,7 @@ This directory is a reviewed template, not an executable deployment. Replace pla
 - `www-data` **must not** read the backend release, environment file, operator keys, private documents, backups, or database files.
 - Keep Node on `127.0.0.1:3003` and PostgreSQL on loopback/Unix socket. Only SSH (restricted), HTTP redirect, and HTTPS are exposed by the firewall.
 - The Nginx template assumes a direct VPS connection. If a CDN or another proxy is later added, stop and define an explicit trusted-real-IP policy before enabling it.
+- `CLINIC_NETWORK_ACCESS_MODE` defaults to `RESTRICTED`. Public authenticated access is a separate reviewed change; follow `docs/runbooks/public-authenticated-access.md` and retain a valid allowlist for immediate rollback.
 
 ## Filesystem boundary
 

@@ -1,5 +1,5 @@
-import { isIP } from "node:net";
 import { isAbsolute } from "node:path";
+import { resolveNetworkAccessConfig } from "./network-access";
 
 export function assertProductionSafety(environment: NodeJS.ProcessEnv = process.env) {
   if (environment.NODE_ENV !== "production") return;
@@ -18,10 +18,9 @@ export function assertProductionSafety(environment: NodeJS.ProcessEnv = process.
   if (!environment.AUTH_EMAIL_DELIVERY_MODE || !["MANUAL_ONLY", "SMTP"].includes(environment.AUTH_EMAIL_DELIVERY_MODE)) {
     throw new Error("Production AUTH_EMAIL_DELIVERY_MODE must be MANUAL_ONLY or SMTP");
   }
-  const allowedIps = String(environment.CLINIC_ACCESS_ALLOWED_IPS ?? "").split(",").map((value) => value.trim()).filter(Boolean);
-  if (!allowedIps.length) throw new Error("Production CLINIC_ACCESS_ALLOWED_IPS must be configured");
-  if (allowedIps.some((value) => isIP(value.startsWith("::ffff:") ? value.slice(7) : value) === 0)) {
-    throw new Error("Production CLINIC_ACCESS_ALLOWED_IPS must contain only valid IP addresses");
+  const networkAccess = resolveNetworkAccessConfig(environment);
+  if (networkAccess.mode === "RESTRICTED" && networkAccess.allowedIps.size === 0) {
+    throw new Error("Production CLINIC_ACCESS_ALLOWED_IPS must be configured in RESTRICTED mode");
   }
 }
 

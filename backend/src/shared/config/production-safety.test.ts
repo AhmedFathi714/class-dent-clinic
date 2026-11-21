@@ -8,6 +8,7 @@ const productionEnvironment = () => ({
   TRUST_PROXY: "true",
   AUTH_APP_URL: "https://clinic.example.invalid",
   AUTH_EMAIL_DELIVERY_MODE: "MANUAL_ONLY",
+  CLINIC_NETWORK_ACCESS_MODE: "RESTRICTED",
   CLINIC_ACCESS_ALLOWED_IPS: "203.0.113.10",
   PRIVATE_STORAGE_ROOT: "/srv/class-dent/private",
   APP_VERSION: "synthetic-release-sha",
@@ -33,6 +34,26 @@ describe("production startup safety", () => {
     expect(() => assertProductionSafety({ ...productionEnvironment(), CLINIC_ACCESS_ALLOWED_IPS: "" })).toThrow(/CLINIC_ACCESS_ALLOWED_IPS/);
     expect(() => assertProductionSafety({ ...productionEnvironment(), CLINIC_ACCESS_ALLOWED_IPS: "not-an-ip" })).toThrow(/valid IP/);
     expect(resolveServerHost(productionEnvironment())).toBe("127.0.0.1");
+  });
+
+  it("keeps a missing network mode restricted but permits an explicit public-authenticated mode without an allowlist", () => {
+    const { CLINIC_NETWORK_ACCESS_MODE: _mode, ...legacyRestricted } = productionEnvironment();
+    expect(() => assertProductionSafety(legacyRestricted)).not.toThrow();
+    expect(() => assertProductionSafety({ ...legacyRestricted, CLINIC_ACCESS_ALLOWED_IPS: "" })).toThrow(/CLINIC_ACCESS_ALLOWED_IPS/);
+    expect(() => assertProductionSafety({
+      ...productionEnvironment(),
+      CLINIC_NETWORK_ACCESS_MODE: "PUBLIC_AUTHENTICATED",
+      CLINIC_ACCESS_ALLOWED_IPS: "",
+    })).not.toThrow();
+  });
+
+  it("rejects invalid network modes and invalid retained rollback allowlists", () => {
+    expect(() => assertProductionSafety({ ...productionEnvironment(), CLINIC_NETWORK_ACCESS_MODE: "PUBLIC" })).toThrow(/CLINIC_NETWORK_ACCESS_MODE/);
+    expect(() => assertProductionSafety({
+      ...productionEnvironment(),
+      CLINIC_NETWORK_ACCESS_MODE: "PUBLIC_AUTHENTICATED",
+      CLINIC_ACCESS_ALLOWED_IPS: "not-an-ip",
+    })).toThrow(/valid IP/);
   });
 
   it("requires explicit production identity and email mode", () => {
